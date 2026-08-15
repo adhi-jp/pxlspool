@@ -1,156 +1,279 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
+  import { onMount } from "svelte";
 
-  let name = $state("");
-  let greetMsg = $state("");
+  type MonitorInfo = {
+    index: number;
+    name: string;
+    width: number;
+    height: number;
+  };
 
-  async function greet(event: Event) {
-    event.preventDefault();
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    greetMsg = await invoke("greet", { name });
+  let monitors = $state<MonitorInfo[]>([]);
+  let selectedMonitorIndex = $state<number | undefined>(undefined);
+  let recording = $state(false);
+  let busy = $state(false);
+  let elapsedSeconds = $state(0);
+  let savedPath = $state("");
+  let errorMessage = $state("");
+
+  let recordingStartedAt = 0;
+  let elapsedTimer: ReturnType<typeof setInterval> | undefined;
+  let statusTimer: ReturnType<typeof setInterval> | undefined;
+  let polling = false;
+
+  onMount(() => {
+    void initialize();
+    return stopTimers;
+  });
+
+  async function initialize() {
+    busy = true;
+    errorMessage = "";
+
+    try {
+      monitors = await invoke<MonitorInfo[]>("list_monitors");
+      selectedMonitorIndex = monitors[0]?.index;
+    } catch (error) {
+      errorMessage = formatError(error);
+    }
+
+    try {
+      if (await invoke<boolean>("is_recording")) {
+        recording = true;
+        startTimers();
+      }
+    } catch (error) {
+      errorMessage = formatError(error);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function toggleRecording() {
+    if (recording) {
+      await stopRecording();
+    } else {
+      await startRecording();
+    }
+  }
+
+  async function startRecording() {
+    if (selectedMonitorIndex === undefined) {
+      errorMessage = "Select a monitor to record";
+      return;
+    }
+
+    busy = true;
+    errorMessage = "";
+    savedPath = "";
+
+    try {
+      await invoke("start_recording", { monitorIndex: selectedMonitorIndex });
+      recording = true;
+      startTimers();
+    } catch (error) {
+      errorMessage = formatError(error);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function stopRecording() {
+    busy = true;
+    errorMessage = "";
+    stopTimers();
+
+    try {
+      savedPath = await invoke<string>("stop_recording");
+    } catch (error) {
+      errorMessage = formatError(error);
+    } finally {
+      recording = false;
+      busy = false;
+    }
+  }
+
+  function startTimers() {
+    stopTimers();
+    recordingStartedAt = Date.now();
+    elapsedSeconds = 0;
+    elapsedTimer = setInterval(() => {
+      elapsedSeconds = Math.floor((Date.now() - recordingStartedAt) / 1000);
+    }, 250);
+    statusTimer = setInterval(() => void pollRecordingState(), 1000);
+  }
+
+  function stopTimers() {
+    if (elapsedTimer !== undefined) {
+      clearInterval(elapsedTimer);
+      elapsedTimer = undefined;
+    }
+    if (statusTimer !== undefined) {
+      clearInterval(statusTimer);
+      statusTimer = undefined;
+    }
+  }
+
+  async function pollRecordingState() {
+    if (polling || busy || !recording) return;
+    polling = true;
+
+    try {
+      const active = await invoke<boolean>("is_recording");
+      if (!active && recording && !busy) await stopRecording();
+    } catch (error) {
+      errorMessage = formatError(error);
+    } finally {
+      polling = false;
+    }
+  }
+
+  function formatElapsed(seconds: number) {
+    const minutes = Math.floor(seconds / 60);
+    const remainder = seconds % 60;
+    return `${minutes.toString().padStart(2, "0")}:${remainder
+      .toString()
+      .padStart(2, "0")}`;
+  }
+
+  function formatError(error: unknown) {
+    return error instanceof Error ? error.message : String(error);
   }
 </script>
 
 <main class="container">
-  <h1>Welcome to Tauri + Svelte</h1>
+  <h1>pixelspool</h1>
 
-  <div class="row">
-    <a href="https://vite.dev" target="_blank">
-      <img src="/vite.svg" class="logo vite" alt="Vite Logo" />
-    </a>
-    <a href="https://tauri.app" target="_blank">
-      <img src="/tauri.svg" class="logo tauri" alt="Tauri Logo" />
-    </a>
-    <a href="https://svelte.dev" target="_blank">
-      <img src="/svelte.svg" class="logo svelte-kit" alt="SvelteKit Logo" />
-    </a>
-  </div>
-  <p>Click on the Tauri, Vite, and SvelteKit logos to learn more.</p>
+  <label for="monitor">Monitor to record</label>
+  <select
+    id="monitor"
+    bind:value={selectedMonitorIndex}
+    disabled={busy || recording || monitors.length === 0}
+  >
+    {#if monitors.length === 0}
+      <option value={undefined}>No monitors found</option>
+    {:else}
+      {#each monitors as monitor (monitor.index)}
+        <option value={monitor.index}>
+          {monitor.name} ({monitor.width} × {monitor.height})
+        </option>
+      {/each}
+    {/if}
+  </select>
 
-  <form class="row" onsubmit={greet}>
-    <input id="greet-input" placeholder="Enter a name..." bind:value={name} />
-    <button type="submit">Greet</button>
-  </form>
-  <p>{greetMsg}</p>
+  <button
+    class:stop={recording}
+    disabled={busy || (!recording && selectedMonitorIndex === undefined)}
+    onclick={toggleRecording}
+  >
+    {busy ? "Processing…" : recording ? "Stop recording" : "Start recording"}
+  </button>
+
+  {#if recording}
+    <p class="recording" aria-live="polite">
+      <span class="dot" aria-hidden="true"></span>
+      Recording {formatElapsed(elapsedSeconds)}
+    </p>
+  {/if}
+
+  {#if savedPath}
+    <p class="saved" aria-live="polite">Saved to: {savedPath}</p>
+  {/if}
+
+  {#if errorMessage}
+    <p class="error" role="alert">{errorMessage}</p>
+  {/if}
 </main>
 
 <style>
-.logo.vite:hover {
-  filter: drop-shadow(0 0 2em #747bff);
-}
-
-.logo.svelte-kit:hover {
-  filter: drop-shadow(0 0 2em #ff3e00);
-}
-
-:root {
-  font-family: Inter, Avenir, Helvetica, Arial, sans-serif;
-  font-size: 16px;
-  line-height: 24px;
-  font-weight: 400;
-
-  color: #0f0f0f;
-  background-color: #f6f6f6;
-
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  -webkit-text-size-adjust: 100%;
-}
-
-.container {
-  margin: 0;
-  padding-top: 10vh;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  text-align: center;
-}
-
-.logo {
-  height: 6em;
-  padding: 1.5em;
-  will-change: filter;
-  transition: 0.75s;
-}
-
-.logo.tauri:hover {
-  filter: drop-shadow(0 0 2em #24c8db);
-}
-
-.row {
-  display: flex;
-  justify-content: center;
-}
-
-a {
-  font-weight: 500;
-  color: #646cff;
-  text-decoration: inherit;
-}
-
-a:hover {
-  color: #535bf2;
-}
-
-h1 {
-  text-align: center;
-}
-
-input,
-button {
-  border-radius: 8px;
-  border: 1px solid transparent;
-  padding: 0.6em 1.2em;
-  font-size: 1em;
-  font-weight: 500;
-  font-family: inherit;
-  color: #0f0f0f;
-  background-color: #ffffff;
-  transition: border-color 0.25s;
-  box-shadow: 0 2px 2px rgba(0, 0, 0, 0.2);
-}
-
-button {
-  cursor: pointer;
-}
-
-button:hover {
-  border-color: #396cd8;
-}
-button:active {
-  border-color: #396cd8;
-  background-color: #e8e8e8;
-}
-
-input,
-button {
-  outline: none;
-}
-
-#greet-input {
-  margin-right: 5px;
-}
-
-@media (prefers-color-scheme: dark) {
   :root {
-    color: #f6f6f6;
-    background-color: #2f2f2f;
+    font-family: Inter, Avenir, Helvetica, Arial, sans-serif;
+    color: #1f2937;
+    background: #f6f6f6;
+    font-synthesis: none;
+    text-rendering: optimizeLegibility;
   }
 
-  a:hover {
-    color: #24c8db;
+  .container {
+    width: min(32rem, calc(100% - 3rem));
+    margin: 0 auto;
+    padding-top: 12vh;
+    display: grid;
+    gap: 1rem;
   }
 
-  input,
+  h1 {
+    margin: 0 0 1rem;
+    text-align: center;
+  }
+
+  label {
+    font-weight: 600;
+  }
+
+  select,
   button {
-    color: #ffffff;
-    background-color: #0f0f0f98;
+    border: 1px solid #cbd5e1;
+    border-radius: 0.5rem;
+    padding: 0.75rem;
+    font: inherit;
+    background: white;
   }
-  button:active {
-    background-color: #0f0f0f69;
-  }
-}
 
+  button {
+    border-color: #2563eb;
+    color: white;
+    background: #2563eb;
+    cursor: pointer;
+  }
+
+  button.stop {
+    border-color: #dc2626;
+    background: #dc2626;
+  }
+
+  button:disabled {
+    cursor: default;
+    opacity: 0.6;
+  }
+
+  p {
+    margin: 0;
+  }
+
+  .recording {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .dot {
+    width: 0.65rem;
+    height: 0.65rem;
+    border-radius: 50%;
+    background: #dc2626;
+  }
+
+  .saved {
+    overflow-wrap: anywhere;
+  }
+
+  .error {
+    color: #dc2626;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color: #f3f4f6;
+      background: #202124;
+    }
+
+    select {
+      color: #f3f4f6;
+      background: #303136;
+    }
+  }
 </style>
