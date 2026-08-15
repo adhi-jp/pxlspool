@@ -53,6 +53,10 @@ cmd.exe /c 'pushd \\wsl.localhost\DISTRO\path\to\pixelspool && set CARGO_INCREME
 - npm 12 blocks postinstall scripts by default (`install-scripts` warning
   for esbuild). The platform binaries are installed as optional
   dependencies, so this is harmless.
+- `tauri dev`'s src-tauri file watcher does not receive change events over
+  the 9P share, so editing Rust code does NOT trigger a rebuild/restart of
+  the running app. After changing Rust sources, quit and relaunch
+  `npm run tauri dev` (vite's frontend watcher works because it polls).
 
 ## Repository conventions
 

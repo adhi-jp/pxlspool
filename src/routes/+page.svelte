@@ -24,6 +24,7 @@
   let selectedMonitorIndex = $state<number | undefined>(undefined);
   let selectedWindowHwnd = $state<number | undefined>(undefined);
   let withCursor = $state(true);
+  let withAudio = $state(true);
   let recording = $state(false);
   let busy = $state(false);
   let elapsedSeconds = $state(0);
@@ -93,7 +94,7 @@
     savedPath = "";
 
     try {
-      await invoke("start_recording", { target, withCursor });
+      await invoke("start_recording", { target, withCursor, withAudio });
       recording = true;
       startTimers();
     } catch (error) {
@@ -252,6 +253,11 @@
   <label class="checkbox">
     <input type="checkbox" bind:checked={withCursor} disabled={busy || recording} />
     Include cursor
+  </label>
+
+  <label class="checkbox">
+    <input type="checkbox" bind:checked={withAudio} disabled={busy || recording} />
+    Record system audio
   </label>
 
   <button

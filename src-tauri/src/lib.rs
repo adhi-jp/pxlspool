@@ -1,3 +1,4 @@
+mod audio;
 mod recording;
 
 use recording::RecordingState;

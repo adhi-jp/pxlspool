@@ -1,0 +1,418 @@
+//! Captures real audio with WASAPI loopback.
+//! The audio clock of the encoder advances by the cumulative sample count, so
+//! the shortfall against the wall clock is filled with silence to keep in sync with the video.
+//! The constants are a 0.2 s buffer allowance, a 0.1 s push chunk, a 0.8 s queue limit, and a 10 ms hysteresis.
+//! On an audio capture error, fall back to supplying silence; the recording itself continues.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use wasapi::{
+    initialize_mta, DeviceEnumerator, Direction, SampleType, StreamMode, WasapiError, WaveFormat,
+};
+
+const SAMPLE_RATE_HZ: usize = 48_000;
+const CHANNELS: usize = 2;
+const BITS: usize = 16;
+const SAMPLE_RATE: u64 = SAMPLE_RATE_HZ as u64;
+const BLOCK_ALIGN: usize = CHANNELS * BITS / 8;
+const CAPTURE_BUFFER_SAMPLES: u64 = 9_600;
+const PUSH_CHUNK_SAMPLES: u64 = 4_800;
+const MAX_QUEUED_SAMPLES: usize = 38_400;
+const HYSTERESIS_SAMPLES: u64 = 480;
+
+pub type FirstFrameSignal = Arc<OnceLock<Instant>>;
+pub type AudioSink = Arc<dyn Fn(&[u8]) -> AudioSinkResult + Send + Sync>;
+pub type AudioErrorSink = Arc<dyn Fn(String) + Send + Sync>;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum AudioSinkResult {
+    Sent,
+    Pending,
+    Done,
+    Failed,
+}
+
+pub struct AudioCapture {
+    thread: JoinHandle<()>,
+    stop: Arc<AtomicBool>,
+}
+
+impl AudioCapture {
+    pub fn start(
+        sink: AudioSink,
+        error_sink: AudioErrorSink,
+        first_frame: FirstFrameSignal,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+        let thread_stop = stop.clone();
+        let thread = thread::spawn(move || {
+            run_audio_thread(sink, error_sink, first_frame, thread_stop, ready_sender);
+        });
+
+        match ready_receiver.recv() {
+            Ok(Ok(())) => Ok(Self { thread, stop }),
+            Ok(Err(error)) => {
+                if thread.join().is_err() {
+                    eprintln!("The audio capture thread terminated abnormally");
+                }
+                Err(error)
+            }
+            Err(error) => {
+                if thread.join().is_err() {
+                    eprintln!("The audio capture thread terminated abnormally");
+                }
+                Err(format!(
+                    "Could not initialize the audio capture thread: {error}"
+                ))
+            }
+        }
+    }
+
+    pub fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    pub fn stop(self) -> Result<(), String> {
+        self.signal_stop();
+        let Self { thread, .. } = self;
+        thread
+            .join()
+            .map_err(|_| "The audio capture thread terminated abnormally".to_string())
+    }
+}
+
+fn run_audio_thread(
+    sink: AudioSink,
+    error_sink: AudioErrorSink,
+    first_frame: FirstFrameSignal,
+    stop: Arc<AtomicBool>,
+    ready_sender: mpsc::SyncSender<Result<(), String>>,
+) {
+    if let Err(error) = initialize_mta().ok() {
+        let _ = ready_sender.send(Err(format!("Failed to initialize COM for audio: {error}")));
+        return;
+    }
+
+    let enumerator = match DeviceEnumerator::new() {
+        Ok(enumerator) => enumerator,
+        Err(error) => {
+            let _ = ready_sender.send(Err(format!(
+                "Could not initialize the audio device list: {error}"
+            )));
+            return;
+        }
+    };
+    let device = match enumerator.get_default_device(&Direction::Render) {
+        Ok(device) => device,
+        Err(error) => {
+            let _ = ready_sender.send(Err(format!(
+                "Could not get the default audio output device: {error}"
+            )));
+            return;
+        }
+    };
+    let mut audio_client = match device.get_iaudioclient() {
+        Ok(client) => client,
+        Err(error) => {
+            let _ = ready_sender.send(Err(format!(
+                "Could not create the audio capture client: {error}"
+            )));
+            return;
+        }
+    };
+    let wave_format = WaveFormat::new(BITS, BITS, &SampleType::Int, SAMPLE_RATE_HZ, CHANNELS, None);
+    let stream_mode = StreamMode::EventsShared {
+        autoconvert: true,
+        buffer_duration_hns: 2_000_000,
+    };
+    if let Err(error) =
+        audio_client.initialize_client(&wave_format, &Direction::Capture, &stream_mode)
+    {
+        let _ = ready_sender.send(Err(format!(
+            "Could not initialize loopback audio: {error}"
+        )));
+        return;
+    }
+    let event_handle = match audio_client.set_get_eventhandle() {
+        Ok(handle) => handle,
+        Err(error) => {
+            let _ = ready_sender.send(Err(format!(
+                "Could not initialize the audio event: {error}"
+            )));
+            return;
+        }
+    };
+    let capture_client = match audio_client.get_audiocaptureclient() {
+        Ok(client) => client,
+        Err(error) => {
+            let _ = ready_sender.send(Err(format!(
+                "Could not create the audio input client: {error}"
+            )));
+            return;
+        }
+    };
+    if let Err(error) = audio_client.start_stream() {
+        let _ = ready_sender.send(Err(format!(
+            "Could not start loopback audio: {error}"
+        )));
+        return;
+    }
+    if ready_sender.send(Ok(())).is_err() {
+        let _ = audio_client.stop_stream();
+        return;
+    }
+
+    let mut queued_audio = VecDeque::new();
+    let mut capture_state = Some((event_handle, capture_client));
+    let mut wasapi_error_reported = false;
+    let t0 = loop {
+        if stop.load(Ordering::Acquire) {
+            let _ = audio_client.stop_stream();
+            return;
+        }
+        if let Some(first_frame) = first_frame.get() {
+            break *first_frame;
+        }
+
+        let capture_error = if let Some((event_handle, capture_client)) = capture_state.as_ref() {
+            match event_handle.wait_for_event(50) {
+                Ok(()) | Err(WasapiError::EventTimeout) => {
+                    if let Some(first_frame) = first_frame.get() {
+                        break *first_frame;
+                    }
+                    drain_capture_packets(capture_client, &mut queued_audio)
+                        .err()
+                        .map(|error| format!("Failed to capture system audio: {error}"))
+                }
+                Err(error) => Some(format!("Failed to wait for the system audio event: {error}")),
+            }
+        } else {
+            thread::sleep(Duration::from_millis(100));
+            None
+        };
+        if let Some(error) = capture_error {
+            report_wasapi_error_once(&error_sink, &mut wasapi_error_reported, error);
+            capture_state = None;
+        }
+        queued_audio.clear();
+    };
+
+    if let Some((_, capture_client)) = capture_state.as_ref() {
+        if let Err(error) = drain_capture_packets(capture_client, &mut queued_audio) {
+            report_wasapi_error_once(
+                &error_sink,
+                &mut wasapi_error_reported,
+                format!("Failed to capture system audio: {error}"),
+            );
+            capture_state = None;
+        }
+    }
+    queued_audio.clear();
+
+    let mut pushed_samples = 0_u64;
+    let stopped_by_flag = loop {
+        if stop.load(Ordering::Acquire) {
+            break true;
+        }
+
+        let capture_error = if let Some((event_handle, capture_client)) = capture_state.as_ref() {
+            match event_handle.wait_for_event(100) {
+                Ok(()) | Err(WasapiError::EventTimeout) => {
+                    drain_capture_packets(capture_client, &mut queued_audio)
+                        .err()
+                        .map(|error| format!("Failed to capture system audio: {error}"))
+                }
+                Err(error) => Some(format!("Failed to wait for the system audio event: {error}")),
+            }
+        } else {
+            thread::sleep(Duration::from_millis(100));
+            None
+        };
+        if let Some(error) = capture_error {
+            report_wasapi_error_once(&error_sink, &mut wasapi_error_reported, error);
+            capture_state = None;
+            queued_audio.clear();
+        }
+
+        if stop.load(Ordering::Acquire) {
+            break true;
+        }
+
+        trim_excess_audio(&mut queued_audio);
+        let target_samples = elapsed_samples(t0);
+        let queued_frames = (queued_audio.len() / BLOCK_ALIGN) as u64;
+        let silence_target = target_samples.saturating_sub(queued_frames);
+        if pushed_samples.saturating_add(HYSTERESIS_SAMPLES) < silence_target {
+            match push_silence(&sink, &stop, &mut pushed_samples, silence_target, true) {
+                PushResult::Continue => {}
+                PushResult::StopRequested => break true,
+                PushResult::SinkGone => break false,
+            }
+        }
+
+        match push_real_audio(
+            &sink,
+            &stop,
+            &mut queued_audio,
+            &mut pushed_samples,
+            target_samples,
+            true,
+        ) {
+            PushResult::Continue => {}
+            PushResult::StopRequested => break true,
+            PushResult::SinkGone => break false,
+        }
+    };
+
+    if stopped_by_flag {
+        if let Some((_, capture_client)) = capture_state.as_ref() {
+            if let Err(error) = drain_capture_packets(capture_client, &mut queued_audio) {
+                report_wasapi_error_once(
+                    &error_sink,
+                    &mut wasapi_error_reported,
+                    format!("Failed to capture system audio: {error}"),
+                );
+                queued_audio.clear();
+            }
+        }
+        trim_excess_audio(&mut queued_audio);
+        let target_samples = elapsed_samples(t0);
+        if push_real_audio(
+            &sink,
+            &stop,
+            &mut queued_audio,
+            &mut pushed_samples,
+            target_samples,
+            false,
+        ) != PushResult::SinkGone
+        {
+            let _ = push_silence(&sink, &stop, &mut pushed_samples, target_samples, false);
+        }
+    }
+
+    if let Err(error) = audio_client.stop_stream() {
+        eprintln!("Failed to stop the audio capture: {error}");
+    }
+}
+
+fn drain_capture_packets(
+    capture_client: &wasapi::AudioCaptureClient,
+    queued_audio: &mut VecDeque<u8>,
+) -> Result<(), WasapiError> {
+    loop {
+        match capture_client.get_next_packet_size()? {
+            Some(0) | None => return Ok(()),
+            Some(packet_frames) => {
+                let mut scratch = vec![0_u8; packet_frames as usize * BLOCK_ALIGN];
+                let (frames, buffer_info) = capture_client.read_from_device(&mut scratch)?;
+                let byte_len = frames as usize * BLOCK_ALIGN;
+                if buffer_info.flags.silent {
+                    queued_audio.resize(queued_audio.len().saturating_add(byte_len), 0_u8);
+                } else {
+                    queued_audio.extend(scratch[..byte_len].iter().copied());
+                }
+            }
+        }
+    }
+}
+
+fn report_wasapi_error_once(
+    error_sink: &AudioErrorSink,
+    wasapi_error_reported: &mut bool,
+    error: String,
+) {
+    if !*wasapi_error_reported {
+        error_sink(error);
+        *wasapi_error_reported = true;
+    }
+}
+
+fn elapsed_samples(t0: Instant) -> u64 {
+    let elapsed = t0.elapsed();
+    elapsed
+        .as_secs()
+        .saturating_mul(SAMPLE_RATE)
+        .saturating_add(
+            u64::from(elapsed.subsec_nanos()).saturating_mul(SAMPLE_RATE) / 1_000_000_000,
+        )
+}
+
+fn trim_excess_audio(queued_audio: &mut VecDeque<u8>) {
+    let max_bytes = MAX_QUEUED_SAMPLES.saturating_mul(BLOCK_ALIGN);
+    let excess_bytes = queued_audio.len().saturating_sub(max_bytes);
+    let aligned_excess = excess_bytes - excess_bytes % BLOCK_ALIGN;
+    drop(queued_audio.drain(..aligned_excess));
+}
+
+fn push_real_audio(
+    sink: &AudioSink,
+    stop: &Arc<AtomicBool>,
+    queued_audio: &mut VecDeque<u8>,
+    pushed_samples: &mut u64,
+    target_samples: u64,
+    observe_stop: bool,
+) -> PushResult {
+    let maximum_samples = target_samples.saturating_add(CAPTURE_BUFFER_SAMPLES);
+    let mut allowed_samples = maximum_samples.saturating_sub(*pushed_samples);
+
+    while allowed_samples > 0 && queued_audio.len() >= BLOCK_ALIGN {
+        if observe_stop && stop.load(Ordering::Acquire) {
+            return PushResult::StopRequested;
+        }
+        let queued_samples = (queued_audio.len() / BLOCK_ALIGN) as u64;
+        let chunk_samples = queued_samples.min(allowed_samples).min(PUSH_CHUNK_SAMPLES);
+        let chunk_bytes = chunk_samples as usize * BLOCK_ALIGN;
+        let buffer: Vec<u8> = queued_audio.drain(..chunk_bytes).collect();
+
+        match sink(&buffer) {
+            AudioSinkResult::Sent => {
+                *pushed_samples = pushed_samples.saturating_add(chunk_samples);
+                allowed_samples -= chunk_samples;
+            }
+            AudioSinkResult::Pending => return PushResult::Continue,
+            AudioSinkResult::Done | AudioSinkResult::Failed => return PushResult::SinkGone,
+        }
+    }
+
+    PushResult::Continue
+}
+
+fn push_silence(
+    sink: &AudioSink,
+    stop: &Arc<AtomicBool>,
+    pushed_samples: &mut u64,
+    target_samples: u64,
+    observe_stop: bool,
+) -> PushResult {
+    while *pushed_samples < target_samples {
+        if observe_stop && stop.load(Ordering::Acquire) {
+            return PushResult::StopRequested;
+        }
+        let chunk_samples = target_samples
+            .saturating_sub(*pushed_samples)
+            .min(PUSH_CHUNK_SAMPLES);
+        let silence = vec![0_u8; chunk_samples as usize * BLOCK_ALIGN];
+
+        match sink(&silence) {
+            AudioSinkResult::Sent => {
+                *pushed_samples = pushed_samples.saturating_add(chunk_samples);
+            }
+            AudioSinkResult::Pending => return PushResult::Continue,
+            AudioSinkResult::Done | AudioSinkResult::Failed => return PushResult::SinkGone,
+        }
+    }
+
+    PushResult::Continue
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PushResult {
+    Continue,
+    StopRequested,
+    SinkGone,
+}
