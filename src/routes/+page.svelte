@@ -18,20 +18,43 @@
     | { kind: "monitor"; monitor_index: number }
     | { kind: "window"; hwnd: number };
 
-  type CaptureFormat = "h264" | "lossless";
+  type Codec = "h264" | "hevc" | "lossless";
+  type Preset = "low" | "standard" | "high";
+
+  type AppSettings = {
+    codec: Codec;
+    preset: Preset;
+    fps: number;
+    save_dir: string;
+    with_audio: boolean;
+    with_cursor: boolean;
+    minimize_on_start: boolean;
+    hotkey_enabled: boolean;
+  };
 
   let monitors = $state<MonitorInfo[]>([]);
   let windows = $state<WindowInfo[]>([]);
   let captureMode = $state<"monitor" | "window">("monitor");
   let selectedMonitorIndex = $state<number | undefined>(undefined);
   let selectedWindowHwnd = $state<number | undefined>(undefined);
-  let withCursor = $state(true);
-  let withAudio = $state(true);
-  let format = $state<CaptureFormat>("h264");
+  let settings = $state<AppSettings>({
+    codec: "h264",
+    preset: "standard",
+    fps: 60,
+    save_dir: "",
+    with_audio: true,
+    with_cursor: true,
+    minimize_on_start: true,
+    hotkey_enabled: true,
+  });
+  let saveDirDraft = $state("");
+  let settingsLoaded = $state(false);
+  let initialized = $state(false);
   let recording = $state(false);
   let busy = $state(false);
   let elapsedSeconds = $state(0);
   let savedPath = $state("");
+  let savedByHotkey = $state(false);
   let errorMessage = $state("");
 
   let recordingStartedAt = 0;
@@ -40,13 +63,32 @@
   let polling = false;
 
   onMount(() => {
+    startStatusPolling();
     void initialize();
     return stopTimers;
+  });
+
+  $effect(() => {
+    if (!initialized) return;
+    const target = selectedTarget();
+    if (target !== undefined) {
+      void invoke("set_hotkey_target", { target }).catch((error) => {
+        errorMessage = formatError(error);
+      });
+    }
   });
 
   async function initialize() {
     busy = true;
     errorMessage = "";
+
+    try {
+      settings = await invoke<AppSettings>("get_settings");
+      saveDirDraft = settings.save_dir;
+      settingsLoaded = true;
+    } catch (error) {
+      errorMessage = formatError(error);
+    }
 
     try {
       monitors = await invoke<MonitorInfo[]>("list_monitors");
@@ -57,14 +99,13 @@
     }
 
     try {
-      if (await invoke<boolean>("is_recording")) {
-        recording = true;
-        startTimers();
-      }
+      recording = await invoke<boolean>("is_recording");
+      if (recording) startElapsedTimer();
     } catch (error) {
       errorMessage = formatError(error);
     } finally {
       busy = false;
+      initialized = true;
     }
   }
 
@@ -77,29 +118,24 @@
   }
 
   async function startRecording() {
-    let target: CaptureTarget;
-    if (captureMode === "monitor") {
-      if (selectedMonitorIndex === undefined) {
-        errorMessage = "Select a monitor to record";
-        return;
-      }
-      target = { kind: "monitor", monitor_index: selectedMonitorIndex };
-    } else {
-      if (selectedWindowHwnd === undefined) {
-        errorMessage = "Select a window to record";
-        return;
-      }
-      target = { kind: "window", hwnd: selectedWindowHwnd };
+    const target = selectedTarget();
+    if (target === undefined) {
+      errorMessage =
+        captureMode === "monitor"
+          ? "Select a monitor to record"
+          : "Select a window to record";
+      return;
     }
 
     busy = true;
     errorMessage = "";
     savedPath = "";
+    savedByHotkey = false;
 
     try {
-      await invoke("start_recording", { target, withCursor, withAudio, format });
+      await invoke("start_recording", { target });
       recording = true;
-      startTimers();
+      startElapsedTimer();
     } catch (error) {
       errorMessage = formatError(error);
     } finally {
@@ -110,10 +146,11 @@
   async function stopRecording() {
     busy = true;
     errorMessage = "";
-    stopTimers();
+    stopElapsedTimer();
 
     try {
       savedPath = await invoke<string>("stop_recording");
+      savedByHotkey = false;
     } catch (error) {
       errorMessage = formatError(error);
     } finally {
@@ -143,27 +180,90 @@
     }
   }
 
-  function targetIsSelected() {
-    return captureMode === "monitor"
-      ? selectedMonitorIndex !== undefined
-      : selectedWindowHwnd !== undefined;
+  function selectedTarget(): CaptureTarget | undefined {
+    if (captureMode === "monitor") {
+      return selectedMonitorIndex === undefined
+        ? undefined
+        : { kind: "monitor", monitor_index: selectedMonitorIndex };
+    }
+    return selectedWindowHwnd === undefined
+      ? undefined
+      : { kind: "window", hwnd: selectedWindowHwnd };
   }
 
-  function startTimers() {
-    stopTimers();
+  function targetIsSelected() {
+    return selectedTarget() !== undefined;
+  }
+
+  async function changeSetting<K extends keyof AppSettings>(
+    key: K,
+    value: AppSettings[K],
+  ) {
+    settings = { ...settings, [key]: value };
+    await persistSettings();
+  }
+
+  async function applySaveDir() {
+    settings = { ...settings, save_dir: saveDirDraft };
+    await persistSettings();
+  }
+
+  async function persistSettings() {
+    busy = true;
+    errorMessage = "";
+
+    try {
+      await invoke("update_settings", { settings: { ...settings } });
+    } catch (error) {
+      errorMessage = formatError(error);
+      try {
+        settings = await invoke<AppSettings>("get_settings");
+        saveDirDraft = settings.save_dir;
+      } catch (reloadError) {
+        errorMessage = `${errorMessage} / ${formatError(reloadError)}`;
+      }
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function revealSavedFile() {
+    if (!savedPath) return;
+    busy = true;
+    errorMessage = "";
+    try {
+      await invoke("reveal_in_folder", { path: savedPath });
+    } catch (error) {
+      errorMessage = formatError(error);
+    } finally {
+      busy = false;
+    }
+  }
+
+  function startElapsedTimer() {
+    stopElapsedTimer();
     recordingStartedAt = Date.now();
     elapsedSeconds = 0;
     elapsedTimer = setInterval(() => {
       elapsedSeconds = Math.floor((Date.now() - recordingStartedAt) / 1000);
     }, 250);
-    statusTimer = setInterval(() => void pollRecordingState(), 1000);
   }
 
-  function stopTimers() {
+  function startStatusPolling() {
+    if (statusTimer === undefined) {
+      statusTimer = setInterval(() => void pollRecordingState(), 1000);
+    }
+  }
+
+  function stopElapsedTimer() {
     if (elapsedTimer !== undefined) {
       clearInterval(elapsedTimer);
       elapsedTimer = undefined;
     }
+  }
+
+  function stopTimers() {
+    stopElapsedTimer();
     if (statusTimer !== undefined) {
       clearInterval(statusTimer);
       statusTimer = undefined;
@@ -171,12 +271,43 @@
   }
 
   async function pollRecordingState() {
-    if (polling || busy || !recording) return;
+    if (polling || busy) return;
     polling = true;
 
     try {
       const active = await invoke<boolean>("is_recording");
-      if (!active && recording && !busy) await stopRecording();
+      if (active) {
+        if (!recording) {
+          recording = true;
+          savedPath = "";
+          savedByHotkey = false;
+          startElapsedTimer();
+        }
+        return;
+      }
+
+      const lastPath = await invoke<string | null>("last_saved_path");
+      if (recording) {
+        stopElapsedTimer();
+        recording = false;
+        if (lastPath) {
+          savedPath = lastPath;
+          savedByHotkey = true;
+        } else {
+          busy = true;
+          try {
+            savedPath = await invoke<string>("stop_recording");
+            savedByHotkey = false;
+          } catch (error) {
+            errorMessage = formatError(error);
+          } finally {
+            busy = false;
+          }
+        }
+      } else if (lastPath && lastPath !== savedPath) {
+        savedPath = lastPath;
+        savedByHotkey = true;
+      }
     } catch (error) {
       errorMessage = formatError(error);
     } finally {
@@ -200,7 +331,7 @@
 <main class="container">
   <h1>pixelspool</h1>
 
-  <fieldset class="mode" disabled={busy || recording}>
+  <fieldset class="panel" disabled={busy || recording}>
     <legend>Recording target</legend>
     <div class="mode-options">
       <label>
@@ -212,62 +343,130 @@
         Window
       </label>
     </div>
-  </fieldset>
 
-  {#if captureMode === "monitor"}
-    <label for="monitor">Monitor to record</label>
-    <select
-      id="monitor"
-      bind:value={selectedMonitorIndex}
-      disabled={busy || recording || monitors.length === 0}
-    >
-      {#if monitors.length === 0}
-        <option value={undefined}>No monitors found</option>
-      {:else}
-        {#each monitors as monitor (monitor.index)}
-          <option value={monitor.index}>
-            {monitor.name} ({monitor.width} × {monitor.height})
-          </option>
-        {/each}
-      {/if}
-    </select>
-  {:else}
-    <label for="window">Window to record</label>
-    <div class="window-select">
+    {#if captureMode === "monitor"}
+      <label for="monitor">Monitor to record</label>
       <select
-        id="window"
-        bind:value={selectedWindowHwnd}
-        disabled={busy || recording || windows.length === 0}
+        id="monitor"
+        bind:value={selectedMonitorIndex}
+        disabled={monitors.length === 0}
       >
-        {#if windows.length === 0}
-          <option value={undefined}>No windows found</option>
+        {#if monitors.length === 0}
+          <option value={undefined}>No monitors found</option>
         {:else}
-          {#each windows as win (win.hwnd)}
-            <option value={win.hwnd}>{win.title}</option>
+          {#each monitors as monitor (monitor.index)}
+            <option value={monitor.index}>
+              {monitor.name} ({monitor.width} × {monitor.height})
+            </option>
           {/each}
         {/if}
       </select>
-      <button type="button" disabled={busy || recording} onclick={refreshWindows}>
-        Refresh
-      </button>
+    {:else}
+      <label for="window">Window to record</label>
+      <div class="inline">
+        <select
+          id="window"
+          bind:value={selectedWindowHwnd}
+          disabled={windows.length === 0}
+        >
+          {#if windows.length === 0}
+            <option value={undefined}>No windows found</option>
+          {:else}
+            {#each windows as win (win.hwnd)}
+              <option value={win.hwnd}>{win.title}</option>
+            {/each}
+          {/if}
+        </select>
+        <button type="button" class="secondary" onclick={refreshWindows}>Refresh</button>
+      </div>
+    {/if}
+  </fieldset>
+
+  <fieldset class="panel settings" disabled={busy || recording || !settingsLoaded}>
+    <legend>Settings</legend>
+
+    <label for="codec">Codec</label>
+    <select
+      id="codec"
+      value={settings.codec}
+      onchange={(event) =>
+        void changeSetting("codec", event.currentTarget.value as Codec)}
+    >
+      <option value="h264">H.264 (MP4)</option>
+      <option value="hevc">HEVC (MP4)</option>
+      <option value="lossless">Lossless (MKV)</option>
+    </select>
+
+    <label for="preset">Quality preset</label>
+    <select
+      id="preset"
+      value={settings.preset}
+      disabled={settings.codec === "lossless"}
+      onchange={(event) =>
+        void changeSetting("preset", event.currentTarget.value as Preset)}
+    >
+      <option value="low">Low</option>
+      <option value="standard">Standard</option>
+      <option value="high">High</option>
+    </select>
+
+    <label for="fps">Frame rate</label>
+    <select
+      id="fps"
+      value={settings.fps}
+      onchange={(event) =>
+        void changeSetting("fps", Number(event.currentTarget.value))}
+    >
+      <option value={30}>30 fps</option>
+      <option value={60}>60 fps</option>
+    </select>
+
+    <label for="save-dir">Save folder</label>
+    <div class="inline">
+      <input id="save-dir" type="text" bind:value={saveDirDraft} />
+      <button type="button" class="secondary" onclick={applySaveDir}>Apply</button>
     </div>
-  {/if}
 
-  <label class="checkbox">
-    <input type="checkbox" bind:checked={withCursor} disabled={busy || recording} />
-    Include cursor
-  </label>
+    <label class="checkbox">
+      <input
+        type="checkbox"
+        checked={settings.with_cursor}
+        onchange={(event) =>
+          void changeSetting("with_cursor", event.currentTarget.checked)}
+      />
+      Include cursor
+    </label>
 
-  <label class="checkbox">
-    <input type="checkbox" bind:checked={withAudio} disabled={busy || recording} />
-    Record system audio
-  </label>
+    <label class="checkbox">
+      <input
+        type="checkbox"
+        checked={settings.with_audio}
+        onchange={(event) =>
+          void changeSetting("with_audio", event.currentTarget.checked)}
+      />
+      Record system audio
+    </label>
 
-  <label for="format">Format</label>
-  <select id="format" bind:value={format} disabled={busy || recording}>
-    <option value="h264">H.264 (MP4)</option>
-    <option value="lossless">Lossless (MKV)</option>
-  </select>
+    <label class="checkbox">
+      <input
+        type="checkbox"
+        checked={settings.minimize_on_start}
+        onchange={(event) =>
+          void changeSetting("minimize_on_start", event.currentTarget.checked)}
+      />
+      Minimize when recording starts
+    </label>
+
+    <label class="checkbox">
+      <input
+        type="checkbox"
+        checked={settings.hotkey_enabled}
+        onchange={(event) =>
+          void changeSetting("hotkey_enabled", event.currentTarget.checked)}
+      />
+      Enable hotkey (Ctrl+Shift+F9)
+    </label>
+  </fieldset>
 
   <button
     class:stop={recording}
@@ -285,7 +484,20 @@
   {/if}
 
   {#if savedPath}
-    <p class="saved" aria-live="polite">Saved to: {savedPath}</p>
+    <div class="saved-row" aria-live="polite">
+      <p class="saved">
+        {savedByHotkey ? "Stopped by the hotkey. Saved to:" : "Saved to:"}
+        {savedPath}
+      </p>
+      <button
+        type="button"
+        class="secondary"
+        disabled={busy || recording}
+        onclick={revealSavedFile}
+      >
+        Open folder
+      </button>
+    </div>
   {/if}
 
   {#if errorMessage}
@@ -303,36 +515,44 @@
   }
 
   .container {
-    width: min(32rem, calc(100% - 3rem));
+    width: min(36rem, calc(100% - 3rem));
     margin: 0 auto;
-    padding-top: 12vh;
+    padding: 3rem 0;
     display: grid;
     gap: 1rem;
   }
 
   h1 {
-    margin: 0 0 1rem;
+    margin: 0 0 0.5rem;
     text-align: center;
   }
 
-  label {
+  label,
+  legend {
     font-weight: 600;
   }
 
-  .mode {
+  .panel {
     margin: 0;
-    padding: 0;
-    border: 0;
+    padding: 1rem;
+    border: 1px solid #d7dee8;
+    border-radius: 0.75rem;
+    display: grid;
+    gap: 0.75rem;
+    min-width: 0;
+  }
+
+  .settings {
+    background: rgba(255, 255, 255, 0.5);
   }
 
   .mode-options,
-  .window-select,
-  .checkbox {
+  .inline,
+  .checkbox,
+  .saved-row {
     display: flex;
     align-items: center;
     gap: 0.75rem;
-    /* Cancel the implicit min-width:auto of grid items so that even long window
-       titles fit within the container width */
     min-width: 0;
   }
 
@@ -341,12 +561,15 @@
     font-weight: 400;
   }
 
-  .window-select select {
+  .inline select,
+  .inline input,
+  .saved {
     min-width: 0;
     flex: 1;
   }
 
   select,
+  input[type="text"],
   button {
     border: 1px solid #cbd5e1;
     border-radius: 0.5rem;
@@ -362,12 +585,19 @@
     cursor: pointer;
   }
 
+  button.secondary {
+    flex: none;
+    color: #1d4ed8;
+    background: white;
+  }
+
   button.stop {
     border-color: #dc2626;
     background: #dc2626;
   }
 
-  button:disabled {
+  button:disabled,
+  fieldset:disabled {
     cursor: default;
     opacity: 0.6;
   }
@@ -405,7 +635,17 @@
       background: #202124;
     }
 
-    select {
+    .panel {
+      border-color: #4b5563;
+    }
+
+    .settings {
+      background: rgba(48, 49, 54, 0.55);
+    }
+
+    select,
+    input[type="text"],
+    button.secondary {
       color: #f3f4f6;
       background: #303136;
     }

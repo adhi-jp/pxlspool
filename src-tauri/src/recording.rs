@@ -1,7 +1,6 @@
-use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -9,9 +8,10 @@ use crate::audio::{
     AudioCapture, AudioErrorSink, AudioSink, AudioSinkResult, FirstFrameSignal, PcmWavFile,
 };
 use crate::lossless::{LosslessFlags, LosslessHandler, LosslessShared, LosslessTail};
+use crate::settings::{Codec, Settings as AppSettings, SettingsState};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::encoder::{
     AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoSettingsBuilder,
@@ -22,11 +22,10 @@ use windows_capture::graphics_capture_api::InternalCaptureControl;
 use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-    GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+    GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings,
+    Settings as CaptureSettings,
 };
 use windows_capture::window::Window;
-
-const VIDEO_BITRATE: u32 = 15_000_000;
 
 #[derive(Serialize)]
 pub struct MonitorInfo {
@@ -42,24 +41,25 @@ pub struct WindowInfo {
     title: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CaptureTarget {
     Monitor { monitor_index: usize },
     Window { hwnd: usize },
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CaptureFormat {
-    H264,
-    Lossless,
+enum StartTarget {
+    Selected(CaptureTarget),
+    PrimaryMonitor,
 }
 
 struct RecordingFlags {
     output_path: PathBuf,
     first_frame: FirstFrameSignal,
     with_audio: bool,
+    codec: Codec,
+    fps: u32,
+    bitrate: u32,
 }
 
 enum EncoderSlot {
@@ -73,6 +73,9 @@ struct RecordingHandler {
     output_path: PathBuf,
     first_frame: FirstFrameSignal,
     with_audio: bool,
+    codec: Codec,
+    fps: u32,
+    bitrate: u32,
     pipeline_error: Option<String>,
     encoder_failed: bool,
     closed: bool,
@@ -112,6 +115,9 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
             output_path: ctx.flags.output_path,
             first_frame: ctx.flags.first_frame,
             with_audio: ctx.flags.with_audio,
+            codec: ctx.flags.codec,
+            fps: ctx.flags.fps,
+            bitrate: ctx.flags.bitrate,
             pipeline_error: None,
             encoder_failed: false,
             closed: false,
@@ -127,10 +133,15 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
             // The video timeline is zero-based at the capture time of this frame, so take
             // the audio base time before creating the encoder (which takes a few hundred ms) as well.
             let first_frame_at = Instant::now();
+            let sub_type = match self.codec {
+                Codec::H264 => VideoSettingsSubType::H264,
+                Codec::Hevc => VideoSettingsSubType::HEVC,
+                Codec::Lossless => unreachable!(),
+            };
             let video_settings = VideoSettingsBuilder::new(frame.width(), frame.height())
-                .sub_type(VideoSettingsSubType::H264)
-                .frame_rate(60)
-                .bitrate(VIDEO_BITRATE);
+                .sub_type(sub_type)
+                .frame_rate(self.fps)
+                .bitrate(self.bitrate);
             let encoder = match VideoEncoder::new(
                 video_settings,
                 AudioSettingsBuilder::new().disabled(!self.with_audio),
@@ -215,6 +226,9 @@ struct ActiveSession {
 #[derive(Default)]
 pub struct RecordingState {
     session: Mutex<Option<ActiveSession>>,
+    hotkey_target: Mutex<Option<CaptureTarget>>,
+    last_saved_path: Mutex<Option<String>>,
+    hotkey_busy: AtomicBool,
 }
 
 impl RecordingState {
@@ -223,6 +237,44 @@ impl RecordingState {
             Ok(session) => session,
             Err(poisoned) => poisoned.into_inner(),
         }
+    }
+
+    fn hotkey_target(&self) -> Option<CaptureTarget> {
+        match self.hotkey_target.lock() {
+            Ok(target) => target.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn set_hotkey_target(&self, target: CaptureTarget) {
+        let mut stored = match self.hotkey_target.lock() {
+            Ok(target) => target,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *stored = Some(target);
+    }
+
+    fn last_saved_path(&self) -> Option<String> {
+        match self.last_saved_path.lock() {
+            Ok(path) => path.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn set_last_saved_path(&self, path: Option<String>) {
+        let mut stored = match self.last_saved_path.lock() {
+            Ok(path) => path,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *stored = path;
+    }
+}
+
+struct HotkeyBusyGuard<'a>(&'a AtomicBool);
+
+impl Drop for HotkeyBusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -279,12 +331,23 @@ pub fn list_windows() -> Result<Vec<WindowInfo>, String> {
 #[tauri::command(async)]
 pub fn start_recording(
     target: CaptureTarget,
-    with_cursor: bool,
-    with_audio: bool,
-    format: CaptureFormat,
+    app: AppHandle,
     state: State<'_, RecordingState>,
+    settings: State<'_, SettingsState>,
+) -> Result<(), String> {
+    let settings = settings.get();
+    start_recording_internal(StartTarget::Selected(target), &settings, state.inner())?;
+    minimize_after_start(&app, settings.minimize_on_start);
+    Ok(())
+}
+
+fn start_recording_internal(
+    target: StartTarget,
+    settings: &AppSettings,
+    state: &RecordingState,
 ) -> Result<(), String> {
     let mut session_slot = state.session();
+    state.set_last_saved_path(None);
     if let Some(existing) = session_slot.as_ref() {
         if !existing.capture.is_finished() {
             return Err("Already recording".to_string());
@@ -296,24 +359,18 @@ pub fn start_recording(
         let _ = stop_session(finished);
     }
 
-    let cursor_capture = if with_cursor {
+    let cursor_capture = if settings.with_cursor {
         CursorCaptureSettings::WithCursor
     } else {
         CursorCaptureSettings::WithoutCursor
     };
     match target {
-        CaptureTarget::Monitor { monitor_index } => {
+        StartTarget::Selected(CaptureTarget::Monitor { monitor_index }) => {
             let monitor = Monitor::from_index(monitor_index)
                 .map_err(|error| format!("Could not get the selected monitor: {error}"))?;
-            launch_for_item(
-                monitor,
-                cursor_capture,
-                with_audio,
-                format,
-                &mut session_slot,
-            )
+            launch_for_item(monitor, cursor_capture, settings, &mut session_slot)
         }
-        CaptureTarget::Window { hwnd } => {
+        StartTarget::Selected(CaptureTarget::Window { hwnd }) => {
             let window = Window::from_raw_hwnd(hwnd as *mut std::ffi::c_void);
             if !window.is_valid() {
                 return Err(
@@ -321,13 +378,12 @@ pub fn start_recording(
                         .to_string(),
                 );
             }
-            launch_for_item(
-                window,
-                cursor_capture,
-                with_audio,
-                format,
-                &mut session_slot,
-            )
+            launch_for_item(window, cursor_capture, settings, &mut session_slot)
+        }
+        StartTarget::PrimaryMonitor => {
+            let monitor = Monitor::primary()
+                .map_err(|error| format!("Could not get the primary monitor: {error}"))?;
+            launch_for_item(monitor, cursor_capture, settings, &mut session_slot)
         }
     }
 }
@@ -335,18 +391,17 @@ pub fn start_recording(
 fn launch_for_item<T>(
     item: T,
     cursor_capture: CursorCaptureSettings,
-    with_audio: bool,
-    format: CaptureFormat,
+    recording_settings: &AppSettings,
     session_slot: &mut Option<ActiveSession>,
 ) -> Result<(), String>
 where
     T: TryInto<GraphicsCaptureItemType> + Send + 'static,
 {
-    let output_path = create_output_path(format)?;
+    let output_path = create_output_path(recording_settings.codec, &recording_settings.save_dir)?;
     let first_frame = Arc::new(OnceLock::new());
-    match format {
-        CaptureFormat::H264 => {
-            let settings = Settings::new(
+    match recording_settings.codec {
+        Codec::H264 | Codec::Hevc => {
+            let settings = CaptureSettings::new(
                 item,
                 cursor_capture,
                 DrawBorderSettings::Default,
@@ -357,14 +412,25 @@ where
                 RecordingFlags {
                     output_path: output_path.clone(),
                     first_frame: first_frame.clone(),
-                    with_audio,
+                    with_audio: recording_settings.with_audio,
+                    codec: recording_settings.codec,
+                    fps: recording_settings.fps,
+                    bitrate: recording_settings
+                        .codec
+                        .bitrate(recording_settings.preset),
                 },
             );
-            launch_lossy_session(settings, output_path, first_frame, with_audio, session_slot)
+            launch_lossy_session(
+                settings,
+                output_path,
+                first_frame,
+                recording_settings.with_audio,
+                session_slot,
+            )
         }
-        CaptureFormat::Lossless => {
+        Codec::Lossless => {
             let shared = LosslessShared::new(first_frame.clone());
-            let settings = Settings::new(
+            let settings = CaptureSettings::new(
                 item,
                 cursor_capture,
                 DrawBorderSettings::Default,
@@ -379,7 +445,8 @@ where
                 output_path,
                 first_frame,
                 shared,
-                with_audio,
+                recording_settings.with_audio,
+                recording_settings.fps,
                 session_slot,
             )
         }
@@ -387,7 +454,7 @@ where
 }
 
 fn launch_lossy_session<T>(
-    settings: Settings<RecordingFlags, T>,
+    settings: CaptureSettings<RecordingFlags, T>,
     output_path: PathBuf,
     first_frame: FirstFrameSignal,
     with_audio: bool,
@@ -501,11 +568,12 @@ where
 }
 
 fn launch_lossless_session<T>(
-    settings: Settings<LosslessFlags, T>,
+    settings: CaptureSettings<LosslessFlags, T>,
     output_path: PathBuf,
     first_frame: FirstFrameSignal,
     shared: LosslessShared,
     with_audio: bool,
+    fps: u32,
     session_slot: &mut Option<ActiveSession>,
 ) -> Result<(), String>
 where
@@ -519,19 +587,24 @@ where
         }
     };
     let halt_handle = control.halt_handle();
-    let mut tail =
-        match LosslessTail::start(shared.clone(), halt_handle, output_path.clone(), with_audio) {
-            Ok(tail) => tail,
-            Err(error) => {
-                if control.is_finished() {
-                    let _ = control.wait();
-                } else {
-                    let _ = control.stop();
-                }
-                let _ = fs::remove_file(&output_path);
-                return Err(format!("Could not start recording: {error}"));
+    let mut tail = match LosslessTail::start(
+        shared.clone(),
+        halt_handle,
+        output_path.clone(),
+        with_audio,
+        fps,
+    ) {
+        Ok(tail) => tail,
+        Err(error) => {
+            if control.is_finished() {
+                let _ = control.wait();
+            } else {
+                let _ = control.stop();
             }
-        };
+            let _ = fs::remove_file(&output_path);
+            return Err(format!("Could not start recording: {error}"));
+        }
+    };
 
     let (audio, wav) = if with_audio {
         let error_shared = shared.clone();
@@ -588,21 +661,76 @@ fn cleanup_failed_lossless_start(
 
 #[tauri::command(async)]
 pub fn stop_recording(state: State<'_, RecordingState>) -> Result<String, String> {
+    stop_recording_internal(state.inner())
+}
+
+fn stop_recording_internal(state: &RecordingState) -> Result<String, String> {
     // Finalizing while holding the lock serializes it, so that no other start or
     // app exit (finalize_on_exit) runs during finalization.
     let mut session_slot = state.session();
     let session = session_slot
         .take()
         .ok_or_else(|| "Not recording".to_string())?;
-    stop_session(session)
+    let result = stop_session(session);
+    if let Ok(path) = &result {
+        state.set_last_saved_path(Some(path.clone()));
+    }
+    result
 }
 
 #[tauri::command(async)]
 pub fn is_recording(state: State<'_, RecordingState>) -> bool {
+    is_recording_internal(state.inner())
+}
+
+fn is_recording_internal(state: &RecordingState) -> bool {
     state
         .session()
         .as_ref()
         .is_some_and(|session| !session.capture.is_finished())
+}
+
+#[tauri::command]
+pub fn last_saved_path(state: State<'_, RecordingState>) -> Option<String> {
+    state.last_saved_path()
+}
+
+#[tauri::command]
+pub fn set_hotkey_target(target: CaptureTarget, state: State<'_, RecordingState>) {
+    state.set_hotkey_target(target);
+}
+
+#[tauri::command(async)]
+pub fn reveal_in_folder(path: String) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("No saved path to open was specified".to_string());
+    }
+    tauri_plugin_opener::reveal_item_in_dir(path)
+        .map_err(|error| format!("Could not open the save folder: {error}"))
+}
+
+pub fn toggle_from_hotkey(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<RecordingState>();
+    if state
+        .hotkey_busy
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Ok(());
+    }
+    let _busy_guard = HotkeyBusyGuard(&state.hotkey_busy);
+
+    if is_recording_internal(state.inner()) {
+        stop_recording_internal(state.inner()).map(|_| ())
+    } else {
+        let target = state
+            .hotkey_target()
+            .map_or(StartTarget::PrimaryMonitor, StartTarget::Selected);
+        let settings = app.state::<SettingsState>().get();
+        start_recording_internal(target, &settings, state.inner())?;
+        minimize_after_start(app, settings.minimize_on_start);
+        Ok(())
+    }
 }
 
 pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
@@ -616,18 +744,19 @@ pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
     }
 }
 
-fn create_output_path(format: CaptureFormat) -> Result<PathBuf, String> {
-    let user_profile =
-        env::var_os("USERPROFILE").ok_or_else(|| "USERPROFILE is not set".to_string())?;
-    let output_directory = PathBuf::from(user_profile)
-        .join("Videos")
-        .join("pixelspool");
+fn create_output_path(codec: Codec, save_dir: &str) -> Result<PathBuf, String> {
+    let output_directory = PathBuf::from(save_dir);
+    if !output_directory.is_absolute() {
+        return Err(
+            "Could not create the save folder: Specify an absolute path".to_string(),
+        );
+    }
     fs::create_dir_all(&output_directory)
         .map_err(|error| format!("Could not create the save folder: {error}"))?;
     let timestamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
-    let extension = match format {
-        CaptureFormat::H264 => "mp4",
-        CaptureFormat::Lossless => "mkv",
+    let extension = match codec {
+        Codec::H264 | Codec::Hevc => "mp4",
+        Codec::Lossless => "mkv",
     };
     let mut counter = 1;
     loop {
@@ -650,6 +779,19 @@ fn create_output_path(format: CaptureFormat) -> Result<PathBuf, String> {
                 return Err(format!("Could not create the output file: {error}"));
             }
         }
+    }
+}
+
+fn minimize_after_start(app: &AppHandle, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let Some(window) = app.get_webview_window("main") else {
+        eprintln!("Could not find the main window to minimize after recording started");
+        return;
+    };
+    if let Err(error) = window.minimize() {
+        eprintln!("Could not minimize the window after recording started: {error}");
     }
 }
 

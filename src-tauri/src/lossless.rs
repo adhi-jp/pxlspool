@@ -13,7 +13,6 @@ use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
 
-pub const LOSSLESS_FPS: u32 = 60;
 const FFMPEG_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_STOP_CATCH_UP_FRAMES: u32 = 300;
@@ -390,6 +389,7 @@ impl LosslessTail {
         halt_handle: Arc<AtomicBool>,
         final_path: PathBuf,
         with_audio: bool,
+        fps: u32,
     ) -> Result<Self, String> {
         let paths = LosslessPaths::new(final_path)?;
         let writer_stop = Arc::new(AtomicBool::new(false));
@@ -417,6 +417,7 @@ impl LosslessTail {
                     halt_handle,
                     video_path,
                     thread_child,
+                    fps,
                 );
             })
             .map_err(|error| {
@@ -653,6 +654,7 @@ fn run_writer(
     halt_handle: Arc<AtomicBool>,
     video_path: PathBuf,
     writer_child: Arc<Mutex<Option<FfmpegChildHandle>>>,
+    fps: u32,
 ) {
     let t0 = loop {
         if let Some(first_frame) = shared.first_frame().get() {
@@ -684,7 +686,7 @@ fn run_writer(
         return;
     }
 
-    let mut child = match spawn_video_encoder(width, height, &video_path) {
+    let mut child = match spawn_video_encoder(width, height, &video_path, fps) {
         Ok(child) => child,
         Err(error) => {
             report_writer_error(&shared, &halt_handle, error);
@@ -716,7 +718,7 @@ fn run_writer(
         }
         let elapsed_nanos = frame_index
             .saturating_mul(1_000_000_000)
-            .checked_div(u64::from(LOSSLESS_FPS))
+            .checked_div(u64::from(fps))
             .unwrap_or(u64::MAX);
         let deadline = t0
             .checked_add(Duration::from_nanos(elapsed_nanos))
@@ -845,7 +847,12 @@ fn report_writer_error(
     halt_handle.store(true, Ordering::Release);
 }
 
-fn spawn_video_encoder(width: u32, height: u32, output: &Path) -> Result<FfmpegChild, String> {
+fn spawn_video_encoder(
+    width: u32,
+    height: u32,
+    output: &Path,
+    fps: u32,
+) -> Result<FfmpegChild, String> {
     let ffmpeg = ffmpeg_path()?;
     let mut command = Command::new(ffmpeg);
     command
@@ -861,7 +868,7 @@ fn spawn_video_encoder(width: u32, height: u32, output: &Path) -> Result<FfmpegC
         ])
         .arg(format!("{width}x{height}"))
         .arg("-framerate")
-        .arg(LOSSLESS_FPS.to_string())
+        .arg(fps.to_string())
         .args(["-i", "pipe:", "-pix_fmt", "gbrp", "-c:v", "utvideo", "-y"])
         .arg(output)
         .stdin(Stdio::piped())
