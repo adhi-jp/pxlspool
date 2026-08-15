@@ -5,7 +5,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use chrono::Local;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::State;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::encoder::{
@@ -17,8 +17,9 @@ use windows_capture::graphics_capture_api::InternalCaptureControl;
 use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-    MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+    GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
+use windows_capture::window::Window;
 
 const VIDEO_BITRATE: u32 = 15_000_000;
 
@@ -30,25 +31,49 @@ pub struct MonitorInfo {
     height: u32,
 }
 
+#[derive(Serialize)]
+pub struct WindowInfo {
+    hwnd: usize,
+    title: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CaptureTarget {
+    Monitor { monitor_index: usize },
+    Window { hwnd: usize },
+}
+
 struct RecordingFlags {
-    width: u32,
-    height: u32,
     output_path: PathBuf,
 }
 
+enum EncoderSlot {
+    Pending,
+    Active(VideoEncoder),
+    Done,
+}
+
 struct RecordingHandler {
-    encoder: Option<VideoEncoder>,
+    encoder: EncoderSlot,
+    output_path: PathBuf,
     pipeline_error: Option<String>,
+    closed: bool,
 }
 
 impl RecordingHandler {
     fn finish_after_failure(&mut self, reason: String) {
-        let reason = match self.encoder.take() {
-            Some(encoder) => match encoder.finish() {
-                Ok(()) => reason,
-                Err(error) => format!("{reason}; also failed to finalize the MP4: {error}"),
-            },
-            None => reason,
+        let reason = if matches!(&self.encoder, EncoderSlot::Done) {
+            reason
+        } else {
+            match std::mem::replace(&mut self.encoder, EncoderSlot::Done) {
+                EncoderSlot::Active(encoder) => match encoder.finish() {
+                    Ok(()) => reason,
+                    Err(error) => format!("{reason}; also failed to finalize the MP4: {error}"),
+                },
+                EncoderSlot::Pending => reason,
+                EncoderSlot::Done => unreachable!(),
+            }
         };
 
         self.pipeline_error = Some(reason);
@@ -57,7 +82,13 @@ impl RecordingHandler {
 
 impl Drop for RecordingHandler {
     fn drop(&mut self) {
-        if let Some(encoder) = self.encoder.take() {
+        if matches!(&self.encoder, EncoderSlot::Done) {
+            return;
+        }
+
+        if let EncoderSlot::Active(encoder) =
+            std::mem::replace(&mut self.encoder, EncoderSlot::Done)
+        {
             if let Err(error) = encoder.finish() {
                 eprintln!("Failed to finalize the MP4: {error}");
             }
@@ -70,22 +101,11 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
     type Error = String;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        let flags = ctx.flags;
-        let video_settings = VideoSettingsBuilder::new(flags.width, flags.height)
-            .sub_type(VideoSettingsSubType::H264)
-            .frame_rate(60)
-            .bitrate(VIDEO_BITRATE);
-        let encoder = VideoEncoder::new(
-            video_settings,
-            AudioSettingsBuilder::new().disabled(true),
-            ContainerSettingsBuilder::new(),
-            &flags.output_path,
-        )
-        .map_err(|error| format!("Failed to initialize the encoder: {error}"))?;
-
         Ok(Self {
-            encoder: Some(encoder),
+            encoder: EncoderSlot::Pending,
+            output_path: ctx.flags.output_path,
             pipeline_error: None,
+            closed: false,
         })
     }
 
@@ -94,12 +114,37 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
         frame: &mut Frame,
         capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
-        let send_result = match self.encoder.as_mut() {
-            Some(encoder) => encoder.send_frame(frame),
-            None => {
+        if matches!(&self.encoder, EncoderSlot::Pending) {
+            let video_settings = VideoSettingsBuilder::new(frame.width(), frame.height())
+                .sub_type(VideoSettingsSubType::H264)
+                .frame_rate(60)
+                .bitrate(VIDEO_BITRATE);
+            let encoder = match VideoEncoder::new(
+                video_settings,
+                AudioSettingsBuilder::new().disabled(true),
+                ContainerSettingsBuilder::new(),
+                &self.output_path,
+            ) {
+                Ok(encoder) => encoder,
+                Err(error) => {
+                    self.pipeline_error = Some(format!(
+                        "Failed to initialize the encoder: {error}"
+                    ));
+                    self.encoder = EncoderSlot::Done;
+                    capture_control.stop();
+                    return Ok(());
+                }
+            };
+            self.encoder = EncoderSlot::Active(encoder);
+        }
+
+        let send_result = match &mut self.encoder {
+            EncoderSlot::Active(encoder) => encoder.send_frame(frame),
+            EncoderSlot::Done => {
                 capture_control.stop();
                 return Ok(());
             }
+            EncoderSlot::Pending => unreachable!(),
         };
 
         if let Err(error) = send_result {
@@ -111,8 +156,17 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
-        if self.pipeline_error.is_none() {
-            self.finish_after_failure("The capture target was closed".to_string());
+        self.closed = true;
+        if matches!(&self.encoder, EncoderSlot::Done) {
+            return Ok(());
+        }
+
+        if let EncoderSlot::Active(encoder) =
+            std::mem::replace(&mut self.encoder, EncoderSlot::Done)
+        {
+            if let Err(error) = encoder.finish() {
+                self.pipeline_error = Some(format!("Failed to finalize the MP4: {error}"));
+            }
         }
         Ok(())
     }
@@ -121,6 +175,7 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
 struct HandlerOutcome {
     pipeline_error: Option<String>,
     finish_error: Option<String>,
+    never_started: bool,
 }
 
 type CallbackFinalizer = Box<dyn FnOnce() -> HandlerOutcome + Send>;
@@ -175,9 +230,31 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
         .collect()
 }
 
+#[tauri::command]
+pub fn list_windows() -> Result<Vec<WindowInfo>, String> {
+    let windows = Window::enumerate()
+        .map_err(|error| format!("Could not get the window list: {error}"))?;
+
+    Ok(windows
+        .into_iter()
+        .filter_map(|window| {
+            let title = window.title().ok()?;
+            if title.is_empty() {
+                return None;
+            }
+
+            Some(WindowInfo {
+                hwnd: window.as_raw_hwnd() as usize,
+                title,
+            })
+        })
+        .collect())
+}
+
 #[tauri::command(async)]
 pub fn start_recording(
-    monitor_index: usize,
+    target: CaptureTarget,
+    with_cursor: bool,
     state: State<'_, RecordingState>,
 ) -> Result<(), String> {
     let mut session_slot = state.session();
@@ -192,30 +269,62 @@ pub fn start_recording(
         let _ = stop_session(finished);
     }
 
-    let monitor = Monitor::from_index(monitor_index)
-        .map_err(|error| format!("Could not get the selected monitor: {error}"))?;
-    let width = monitor
-        .width()
-        .map_err(|error| format!("Could not get the monitor width: {error}"))?;
-    let height = monitor
-        .height()
-        .map_err(|error| format!("Could not get the monitor height: {error}"))?;
-    let output_path = create_output_path()?;
+    let cursor_capture = if with_cursor {
+        CursorCaptureSettings::WithCursor
+    } else {
+        CursorCaptureSettings::WithoutCursor
+    };
+    match target {
+        CaptureTarget::Monitor { monitor_index } => {
+            let monitor = Monitor::from_index(monitor_index)
+                .map_err(|error| format!("Could not get the selected monitor: {error}"))?;
+            let output_path = create_output_path()?;
+            let settings = Settings::new(
+                monitor,
+                cursor_capture,
+                DrawBorderSettings::Default,
+                SecondaryWindowSettings::Default,
+                MinimumUpdateIntervalSettings::Default,
+                DirtyRegionSettings::Default,
+                ColorFormat::Bgra8,
+                RecordingFlags {
+                    output_path: output_path.clone(),
+                },
+            );
+            launch_session(settings, output_path, &mut session_slot)
+        }
+        CaptureTarget::Window { hwnd } => {
+            let window = Window::from_raw_hwnd(hwnd as *mut std::ffi::c_void);
+            if !window.is_valid() {
+                return Err("The selected window has already been closed. Refresh the window list and select again"
+                    .to_string());
+            }
+            let output_path = create_output_path()?;
+            let settings = Settings::new(
+                window,
+                cursor_capture,
+                DrawBorderSettings::Default,
+                SecondaryWindowSettings::Default,
+                MinimumUpdateIntervalSettings::Default,
+                DirtyRegionSettings::Default,
+                ColorFormat::Bgra8,
+                RecordingFlags {
+                    output_path: output_path.clone(),
+                },
+            );
+            launch_session(settings, output_path, &mut session_slot)
+        }
+    }
+}
 
-    let settings = Settings::new(
-        monitor,
-        CursorCaptureSettings::Default,
-        DrawBorderSettings::Default,
-        SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Default,
-        DirtyRegionSettings::Default,
-        ColorFormat::Bgra8,
-        RecordingFlags {
-            width,
-            height,
-            output_path: output_path.clone(),
-        },
-    );
+fn launch_session<T>(
+    settings: Settings<RecordingFlags, T>,
+    output_path: PathBuf,
+    session_slot: &mut Option<ActiveSession>,
+) -> Result<(), String>
+where
+    T: TryInto<GraphicsCaptureItemType> + Send + 'static,
+{
     let control = match RecordingHandler::start_free_threaded(settings) {
         Ok(control) => control,
         Err(error) => {
@@ -227,20 +336,26 @@ pub fn start_recording(
     let callback_finalizer = Box::new(move || {
         let mut handler = callback.lock();
         let pipeline_error = handler.pipeline_error.take();
-        let finish_error = match handler.encoder.take() {
-            Some(encoder) => encoder
-                .finish()
-                .err()
-                .map(|error| format!("Failed to finalize the MP4: {error}")),
-            None if pipeline_error.is_none() => {
-                Some("Encoder to finalize not found".to_string())
+        let (finish_error, never_started) = if matches!(&handler.encoder, EncoderSlot::Done) {
+            (None, false)
+        } else {
+            match std::mem::replace(&mut handler.encoder, EncoderSlot::Done) {
+                EncoderSlot::Active(encoder) => (
+                    encoder
+                        .finish()
+                        .err()
+                        .map(|error| format!("Failed to finalize the MP4: {error}")),
+                    false,
+                ),
+                EncoderSlot::Pending => (None, true),
+                EncoderSlot::Done => unreachable!(),
             }
-            None => None,
         };
 
         HandlerOutcome {
             pipeline_error,
             finish_error,
+            never_started,
         }
     });
 
@@ -322,10 +437,18 @@ fn stop_session(session: ActiveSession) -> Result<String, String> {
     } = session;
     let _recording_duration = started_at.elapsed();
 
-    let stop_error = control
-        .stop()
-        .err()
-        .map(|error| format!("Failed to stop the capture: {error}"));
+    let stop_error = if control.is_finished() {
+        /* The thread has already exited. stop() sends WM_QUIT, but the ID of an exited thread can be reused, so only join, and collect the error from the thread side. */
+        control
+            .wait()
+            .err()
+            .map(|error| format!("The capture thread exited with an error: {error}"))
+    } else {
+        control
+            .stop()
+            .err()
+            .map(|error| format!("Failed to stop the capture: {error}"))
+    };
     let outcome = callback_finalizer();
 
     let mut errors = Vec::new();
@@ -339,6 +462,10 @@ fn stop_session(session: ActiveSession) -> Result<String, String> {
         errors.push(error);
     }
 
+    if outcome.never_started && errors.is_empty() {
+        let _ = fs::remove_file(&output_path);
+        return Err("Failed to record: Could not receive any frames".to_string());
+    }
     if errors.is_empty() {
         Ok(output_path.to_string_lossy().into_owned())
     } else {

@@ -10,6 +10,7 @@ pub fn run() {
         .manage(RecordingState::default())
         .invoke_handler(tauri::generate_handler![
             recording::list_monitors,
+            recording::list_windows,
             recording::start_recording,
             recording::stop_recording,
             recording::is_recording

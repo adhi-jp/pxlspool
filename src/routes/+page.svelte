@@ -9,8 +9,21 @@
     height: number;
   };
 
+  type WindowInfo = {
+    hwnd: number;
+    title: string;
+  };
+
+  type CaptureTarget =
+    | { kind: "monitor"; monitor_index: number }
+    | { kind: "window"; hwnd: number };
+
   let monitors = $state<MonitorInfo[]>([]);
+  let windows = $state<WindowInfo[]>([]);
+  let captureMode = $state<"monitor" | "window">("monitor");
   let selectedMonitorIndex = $state<number | undefined>(undefined);
+  let selectedWindowHwnd = $state<number | undefined>(undefined);
+  let withCursor = $state(true);
   let recording = $state(false);
   let busy = $state(false);
   let elapsedSeconds = $state(0);
@@ -34,6 +47,7 @@
     try {
       monitors = await invoke<MonitorInfo[]>("list_monitors");
       selectedMonitorIndex = monitors[0]?.index;
+      await loadWindows();
     } catch (error) {
       errorMessage = formatError(error);
     }
@@ -59,9 +73,19 @@
   }
 
   async function startRecording() {
-    if (selectedMonitorIndex === undefined) {
-      errorMessage = "Select a monitor to record";
-      return;
+    let target: CaptureTarget;
+    if (captureMode === "monitor") {
+      if (selectedMonitorIndex === undefined) {
+        errorMessage = "Select a monitor to record";
+        return;
+      }
+      target = { kind: "monitor", monitor_index: selectedMonitorIndex };
+    } else {
+      if (selectedWindowHwnd === undefined) {
+        errorMessage = "Select a window to record";
+        return;
+      }
+      target = { kind: "window", hwnd: selectedWindowHwnd };
     }
 
     busy = true;
@@ -69,7 +93,7 @@
     savedPath = "";
 
     try {
-      await invoke("start_recording", { monitorIndex: selectedMonitorIndex });
+      await invoke("start_recording", { target, withCursor });
       recording = true;
       startTimers();
     } catch (error) {
@@ -92,6 +116,33 @@
       recording = false;
       busy = false;
     }
+  }
+
+  async function refreshWindows() {
+    busy = true;
+    errorMessage = "";
+
+    try {
+      await loadWindows();
+    } catch (error) {
+      errorMessage = formatError(error);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function loadWindows() {
+    const nextWindows = await invoke<WindowInfo[]>("list_windows");
+    windows = nextWindows;
+    if (!windows.some((win) => win.hwnd === selectedWindowHwnd)) {
+      selectedWindowHwnd = windows[0]?.hwnd;
+    }
+  }
+
+  function targetIsSelected() {
+    return captureMode === "monitor"
+      ? selectedMonitorIndex !== undefined
+      : selectedWindowHwnd !== undefined;
   }
 
   function startTimers() {
@@ -145,26 +196,67 @@
 <main class="container">
   <h1>pixelspool</h1>
 
-  <label for="monitor">Monitor to record</label>
-  <select
-    id="monitor"
-    bind:value={selectedMonitorIndex}
-    disabled={busy || recording || monitors.length === 0}
-  >
-    {#if monitors.length === 0}
-      <option value={undefined}>No monitors found</option>
-    {:else}
-      {#each monitors as monitor (monitor.index)}
-        <option value={monitor.index}>
-          {monitor.name} ({monitor.width} × {monitor.height})
-        </option>
-      {/each}
-    {/if}
-  </select>
+  <fieldset class="mode" disabled={busy || recording}>
+    <legend>Recording target</legend>
+    <div class="mode-options">
+      <label>
+        <input type="radio" value="monitor" bind:group={captureMode} />
+        Monitor
+      </label>
+      <label>
+        <input type="radio" value="window" bind:group={captureMode} />
+        Window
+      </label>
+    </div>
+  </fieldset>
+
+  {#if captureMode === "monitor"}
+    <label for="monitor">Monitor to record</label>
+    <select
+      id="monitor"
+      bind:value={selectedMonitorIndex}
+      disabled={busy || recording || monitors.length === 0}
+    >
+      {#if monitors.length === 0}
+        <option value={undefined}>No monitors found</option>
+      {:else}
+        {#each monitors as monitor (monitor.index)}
+          <option value={monitor.index}>
+            {monitor.name} ({monitor.width} × {monitor.height})
+          </option>
+        {/each}
+      {/if}
+    </select>
+  {:else}
+    <label for="window">Window to record</label>
+    <div class="window-select">
+      <select
+        id="window"
+        bind:value={selectedWindowHwnd}
+        disabled={busy || recording || windows.length === 0}
+      >
+        {#if windows.length === 0}
+          <option value={undefined}>No windows found</option>
+        {:else}
+          {#each windows as win (win.hwnd)}
+            <option value={win.hwnd}>{win.title}</option>
+          {/each}
+        {/if}
+      </select>
+      <button type="button" disabled={busy || recording} onclick={refreshWindows}>
+        Refresh
+      </button>
+    </div>
+  {/if}
+
+  <label class="checkbox">
+    <input type="checkbox" bind:checked={withCursor} disabled={busy || recording} />
+    Include cursor
+  </label>
 
   <button
     class:stop={recording}
-    disabled={busy || (!recording && selectedMonitorIndex === undefined)}
+    disabled={busy || (!recording && !targetIsSelected())}
     onclick={toggleRecording}
   >
     {busy ? "Processing…" : recording ? "Stop recording" : "Start recording"}
@@ -210,6 +302,33 @@
 
   label {
     font-weight: 600;
+  }
+
+  .mode {
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .mode-options,
+  .window-select,
+  .checkbox {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    /* Cancel the implicit min-width:auto of grid items so that even long window
+       titles fit within the container width */
+    min-width: 0;
+  }
+
+  .mode-options label,
+  .checkbox {
+    font-weight: 400;
+  }
+
+  .window-select select {
+    min-width: 0;
+    flex: 1;
   }
 
   select,
