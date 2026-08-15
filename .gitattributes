@@ -1,0 +1,9 @@
+# Normalize text to LF in the repository (working tree may be written by
+# both WSL and Windows toolchains)
+* text=auto
+
+# Binary assets
+*.png binary
+*.ico binary
+*.icns binary
+*.gif binary

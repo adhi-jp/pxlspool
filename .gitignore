@@ -1,0 +1,24 @@
+# Internal docs are kept out of version control (user instruction)
+/docs/
+
+# Dependencies
+node_modules/
+
+# Build outputs
+/build
+/.svelte-kit
+/package
+src-tauri/target/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Editor / OS
+.DS_Store
+vite.config.js.timestamp-*
+vite.config.ts.timestamp-*
+
+# Local agent tooling
+/skills-lock.json
