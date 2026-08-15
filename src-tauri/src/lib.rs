@@ -1,4 +1,5 @@
 mod audio;
+mod lossless;
 mod recording;
 
 use recording::RecordingState;

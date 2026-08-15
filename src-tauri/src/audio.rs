@@ -5,8 +5,11 @@
 //! On an audio capture error, fall back to supplying silence; the recording itself continues.
 
 use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -39,6 +42,138 @@ pub enum AudioSinkResult {
 pub struct AudioCapture {
     thread: JoinHandle<()>,
     stop: Arc<AtomicBool>,
+}
+
+pub struct PcmWavFile {
+    state: Arc<Mutex<PcmWavState>>,
+}
+
+struct PcmWavState {
+    file: File,
+    data_bytes: u32,
+    error: Option<String>,
+    finalized: bool,
+}
+
+impl PcmWavFile {
+    pub fn create(path: &Path, error_sink: AudioErrorSink) -> Result<(Self, AudioSink), String> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|error| format!("Could not create the temporary WAV file: {error}"))?;
+        file.write_all(&wav_header(0))
+            .map_err(|error| format!("Could not write the WAV header: {error}"))?;
+
+        let state = Arc::new(Mutex::new(PcmWavState {
+            file,
+            data_bytes: 0,
+            error: None,
+            finalized: false,
+        }));
+        let sink_state = state.clone();
+        let sink: AudioSink = Arc::new(move |buffer| {
+            let error = {
+                let mut state = match sink_state.lock() {
+                    Ok(state) => state,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if state.finalized {
+                    return AudioSinkResult::Done;
+                }
+                if state.error.is_some() {
+                    return AudioSinkResult::Failed;
+                }
+
+                let byte_count = match u32::try_from(buffer.len())
+                    .ok()
+                    .and_then(|length| state.data_bytes.checked_add(length))
+                    .filter(|byte_count| byte_count.checked_add(36).is_some())
+                {
+                    Some(byte_count) => byte_count,
+                    None => {
+                        let error = "The WAV data size exceeded the 4 GiB limit".to_string();
+                        state.error = Some(error.clone());
+                        return report_wav_sink_error(&error_sink, error);
+                    }
+                };
+                match state.file.write_all(buffer) {
+                    Ok(()) => {
+                        state.data_bytes = byte_count;
+                        None
+                    }
+                    Err(write_error) => {
+                        let error = format!("Could not write PCM audio to the WAV file: {write_error}");
+                        state.error = Some(error.clone());
+                        Some(error)
+                    }
+                }
+            };
+
+            if let Some(error) = error {
+                report_wav_sink_error(&error_sink, error)
+            } else {
+                AudioSinkResult::Sent
+            }
+        });
+
+        Ok((Self { state }, sink))
+    }
+
+    pub fn finalize(self) -> Result<(), String> {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if state.finalized {
+            return state.error.clone().map_or(Ok(()), Err);
+        }
+
+        let data_bytes = state.data_bytes;
+        let patch_result = (|| -> Result<(), std::io::Error> {
+            state.file.seek(SeekFrom::Start(4))?;
+            state
+                .file
+                .write_all(&data_bytes.saturating_add(36).to_le_bytes())?;
+            state.file.seek(SeekFrom::Start(40))?;
+            state.file.write_all(&data_bytes.to_le_bytes())?;
+            state.file.flush()
+        })();
+        state.finalized = true;
+
+        let patch_error = patch_result
+            .err()
+            .map(|error| format!("Could not finalize the WAV header size: {error}"));
+        match (state.error.take(), patch_error) {
+            (None, None) => Ok(()),
+            (Some(error), None) | (None, Some(error)) => Err(error),
+            (Some(write_error), Some(patch_error)) => Err(format!("{write_error} / {patch_error}")),
+        }
+    }
+}
+
+fn wav_header(data_bytes: u32) -> [u8; 44] {
+    let mut header = [0_u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&data_bytes.saturating_add(36).to_le_bytes());
+    header[8..12].copy_from_slice(b"WAVE");
+    header[12..16].copy_from_slice(b"fmt ");
+    header[16..20].copy_from_slice(&16_u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1_u16.to_le_bytes());
+    header[22..24].copy_from_slice(&(CHANNELS as u16).to_le_bytes());
+    header[24..28].copy_from_slice(&(SAMPLE_RATE_HZ as u32).to_le_bytes());
+    let byte_rate = SAMPLE_RATE_HZ as u32 * BLOCK_ALIGN as u32;
+    header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    header[32..34].copy_from_slice(&(BLOCK_ALIGN as u16).to_le_bytes());
+    header[34..36].copy_from_slice(&(BITS as u16).to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+    header
+}
+
+fn report_wav_sink_error(error_sink: &AudioErrorSink, error: String) -> AudioSinkResult {
+    error_sink(error);
+    AudioSinkResult::Failed
 }
 
 impl AudioCapture {

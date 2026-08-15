@@ -18,6 +18,8 @@
     | { kind: "monitor"; monitor_index: number }
     | { kind: "window"; hwnd: number };
 
+  type CaptureFormat = "h264" | "lossless";
+
   let monitors = $state<MonitorInfo[]>([]);
   let windows = $state<WindowInfo[]>([]);
   let captureMode = $state<"monitor" | "window">("monitor");
@@ -25,6 +27,7 @@
   let selectedWindowHwnd = $state<number | undefined>(undefined);
   let withCursor = $state(true);
   let withAudio = $state(true);
+  let format = $state<CaptureFormat>("h264");
   let recording = $state(false);
   let busy = $state(false);
   let elapsedSeconds = $state(0);
@@ -94,7 +97,7 @@
     savedPath = "";
 
     try {
-      await invoke("start_recording", { target, withCursor, withAudio });
+      await invoke("start_recording", { target, withCursor, withAudio, format });
       recording = true;
       startTimers();
     } catch (error) {
@@ -260,6 +263,12 @@
     Record system audio
   </label>
 
+  <label for="format">Format</label>
+  <select id="format" bind:value={format} disabled={busy || recording}>
+    <option value="h264">H.264 (MP4)</option>
+    <option value="lossless">Lossless (MKV)</option>
+  </select>
+
   <button
     class:stop={recording}
     disabled={busy || (!recording && !targetIsSelected())}
@@ -268,7 +277,7 @@
     {busy ? "Processing…" : recording ? "Stop recording" : "Start recording"}
   </button>
 
-  {#if recording}
+  {#if recording && !busy}
     <p class="recording" aria-live="polite">
       <span class="dot" aria-hidden="true"></span>
       Recording {formatElapsed(elapsedSeconds)}

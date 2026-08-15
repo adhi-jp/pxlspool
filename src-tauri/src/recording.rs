@@ -5,7 +5,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
-use crate::audio::{AudioCapture, AudioErrorSink, AudioSink, AudioSinkResult, FirstFrameSignal};
+use crate::audio::{
+    AudioCapture, AudioErrorSink, AudioSink, AudioSinkResult, FirstFrameSignal, PcmWavFile,
+};
+use crate::lossless::{LosslessFlags, LosslessHandler, LosslessShared, LosslessTail};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -44,6 +47,13 @@ pub struct WindowInfo {
 pub enum CaptureTarget {
     Monitor { monitor_index: usize },
     Window { hwnd: usize },
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureFormat {
+    H264,
+    Lossless,
 }
 
 struct RecordingFlags {
@@ -174,10 +184,30 @@ struct HandlerOutcome {
 
 type CallbackFinalizer = Box<dyn FnOnce() -> HandlerOutcome + Send>;
 
+enum ActiveCapture {
+    Lossy {
+        control: CaptureControl<RecordingHandler, String>,
+        callback_finalizer: CallbackFinalizer,
+    },
+    Lossless {
+        control: CaptureControl<LosslessHandler, String>,
+        tail: LosslessTail,
+    },
+}
+
+impl ActiveCapture {
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Lossy { control, .. } => control.is_finished(),
+            Self::Lossless { control, .. } => control.is_finished(),
+        }
+    }
+}
+
 struct ActiveSession {
-    control: CaptureControl<RecordingHandler, String>,
+    capture: ActiveCapture,
     audio: Option<AudioCapture>,
-    callback_finalizer: CallbackFinalizer,
+    wav: Option<PcmWavFile>,
     output_path: PathBuf,
     started_at: Instant,
 }
@@ -251,11 +281,12 @@ pub fn start_recording(
     target: CaptureTarget,
     with_cursor: bool,
     with_audio: bool,
+    format: CaptureFormat,
     state: State<'_, RecordingState>,
 ) -> Result<(), String> {
     let mut session_slot = state.session();
     if let Some(existing) = session_slot.as_ref() {
-        if !existing.control.is_finished() {
+        if !existing.capture.is_finished() {
             return Err("Already recording".to_string());
         }
     }
@@ -274,40 +305,49 @@ pub fn start_recording(
         CaptureTarget::Monitor { monitor_index } => {
             let monitor = Monitor::from_index(monitor_index)
                 .map_err(|error| format!("Could not get the selected monitor: {error}"))?;
-            let output_path = create_output_path()?;
-            let first_frame = Arc::new(OnceLock::new());
-            let settings = Settings::new(
+            launch_for_item(
                 monitor,
                 cursor_capture,
-                DrawBorderSettings::Default,
-                SecondaryWindowSettings::Default,
-                MinimumUpdateIntervalSettings::Default,
-                DirtyRegionSettings::Default,
-                ColorFormat::Bgra8,
-                RecordingFlags {
-                    output_path: output_path.clone(),
-                    first_frame: first_frame.clone(),
-                    with_audio,
-                },
-            );
-            launch_session(
-                settings,
-                output_path,
-                first_frame,
                 with_audio,
+                format,
                 &mut session_slot,
             )
         }
         CaptureTarget::Window { hwnd } => {
             let window = Window::from_raw_hwnd(hwnd as *mut std::ffi::c_void);
             if !window.is_valid() {
-                return Err("The selected window has already been closed. Refresh the window list and select again"
-                    .to_string());
+                return Err(
+                    "The selected window has already been closed. Refresh the window list and select again"
+                        .to_string(),
+                );
             }
-            let output_path = create_output_path()?;
-            let first_frame = Arc::new(OnceLock::new());
-            let settings = Settings::new(
+            launch_for_item(
                 window,
+                cursor_capture,
+                with_audio,
+                format,
+                &mut session_slot,
+            )
+        }
+    }
+}
+
+fn launch_for_item<T>(
+    item: T,
+    cursor_capture: CursorCaptureSettings,
+    with_audio: bool,
+    format: CaptureFormat,
+    session_slot: &mut Option<ActiveSession>,
+) -> Result<(), String>
+where
+    T: TryInto<GraphicsCaptureItemType> + Send + 'static,
+{
+    let output_path = create_output_path(format)?;
+    let first_frame = Arc::new(OnceLock::new());
+    match format {
+        CaptureFormat::H264 => {
+            let settings = Settings::new(
+                item,
                 cursor_capture,
                 DrawBorderSettings::Default,
                 SecondaryWindowSettings::Default,
@@ -320,18 +360,33 @@ pub fn start_recording(
                     with_audio,
                 },
             );
-            launch_session(
+            launch_lossy_session(settings, output_path, first_frame, with_audio, session_slot)
+        }
+        CaptureFormat::Lossless => {
+            let shared = LosslessShared::new(first_frame.clone());
+            let settings = Settings::new(
+                item,
+                cursor_capture,
+                DrawBorderSettings::Default,
+                SecondaryWindowSettings::Default,
+                MinimumUpdateIntervalSettings::Default,
+                DirtyRegionSettings::Default,
+                ColorFormat::Bgra8,
+                shared.flags(),
+            );
+            launch_lossless_session(
                 settings,
                 output_path,
                 first_frame,
+                shared,
                 with_audio,
-                &mut session_slot,
+                session_slot,
             )
         }
     }
 }
 
-fn launch_session<T>(
+fn launch_lossy_session<T>(
     settings: Settings<RecordingFlags, T>,
     output_path: PathBuf,
     first_frame: FirstFrameSignal,
@@ -411,9 +466,12 @@ where
             Ok(audio) => Some(audio),
             Err(audio_error) => {
                 let failed_session = ActiveSession {
-                    control,
+                    capture: ActiveCapture::Lossy {
+                        control,
+                        callback_finalizer,
+                    },
                     audio: None,
-                    callback_finalizer,
+                    wav: None,
                     output_path: output_path.clone(),
                     started_at: Instant::now(),
                 };
@@ -429,14 +487,103 @@ where
     };
 
     *session_slot = Some(ActiveSession {
-        control,
+        capture: ActiveCapture::Lossy {
+            control,
+            callback_finalizer,
+        },
         audio,
-        callback_finalizer,
+        wav: None,
         output_path,
         started_at: Instant::now(),
     });
 
     Ok(())
+}
+
+fn launch_lossless_session<T>(
+    settings: Settings<LosslessFlags, T>,
+    output_path: PathBuf,
+    first_frame: FirstFrameSignal,
+    shared: LosslessShared,
+    with_audio: bool,
+    session_slot: &mut Option<ActiveSession>,
+) -> Result<(), String>
+where
+    T: TryInto<GraphicsCaptureItemType> + Send + 'static,
+{
+    let control = match LosslessHandler::start_free_threaded(settings) {
+        Ok(control) => control,
+        Err(error) => {
+            let _ = fs::remove_file(&output_path);
+            return Err(format!("Could not start recording: {error}"));
+        }
+    };
+    let halt_handle = control.halt_handle();
+    let mut tail =
+        match LosslessTail::start(shared.clone(), halt_handle, output_path.clone(), with_audio) {
+            Ok(tail) => tail,
+            Err(error) => {
+                if control.is_finished() {
+                    let _ = control.wait();
+                } else {
+                    let _ = control.stop();
+                }
+                let _ = fs::remove_file(&output_path);
+                return Err(format!("Could not start recording: {error}"));
+            }
+        };
+
+    let (audio, wav) = if with_audio {
+        let error_shared = shared.clone();
+        let error_sink: AudioErrorSink = Arc::new(move |error| {
+            error_shared.record_audio_error(error);
+        });
+        let (wav, sink) = match PcmWavFile::create(tail.audio_path(), error_sink.clone()) {
+            Ok(wav) => wav,
+            Err(error) => {
+                cleanup_failed_lossless_start(control, None, &mut tail);
+                return Err(format!("Could not start recording: {error}"));
+            }
+        };
+        let audio_stop = Arc::new(AtomicBool::new(false));
+        match AudioCapture::start(sink, error_sink, first_frame, audio_stop) {
+            Ok(audio) => (Some(audio), Some(wav)),
+            Err(error) => {
+                cleanup_failed_lossless_start(control, Some(wav), &mut tail);
+                return Err(format!("Could not start recording: {error}"));
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    *session_slot = Some(ActiveSession {
+        capture: ActiveCapture::Lossless { control, tail },
+        audio,
+        wav,
+        output_path,
+        started_at: Instant::now(),
+    });
+
+    Ok(())
+}
+
+fn cleanup_failed_lossless_start(
+    control: CaptureControl<LosslessHandler, String>,
+    wav: Option<PcmWavFile>,
+    tail: &mut LosslessTail,
+) {
+    tail.signal_writer_stop();
+    if control.is_finished() {
+        let _ = control.wait();
+    } else {
+        let _ = control.stop();
+    }
+    if let Some(wav) = wav {
+        let _ = wav.finalize();
+    }
+    tail.stop_writer();
+    tail.cleanup_all();
 }
 
 #[tauri::command(async)]
@@ -455,12 +602,12 @@ pub fn is_recording(state: State<'_, RecordingState>) -> bool {
     state
         .session()
         .as_ref()
-        .is_some_and(|session| !session.control.is_finished())
+        .is_some_and(|session| !session.capture.is_finished())
 }
 
 pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
     // Taking the lock waits for an ongoing stop_recording to complete finalize before
-    // the exit check (so the process does not end during finalize and corrupt the MP4).
+    // the exit check (so the process does not end during finalize and corrupt the recording).
     let mut session_slot = state.session();
     if let Some(session) = session_slot.take() {
         stop_session(session).map(|_| ())
@@ -469,26 +616,34 @@ pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
     }
 }
 
-fn create_output_path() -> Result<PathBuf, String> {
-    let user_profile = env::var_os("USERPROFILE")
-        .ok_or_else(|| "USERPROFILE is not set".to_string())?;
+fn create_output_path(format: CaptureFormat) -> Result<PathBuf, String> {
+    let user_profile =
+        env::var_os("USERPROFILE").ok_or_else(|| "USERPROFILE is not set".to_string())?;
     let output_directory = PathBuf::from(user_profile)
         .join("Videos")
         .join("pixelspool");
     fs::create_dir_all(&output_directory)
         .map_err(|error| format!("Could not create the save folder: {error}"))?;
     let timestamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let extension = match format {
+        CaptureFormat::H264 => "mp4",
+        CaptureFormat::Lossless => "mkv",
+    };
     let mut counter = 1;
     loop {
         let filename = if counter == 1 {
-            format!("pixelspool_{timestamp}.mp4")
+            format!("pixelspool_{timestamp}.{extension}")
         } else {
-            format!("pixelspool_{timestamp}_{counter}.mp4")
+            format!("pixelspool_{timestamp}_{counter}.{extension}")
         };
         let path = output_directory.join(filename);
         // Claim the file name atomically with create_new (so multiple instances do not overwrite each other).
-        // The encoder overwrites the claimed empty file right after.
-        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        // The claimed empty file is replaced with the finished file by the finalization of each format.
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
             Ok(_) => return Ok(path),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => counter += 1,
             Err(error) => {
@@ -500,18 +655,36 @@ fn create_output_path() -> Result<PathBuf, String> {
 
 fn stop_session(session: ActiveSession) -> Result<String, String> {
     let ActiveSession {
-        control,
+        capture,
         audio,
-        callback_finalizer,
+        wav,
         output_path,
         started_at,
     } = session;
     let _recording_duration = started_at.elapsed();
 
-    // Stop order: set the flag first to stop the audio feed, and keep the order capture join → audio join → finalize.
+    // Set the audio stop flag first so that, in either format, the audio thread does not keep
+    // supplying data during the capture join.
     if let Some(audio) = audio.as_ref() {
         audio.signal_stop();
     }
+    match capture {
+        ActiveCapture::Lossy {
+            control,
+            callback_finalizer,
+        } => stop_lossy_session(control, audio, callback_finalizer, output_path),
+        ActiveCapture::Lossless { control, tail } => {
+            stop_lossless_session(control, audio, wav, tail)
+        }
+    }
+}
+
+fn stop_lossy_session(
+    control: CaptureControl<RecordingHandler, String>,
+    audio: Option<AudioCapture>,
+    callback_finalizer: CallbackFinalizer,
+    output_path: PathBuf,
+) -> Result<String, String> {
     let stop_error = if control.is_finished() {
         /* The thread has already exited. stop() sends WM_QUIT, but the ID of an exited thread can be reused, so only join, and collect the error from the thread side. */
         control
@@ -554,5 +727,104 @@ fn stop_session(session: ActiveSession) -> Result<String, String> {
         Ok(output_path.to_string_lossy().into_owned())
     } else {
         Err(format!("Recording failed: {}", errors.join(" / ")))
+    }
+}
+
+fn stop_lossless_session(
+    control: CaptureControl<LosslessHandler, String>,
+    audio: Option<AudioCapture>,
+    wav: Option<PcmWavFile>,
+    mut tail: LosslessTail,
+) -> Result<String, String> {
+    // Latch the stop time first so that, during the capture and audio join, copied frames
+    // do not extend past the user's stop operation.
+    tail.signal_writer_stop();
+    let stop_error = if control.is_finished() {
+        control
+            .wait()
+            .err()
+            .map(|error| format!("The capture thread exited with an error: {error}"))
+    } else {
+        control
+            .stop()
+            .err()
+            .map(|error| format!("Failed to stop the capture: {error}"))
+    };
+    let audio_stop_error = audio.and_then(|audio| {
+        audio
+            .stop()
+            .err()
+            .map(|error| format!("Failed to stop the audio capture: {error}"))
+    });
+    let wav_error = wav.and_then(|wav| {
+        wav.finalize()
+            .err()
+            .map(|error| format!("Failed to finalize the PCM audio file: {error}"))
+    });
+    tail.stop_writer();
+
+    let never_received = tail.never_received();
+    let mut pipeline_errors = Vec::new();
+    if let Some(error) = tail.take_error() {
+        pipeline_errors.push(error);
+    }
+    if let Some(error) = stop_error {
+        pipeline_errors.push(error);
+    }
+
+    let mut audio_errors = Vec::new();
+    if let Some(error) = tail.take_audio_error() {
+        push_unique_error(&mut audio_errors, error);
+    }
+    if let Some(error) = audio_stop_error {
+        push_unique_error(&mut audio_errors, error);
+    }
+    if let Some(error) = wav_error {
+        push_unique_error(&mut audio_errors, error);
+    }
+
+    if never_received {
+        tail.cleanup_all();
+        return Err("Failed to record: Could not receive any frames".to_string());
+    }
+    if !pipeline_errors.is_empty() {
+        pipeline_errors.extend(audio_errors);
+        tail.discard_claim();
+        return Err(format!(
+            "Recording failed: {} / Temporary files kept: {}",
+            pipeline_errors.join(" / "),
+            tail.temp_paths()
+        ));
+    }
+    if !audio_errors.is_empty() {
+        return match tail.finalize_after_audio_error() {
+            Ok((saved_path, mux_error)) => {
+                if let Some(error) = mux_error {
+                    push_unique_error(&mut audio_errors, error);
+                }
+                Err(format!(
+                    "Recording failed: {} / Video saved: {saved_path}",
+                    audio_errors.join(" / ")
+                ))
+            }
+            Err(error) => Err(format!(
+                "Recording failed: {} / {error} / Temporary files kept: {}",
+                audio_errors.join(" / "),
+                tail.temp_paths()
+            )),
+        };
+    }
+
+    tail.finalize_output().map_err(|error| {
+        format!(
+            "Recording failed: {error} / Temporary files kept: {}",
+            tail.temp_paths()
+        )
+    })
+}
+
+fn push_unique_error(errors: &mut Vec<String>, error: String) {
+    if !errors.contains(&error) {
+        errors.push(error);
     }
 }

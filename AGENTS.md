@@ -58,6 +58,21 @@ cmd.exe /c 'pushd \\wsl.localhost\DISTRO\path\to\pixelspool && set CARGO_INCREME
   the running app. After changing Rust sources, quit and relaunch
   `npm run tauri dev` (vite's frontend watcher works because it polls).
 
+## Sidecar binaries
+
+`src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe` is required for
+lossless recording but is not committed (~100MB). Use an **LGPL** build so
+the app can be distributed without GPL obligations: download
+`ffmpeg-master-latest-win64-lgpl.zip` from
+https://github.com/BtbN/FFmpeg-Builds/releases and place `bin/ffmpeg.exe`
+from the archive at that path. pixelspool only needs ffmpeg-native
+components (Ut Video, FLAC, rawvideo, MKV mux); the BtbN LGPL build was
+verified to include them (`ffmpeg -encoders` shows `utvideo` and `flac`,
+`ffmpeg -L` reports LGPL v3). Re-verify those two commands if switching
+to a different build. When packaging for distribution, bundle ffmpeg's
+LGPL license text and a pointer to its source (the BtbN release page
+links it).
+
 ## Repository conventions
 
 - `docs/` is intentionally untracked (kept out of git).
