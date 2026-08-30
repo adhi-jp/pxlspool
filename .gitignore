@@ -25,3 +25,5 @@ vite.config.ts.timestamp-*
 
 # Local agent tooling
 /skills-lock.json
+/.agents/
+/.claude/
