@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::audio::{
     AudioCapture, AudioErrorSink, AudioSink, AudioSinkResult, FirstFrameSignal, PcmWavFile,
@@ -70,12 +70,15 @@ enum EncoderSlot {
 
 struct RecordingHandler {
     encoder: EncoderSlot,
+    encoder_size: Option<(u32, u32)>,
     output_path: PathBuf,
     first_frame: FirstFrameSignal,
     with_audio: bool,
     codec: Codec,
     fps: u32,
     bitrate: u32,
+    readback: Vec<u8>,
+    send_buffer: Vec<u8>,
     pipeline_error: Option<String>,
     encoder_failed: bool,
     closed: bool,
@@ -86,6 +89,68 @@ impl RecordingHandler {
         if self.pipeline_error.is_none() {
             self.pipeline_error = Some(reason);
         }
+    }
+
+    // Read the frame pixels back to the CPU and pack them into send_buffer as BGRA bytes at the
+    // encoder dimensions. Returns the capture time in 100 ns units.
+    //
+    // send_frame (texture passing) is not used: windows-capture 2.0.1 passes the texture of a
+    // one-buffer frame pool to the asynchronous encode queue without copying it, so the encoder
+    // reading the texture and the next frame being written into it
+    // race, and the video gets a horizontal tear (tearing).
+    // send_frame_buffer, which sends an owned copy, does not have this race.
+    fn prepare_frame_bytes(&mut self, frame: &mut Frame) -> Result<i64, String> {
+        let Some((target_width, target_height)) = self.encoder_size else {
+            return Err("The encoder dimensions are not set".to_string());
+        };
+        let timestamp = frame
+            .timestamp()
+            .map_err(|error| format!("Could not get the frame capture time: {error}"))?
+            .Duration;
+        let width = frame.width();
+        let height = frame.height();
+        let frame_buffer = frame
+            .buffer()
+            .map_err(|error| format!("Could not read the frame back to the CPU: {error}"))?;
+        let pixels = frame_buffer.as_nopadding_buffer(&mut self.readback);
+        let expected_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|count| count.checked_mul(4))
+            .ok_or_else(|| "The frame size is too large".to_string())?;
+        if pixels.len() != expected_bytes {
+            return Err(format!(
+                "Invalid BGRA frame size (expected {expected_bytes}, got {})",
+                pixels.len()
+            ));
+        }
+
+        let target_row_bytes = (target_width as usize) * 4;
+        let target_bytes = (target_width as usize)
+            .checked_mul(target_height as usize)
+            .and_then(|count| count.checked_mul(4))
+            .ok_or_else(|| "The frame size is too large".to_string())?;
+        if self.send_buffer.len() != target_bytes {
+            self.send_buffer.resize(target_bytes, 0);
+        }
+        if width < target_width || height < target_height {
+            // The encoder dimensions cannot change even after a window resize, so
+            // crop anchored at the top left, pad the margin with black, and keep recording.
+            // (not needed when both sides are at least the target, because the copy below overwrites every byte)
+            self.send_buffer.fill(0);
+        }
+
+        let source_row_bytes = (width as usize) * 4;
+        let copy_rows = height.min(target_height) as usize;
+        let copy_bytes = (width.min(target_width) as usize) * 4;
+        for y in 0..copy_rows {
+            let source_start = y * source_row_bytes;
+            // Media Foundation uncompressed BGRA is laid out bottom-up, so flip it vertically while packing.
+            let destination_start = (target_height as usize - 1 - y) * target_row_bytes;
+            self.send_buffer[destination_start..destination_start + copy_bytes]
+                .copy_from_slice(&pixels[source_start..source_start + copy_bytes]);
+        }
+
+        Ok(timestamp)
     }
 }
 
@@ -112,12 +177,15 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
         Ok(Self {
             encoder: EncoderSlot::Pending,
+            encoder_size: None,
             output_path: ctx.flags.output_path,
             first_frame: ctx.flags.first_frame,
             with_audio: ctx.flags.with_audio,
             codec: ctx.flags.codec,
             fps: ctx.flags.fps,
             bitrate: ctx.flags.bitrate,
+            readback: Vec::new(),
+            send_buffer: Vec::new(),
             pipeline_error: None,
             encoder_failed: false,
             closed: false,
@@ -160,16 +228,27 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
                 }
             };
             self.encoder = EncoderSlot::Active(encoder);
+            self.encoder_size = Some((frame.width(), frame.height()));
             let _ = self.first_frame.set(first_frame_at);
         }
 
-        let send_result = match &mut self.encoder {
-            EncoderSlot::Active(encoder) => encoder.send_frame(frame),
-            EncoderSlot::Done => {
+        if matches!(&self.encoder, EncoderSlot::Done) {
+            capture_control.stop();
+            return Ok(());
+        }
+
+        let timestamp = match self.prepare_frame_bytes(frame) {
+            Ok(timestamp) => timestamp,
+            Err(error) => {
+                self.encoder_failed = true;
+                self.record_pipeline_error(error);
                 capture_control.stop();
                 return Ok(());
             }
-            EncoderSlot::Pending => unreachable!(),
+        };
+        let send_result = match &mut self.encoder {
+            EncoderSlot::Active(encoder) => encoder.send_frame_buffer(&self.send_buffer, timestamp),
+            EncoderSlot::Done | EncoderSlot::Pending => unreachable!(),
         };
 
         if let Err(error) = send_result {
@@ -406,7 +485,9 @@ where
                 cursor_capture,
                 DrawBorderSettings::Default,
                 SecondaryWindowSettings::Default,
-                MinimumUpdateIntervalSettings::Default,
+                MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(
+                    1.0 / recording_settings.fps as f64,
+                )),
                 DirtyRegionSettings::Default,
                 ColorFormat::Bgra8,
                 RecordingFlags {
