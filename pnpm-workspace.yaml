@@ -1,0 +1,9 @@
+# esbuild can resolve its real binary from @esbuild/win32-x64 in optionalDependencies,
+# so no build script is needed. This also avoids script execution failures on UNC.
+allowBuilds:
+  esbuild: false
+# This repository lives on the WSL file system, and pnpm install / tauri dev run
+# from the Windows side through the \\wsl.localhost UNC path.
+# The default pnpm symlink layout fails with EPERM on UNC, so
+# this uses the hoisted linker, which places real files.
+nodeLinker: hoisted

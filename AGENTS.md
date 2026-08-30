@@ -7,56 +7,61 @@ Linux cargo/node for this project.
 
 ## Canonical build/dev commands (run from WSL)
 
-The repo is reached from Windows via the UNC path
-`\\wsl.localhost\DISTRO\path\to\pixelspool`. `cmd.exe`
-cannot use a UNC path as a working directory, so every command uses `pushd`,
-which maps a temporary drive letter automatically.
+Package manager is **pnpm** (the convention across neighboring repos).
+pnpm cannot operate directly on the `\\wsl.localhost` UNC share — it silently
+fails to create `node_modules/.bin` shims (verified on pnpm 10.30.1 and
+11.11.0), and pnpm 11's store project registry breaks on junctions to UNC.
+Builds therefore run in a **Windows-side build mirror**:
 
-Two environment variables are required:
+- Mirror: `C:\Development\tools\pixelspool` (same layout as the WSL repo).
+- The WSL repo is the single source of truth. Never edit the mirror; it is
+  overwritten by sync (`rsync -a --delete`, excluding `node_modules`, `.git`,
+  `.claude`, `.agents`, `build`, `.svelte-kit`, `src-tauri/target`, `docs`).
+- `CARGO_TARGET_DIR=%LOCALAPPDATA%\pixelspool-target` keeps Rust build output
+  out of the mirror (and preserves the build cache across mirror re-syncs).
+  `CARGO_INCREMENTAL=0` is no longer needed — that was a 9P-share limitation.
 
-- `CARGO_INCREMENTAL=0` — incremental compilation lock files fail on the
-  `\\wsl.localhost` 9P share ("function incorrect", os error -2147024895).
-- `CARGO_TARGET_DIR=%LOCALAPPDATA%\pixelspool-target` — keeps Rust build
-  output on the Windows filesystem (much faster than the 9P share and avoids
-  further lock issues).
-
-Dev (starts vite + builds and launches the app):
-
-```
-cmd.exe /c 'pushd \\wsl.localhost\DISTRO\path\to\pixelspool && set CARGO_INCREMENTAL=0&& set CARGO_TARGET_DIR=%LOCALAPPDATA%\pixelspool-target&& npm.cmd run tauri dev'
-```
-
-Build gates (run before every commit):
+Dev (syncs the mirror, installs deps, starts vite + builds and launches the
+app; keeps re-syncing WSL edits every 2 s while running so vite HMR works):
 
 ```
-cmd.exe /c 'pushd \\wsl.localhost\DISTRO\path\to\pixelspool\src-tauri && set CARGO_INCREMENTAL=0&& set CARGO_TARGET_DIR=%LOCALAPPDATA%\pixelspool-target&& cargo.exe check'
-cmd.exe /c 'pushd \\wsl.localhost\DISTRO\path\to\pixelspool\src-tauri && set CARGO_INCREMENTAL=0&& set CARGO_TARGET_DIR=%LOCALAPPDATA%\pixelspool-target&& cargo.exe clippy -- -D warnings'
-cmd.exe /c 'pushd \\wsl.localhost\DISTRO\path\to\pixelspool && npm.cmd run check'
+./dev.sh
+```
+
+Rust changes are synced but do not trigger a rebuild of the running app —
+quit the app and re-run `./dev.sh`.
+
+Build gates (run before every commit; run against the mirror after a sync):
+
+```
+rsync -a --delete --exclude node_modules --exclude .git --exclude .claude --exclude .agents --exclude build --exclude .svelte-kit --exclude src-tauri/target --exclude docs "${REPO_ROOT:?Set REPO_ROOT to the WSL checkout}"/ /mnt/c/Development/tools/pixelspool/
+cmd.exe /c 'cd /d C:\Development\tools\pixelspool\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pixelspool-target&& cargo.exe check'
+cmd.exe /c 'cd /d C:\Development\tools\pixelspool\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pixelspool-target&& cargo.exe clippy -- -D warnings'
+cmd.exe /c 'cd /d C:\Development\tools\pixelspool && pnpm check'
 ```
 
 Release build:
 
 ```
-cmd.exe /c 'pushd \\wsl.localhost\DISTRO\path\to\pixelspool && set CARGO_INCREMENTAL=0&& set CARGO_TARGET_DIR=%LOCALAPPDATA%\pixelspool-target&& npm.cmd run tauri build'
+cmd.exe /c 'cd /d C:\Development\tools\pixelspool && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pixelspool-target&& pnpm tauri build'
 ```
 
 ## Known interop constraints
 
 - Toolchain: Windows-side `cargo` (`stable-x86_64-pc-windows-msvc`),
-  `node.exe` / `npm.cmd`. All reachable from WSL via interop.
+  `node.exe` / `pnpm` (11.x installed globally via npm). All reachable from
+  WSL via interop.
 - In bash, quote Windows command strings with **single quotes** — double
   quotes collapse `\\` to `\` and break UNC paths.
-- Node's `fs.watch` fails with `EISDIR` on the 9P share, so
-  `vite.config.js` enables `usePolling`. WSL symlinks (e.g. under
-  `.claude/`, `.agents/`) are unreadable from Windows; those directories are
-  excluded from the vite watcher.
-- npm 12 blocks postinstall scripts by default (`install-scripts` warning
-  for esbuild). The platform binaries are installed as optional
-  dependencies, so this is harmless.
-- `tauri dev`'s src-tauri file watcher does not receive change events over
-  the 9P share, so editing Rust code does NOT trigger a rebuild/restart of
-  the running app. After changing Rust sources, quit and relaunch
-  `npm run tauri dev` (vite's frontend watcher works because it polls).
+- pnpm on the UNC share is broken (no `.bin`, store registry EPERM) — that is
+  why the mirror exists. npm does work over UNC, but pnpm is the repo
+  convention.
+- `pnpm-workspace.yaml` sets `nodeLinker: hoisted` and denies the esbuild
+  build script (`allowBuilds: esbuild: false`); the esbuild binary comes from
+  the `@esbuild/win32-x64` optional dependency, so the script is unnecessary.
+- `vite.config.js` enables `usePolling` (a leftover 9P accommodation; it
+  works on NTFS too, just less efficient). WSL symlinks (e.g. under
+  `.claude/`, `.agents/`) are excluded from sync and the vite watcher.
 
 ## Sidecar binaries
 
@@ -77,4 +82,4 @@ links it).
 
 - `docs/` is intentionally untracked (kept out of git).
 - Rust code: `cargo clippy -- -D warnings` must stay clean.
-- Frontend: `npm run check` (svelte-check) must stay clean.
+- Frontend: `pnpm check` (svelte-check) must stay clean.
