@@ -445,8 +445,7 @@ fn start_recording_internal(
     };
     match target {
         StartTarget::Selected(CaptureTarget::Monitor { monitor_index }) => {
-            let monitor = Monitor::from_index(monitor_index)
-                .map_err(|error| format!("Could not get the selected monitor: {error}"))?;
+            let monitor = find_monitor(monitor_index)?;
             launch_for_item(monitor, cursor_capture, settings, &mut session_slot)
         }
         StartTarget::Selected(CaptureTarget::Window { hwnd }) => {
@@ -465,6 +464,17 @@ fn start_recording_internal(
             launch_for_item(monitor, cursor_capture, settings, &mut session_slot)
         }
     }
+}
+
+fn find_monitor(monitor_index: usize) -> Result<Monitor, String> {
+    Monitor::enumerate()
+        .map_err(|error| format!("Could not get the selected monitor: {error}"))?
+        .into_iter()
+        .find(|monitor| monitor.index().ok() == Some(monitor_index))
+        .ok_or_else(|| {
+            "Could not get the selected monitor: Monitor not found. It may have been disconnected. Restart the app and select the monitor again"
+                .to_string()
+        })
 }
 
 fn launch_for_item<T>(
