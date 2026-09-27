@@ -1,6 +1,8 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import { onMount } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
+  import Icon from "$lib/Icon.svelte";
+  import TitleBar from "$lib/TitleBar.svelte";
 
   type MonitorInfo = {
     index: number;
@@ -30,6 +32,7 @@
     with_cursor: boolean;
     minimize_on_start: boolean;
     hotkey_enabled: boolean;
+    hotkey: string;
   };
 
   let monitors = $state<MonitorInfo[]>([]);
@@ -46,6 +49,7 @@
     with_cursor: true,
     minimize_on_start: true,
     hotkey_enabled: true,
+    hotkey: "Ctrl+Shift+F9",
   });
   let saveDirDraft = $state("");
   let settingsLoaded = $state(false);
@@ -56,6 +60,99 @@
   let savedPath = $state("");
   let savedByHotkey = $state(false);
   let errorMessage = $state("");
+  let settingsError = $state("");
+
+  // The page being shown. The app always starts on the main page at launch.
+  let page = $state<"main" | "settings">("main");
+  let settingsButton = $state<HTMLButtonElement>();
+  let settingsHeading = $state<HTMLHeadingElement>();
+  let settingsPage = $state<HTMLElement>();
+  let contentArea = $state<HTMLElement>();
+
+  const defaultHotkey = "Ctrl+Shift+F9";
+  // starting: waiting until the backend has finished stopping the current hotkey.
+  let hotkeyCapture = $state<"idle" | "starting" | "capturing" | "applying">("idle");
+  let hotkeyRuleError = $state("");
+  let hotkeyButton = $state<HTMLButtonElement>();
+  // Have the backend process capture start, end, and apply in the order they were issued.
+  let hotkeyQueue: Promise<unknown> = Promise.resolve();
+  // A number for ignoring a stale start result that arrives after a cancel.
+  let hotkeyAttempt = 0;
+  const hotkeyModifierRule =
+    "A hotkey must include Ctrl, Alt, Shift, or Win (F13 to F24 can be used alone)";
+  // KeyboardEvent.code key names that global-hotkey accepts (compared in uppercase).
+  const hotkeyKeyPattern = /^(KEY[A-Z]|DIGIT[0-9]|NUMPAD[0-9]|F([1-9]|1[0-9]|2[0-4]))$/;
+  const hotkeyKeyNames = new Set([
+    "BACKQUOTE",
+    "BACKSLASH",
+    "BRACKETLEFT",
+    "BRACKETRIGHT",
+    "PAUSE",
+    "COMMA",
+    "EQUAL",
+    "MINUS",
+    "PERIOD",
+    "QUOTE",
+    "SEMICOLON",
+    "SLASH",
+    "BACKSPACE",
+    "CAPSLOCK",
+    "ENTER",
+    "SPACE",
+    "TAB",
+    "DELETE",
+    "END",
+    "HOME",
+    "INSERT",
+    "PAGEDOWN",
+    "PAGEUP",
+    "PRINTSCREEN",
+    "SCROLLLOCK",
+    "ARROWDOWN",
+    "ARROWLEFT",
+    "ARROWRIGHT",
+    "ARROWUP",
+    "NUMLOCK",
+    "NUMPADADD",
+    "NUMPADDECIMAL",
+    "NUMPADDIVIDE",
+    "NUMPADENTER",
+    "NUMPADEQUAL",
+    "NUMPADMULTIPLY",
+    "NUMPADSUBTRACT",
+    "ESCAPE",
+    "AUDIOVOLUMEDOWN",
+    "AUDIOVOLUMEUP",
+    "AUDIOVOLUMEMUTE",
+    "MEDIAPLAY",
+    "MEDIAPAUSE",
+    "MEDIAPLAYPAUSE",
+    "MEDIASTOP",
+    "MEDIATRACKNEXT",
+    "MEDIATRACKPREVIOUS",
+  ]);
+  let hotkeyDisplay = $derived(formatHotkey(settings.hotkey));
+
+  const codecLabels: Record<Codec, string> = {
+    h264: "H.264",
+    hevc: "HEVC",
+    lossless: "Lossless",
+  };
+  const presetLabels: Record<Preset, string> = {
+    low: "Low",
+    standard: "Standard",
+    high: "High",
+  };
+
+  // Summarize only the applied settings (the unapplied save folder draft is not included).
+  let settingsSummary = $derived(
+    [
+      codecLabels[settings.codec],
+      settings.codec === "lossless" ? "No quality loss" : presetLabels[settings.preset],
+      `${settings.fps}fps`,
+      settings.with_audio ? "Audio on" : "Audio off",
+    ].join(" · "),
+  );
 
   // Only on WebView2 with base-select support (Chromium 135+), place inside <select>
   // a <button><selectedcontent>. Where it is unsupported, keep the traditional native select
@@ -84,6 +181,57 @@
     }
   });
 
+  // When the page is destroyed, restore the hotkey if a capture is in progress.
+  onMount(() => () => {
+    if (hotkeyCapture === "starting" || hotkeyCapture === "capturing") {
+      void queueHotkey(() => invoke("end_hotkey_capture")).catch(() => {});
+    }
+  });
+
+  // An open picker also closes on content scrolling, scrollbar use, window resizing, or
+  // deactivation (selecting, clicking outside, and Esc close it by browser default).
+  onMount(() => {
+    const content = contentArea;
+    if (!supportsBaseSelect || !content) return;
+    const close = () => void closeOpenPickers();
+    const closeOnContentPress = (event: MouseEvent) => {
+      if (event.target === content) close();
+    };
+    content.addEventListener("scroll", close, { passive: true });
+    content.addEventListener("mousedown", closeOnContentPress);
+    window.addEventListener("resize", close);
+    window.addEventListener("blur", close);
+    return () => {
+      content.removeEventListener("scroll", close);
+      content.removeEventListener("mousedown", closeOnContentPress);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("blur", close);
+    };
+  });
+
+  // When recording stops, return to the main page so the saved result or error is visible.
+  let wasRecording = false;
+  $effect(() => {
+    const active = recording;
+    if (wasRecording && !active) {
+      untrack(() => {
+        if (page === "settings") {
+          const focusInside = settingsPage?.contains(document.activeElement) ?? false;
+          void showMainPage(focusInside);
+        }
+      });
+    }
+    wasRecording = active;
+  });
+
+  // Cancel the capture when the settings controls can no longer be used.
+  $effect(() => {
+    const active = hotkeyCapture === "starting" || hotkeyCapture === "capturing";
+    if ((busy || recording || !settingsLoaded) && active) {
+      untrack(() => void cancelHotkeyCapture());
+    }
+  });
+
   async function initialize() {
     busy = true;
     errorMessage = "";
@@ -94,6 +242,13 @@
       settingsLoaded = true;
     } catch (error) {
       errorMessage = formatError(error);
+    }
+
+    // Clear any capture state left over from before the reload.
+    try {
+      await queueHotkey(() => invoke("end_hotkey_capture"));
+    } catch (error) {
+      settingsError = formatError(error);
     }
 
     try {
@@ -216,17 +371,17 @@
 
   async function persistSettings() {
     busy = true;
-    errorMessage = "";
+    settingsError = "";
 
     try {
       await invoke("update_settings", { settings: { ...settings } });
     } catch (error) {
-      errorMessage = formatError(error);
+      settingsError = formatError(error);
       try {
         settings = await invoke<AppSettings>("get_settings");
         saveDirDraft = settings.save_dir;
       } catch (reloadError) {
-        errorMessage = `${errorMessage} / ${formatError(reloadError)}`;
+        settingsError = `${settingsError} / ${formatError(reloadError)}`;
       }
     } finally {
       busy = false;
@@ -332,205 +487,508 @@
   function formatError(error: unknown) {
     return error instanceof Error ? error.message : String(error);
   }
+
+  async function openSettingsPage() {
+    page = "settings";
+    await tick();
+    settingsHeading?.focus();
+  }
+
+  async function showMainPage(focusSettingsButton: boolean) {
+    void cancelHotkeyCapture();
+    page = "main";
+    if (focusSettingsButton) {
+      await tick();
+      settingsButton?.focus();
+    }
+  }
+
+  function toggleSettingsPage() {
+    if (page === "settings") {
+      void showMainPage(true);
+    } else {
+      void openSettingsPage();
+    }
+  }
+
+  function isPickerOpen(select: HTMLSelectElement) {
+    try {
+      return select.matches(":open");
+    } catch {
+      return false;
+    }
+  }
+
+  // A base-select picker does not close with blur() or hidePopover(), so
+  // set appearance back to auto once to force layout, then restore it on the next frame to close it.
+  async function closeOpenPickers() {
+    if (!supportsBaseSelect) return;
+    const openSelects = Array.from(document.querySelectorAll("select")).filter(
+      isPickerOpen,
+    );
+    if (openSelects.length === 0) return;
+    for (const select of openSelects) {
+      select.style.appearance = "auto";
+      void select.offsetHeight;
+    }
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    for (const select of openSelects) {
+      select.style.appearance = "";
+    }
+  }
+
+  // Convert the stored form (Super, KeyR, Digit1) to the display form (Win, R, 1).
+  function formatHotkey(value: string) {
+    return value
+      .split("+")
+      .map((part) => {
+        if (/^super$/i.test(part)) return "Win";
+        const key = /^(?:key|digit)(\w)$/i.exec(part);
+        return key ? key[1].toUpperCase() : part;
+      })
+      .join("+");
+  }
+
+  function queueHotkey<T>(task: () => Promise<T>): Promise<T> {
+    const result = hotkeyQueue.then(task);
+    hotkeyQueue = result.catch(() => undefined);
+    return result;
+  }
+
+  function isCurrentAttempt(attempt: number) {
+    return attempt === hotkeyAttempt && hotkeyCapture === "starting";
+  }
+
+  // Accept key input only after the current hotkey has been stopped.
+  async function beginHotkeyCapture() {
+    if (hotkeyCapture !== "idle" || busy || recording || !settingsLoaded) return;
+    const attempt = ++hotkeyAttempt;
+    hotkeyCapture = "starting";
+    hotkeyRuleError = "";
+    settingsError = "";
+    try {
+      await queueHotkey(() => invoke("begin_hotkey_capture"));
+      if (isCurrentAttempt(attempt)) hotkeyCapture = "capturing";
+    } catch (error) {
+      if (isCurrentAttempt(attempt)) {
+        hotkeyCapture = "idle";
+        settingsError = formatError(error);
+      }
+    }
+  }
+
+  // Canceling a pending start also queues an end request behind it, so the backend always reverts.
+  async function cancelHotkeyCapture() {
+    if (hotkeyCapture !== "starting" && hotkeyCapture !== "capturing") return;
+    hotkeyAttempt++;
+    hotkeyCapture = "idle";
+    hotkeyRuleError = "";
+    try {
+      await queueHotkey(() => invoke("end_hotkey_capture"));
+    } catch (error) {
+      settingsError = formatError(error);
+    }
+  }
+
+  async function applyHotkey(hotkey: string, returnFocus: HTMLElement | undefined) {
+    hotkeyAttempt++;
+    hotkeyCapture = "applying";
+    hotkeyRuleError = "";
+    settingsError = "";
+    busy = true;
+    try {
+      settings = await queueHotkey(() =>
+        invoke<AppSettings>("apply_hotkey", { hotkey }),
+      );
+    } catch (error) {
+      settingsError = formatError(error);
+    } finally {
+      busy = false;
+      hotkeyCapture = "idle";
+    }
+    // Return focus that was lost to disabling during apply to the element that was used.
+    await tick();
+    const active = document.activeElement;
+    const focusLost = !active || active === document.body || active === returnFocus;
+    if (page === "settings" && focusLost) returnFocus?.focus();
+  }
+
+  function handleHotkeyKeydown(event: KeyboardEvent) {
+    if (hotkeyCapture === "starting") {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        void cancelHotkeyCapture();
+      } else if (event.key !== "Tab") {
+        event.preventDefault();
+      }
+      return;
+    }
+    if (hotkeyCapture !== "capturing") return;
+    if (event.isComposing || event.key === "Process") return;
+    const modified = event.ctrlKey || event.altKey || event.shiftKey || event.metaKey;
+    if (event.key === "Tab" && !modified) {
+      void cancelHotkeyCapture();
+      return;
+    }
+    event.preventDefault();
+    if (event.repeat) return;
+    if (["Control", "Shift", "Alt", "Meta", "OS", "AltGraph"].includes(event.key)) return;
+    if (event.key === "Escape") {
+      void cancelHotkeyCapture();
+      return;
+    }
+
+    const modifiers: string[] = [];
+    if (event.ctrlKey) modifiers.push("Ctrl");
+    if (event.altKey) modifiers.push("Alt");
+    if (event.shiftKey) modifiers.push("Shift");
+    if (event.metaKey) modifiers.push("Super");
+    const code = event.code;
+    const keyName = code.toUpperCase();
+    if (!hotkeyKeyPattern.test(keyName) && !hotkeyKeyNames.has(keyName)) {
+      hotkeyRuleError = "This key cannot be used as a hotkey";
+      return;
+    }
+    if (modifiers.length === 0 && !/^F(1[3-9]|2[0-4])$/.test(code)) {
+      hotkeyRuleError = hotkeyModifierRule;
+      return;
+    }
+    void applyHotkey([...modifiers, code].join("+"), hotkeyButton);
+  }
 </script>
 
-<main class="container">
-  <h1>pixelspool</h1>
+<div class="app">
+  <TitleBar
+    onsettings={toggleSettingsPage}
+    settingsActive={page === "settings"}
+    bind:settingsButton
+  />
 
-  <fieldset class="panel" disabled={busy || recording}>
-    <legend>Recording target</legend>
-    <div class="mode-options">
-      <label>
-        <input type="radio" value="monitor" bind:group={captureMode} />
-        Monitor
-      </label>
-      <label>
-        <input type="radio" value="window" bind:group={captureMode} />
-        Window
-      </label>
-    </div>
+  <main class="content" bind:this={contentArea}>
+    {#if page === "main"}
+      <div class="main-view">
+        <fieldset class="target" disabled={busy || recording}>
+          <legend class="visually-hidden">Recording target</legend>
+          <div class="segmented">
+            <label class="segment">
+              <input
+                class="visually-hidden"
+                type="radio"
+                name="capture-mode"
+                value="monitor"
+                bind:group={captureMode}
+              />
+              <span class="segment-face">
+                <Icon name="desktop" />
+                Monitor
+              </span>
+            </label>
+            <label class="segment">
+              <input
+                class="visually-hidden"
+                type="radio"
+                name="capture-mode"
+                value="window"
+                bind:group={captureMode}
+              />
+              <span class="segment-face">
+                <Icon name="window" />
+                Window
+              </span>
+            </label>
+          </div>
 
-    {#if captureMode === "monitor"}
-      <div class="field">
-        <label for="monitor">Monitor to record</label>
-        <select
-          id="monitor"
-          bind:value={selectedMonitorIndex}
-          disabled={monitors.length === 0}
-        >
-          {#if supportsBaseSelect}
-            <button type="button"><selectedcontent></selectedcontent></button>
-          {/if}
-          {#if monitors.length === 0}
-            <option value={undefined}>No monitors found</option>
+          {#if captureMode === "monitor"}
+            <div class="field">
+              <label class="visually-hidden" for="monitor">Monitor to record</label>
+              <select
+                id="monitor"
+                bind:value={selectedMonitorIndex}
+                disabled={monitors.length === 0}
+              >
+                {#if supportsBaseSelect}
+                  <button type="button">
+                    <selectedcontent></selectedcontent>
+                    <Icon name="chevronDown" />
+                  </button>
+                {/if}
+                {#if monitors.length === 0}
+                  <option value={undefined}>No monitors found</option>
+                {:else}
+                  {#each monitors as monitor (monitor.index)}
+                    <option value={monitor.index}>
+                      {monitor.name} ({monitor.width} × {monitor.height})
+                    </option>
+                  {/each}
+                {/if}
+              </select>
+            </div>
           {:else}
-            {#each monitors as monitor (monitor.index)}
-              <option value={monitor.index}>
-                {monitor.name} ({monitor.width} × {monitor.height})
-              </option>
-            {/each}
+            <div class="field">
+              <label class="visually-hidden" for="window">Window to record</label>
+              <div class="inline">
+                <select
+                  id="window"
+                  bind:value={selectedWindowHwnd}
+                  disabled={windows.length === 0}
+                >
+                  {#if supportsBaseSelect}
+                    <button type="button">
+                      <selectedcontent></selectedcontent>
+                      <Icon name="chevronDown" />
+                    </button>
+                  {/if}
+                  {#if windows.length === 0}
+                    <option value={undefined}>No windows found</option>
+                  {:else}
+                    {#each windows as win (win.hwnd)}
+                      <option value={win.hwnd}>{win.title}</option>
+                    {/each}
+                  {/if}
+                </select>
+                <button
+                  type="button"
+                  class="ghost refresh"
+                  aria-label="Refresh window list"
+                  title="Refresh window list"
+                  onclick={refreshWindows}
+                >
+                  <Icon name="refresh" />
+                </button>
+              </div>
+            </div>
           {/if}
-        </select>
-      </div>
-    {:else}
-      <div class="field">
-        <label for="window">Window to record</label>
-        <div class="inline">
-          <select
-            id="window"
-            bind:value={selectedWindowHwnd}
-            disabled={windows.length === 0}
-          >
-            {#if supportsBaseSelect}
-              <button type="button"><selectedcontent></selectedcontent></button>
-            {/if}
-            {#if windows.length === 0}
-              <option value={undefined}>No windows found</option>
-            {:else}
-              {#each windows as win (win.hwnd)}
-                <option value={win.hwnd}>{win.title}</option>
-              {/each}
-            {/if}
-          </select>
-          <button type="button" class="secondary" onclick={refreshWindows}>Refresh</button>
+        </fieldset>
+
+        <button
+          class="record-button"
+          class:stop={recording}
+          disabled={busy || (!recording && !targetIsSelected())}
+          onclick={toggleRecording}
+        >
+          <Icon name={recording ? "stop" : "record"} />
+          {busy ? "Processing…" : recording ? "Stop recording" : "Start recording"}
+        </button>
+
+        <div class="status">
+          {#if settingsLoaded}
+            <p class="summary">{settingsSummary}</p>
+          {/if}
+
+          {#if recording && !busy}
+            <p class="recording" aria-live="polite">
+              <span class="dot" aria-hidden="true"></span>
+              Recording {formatElapsed(elapsedSeconds)}
+            </p>
+          {/if}
+
+          {#if savedPath}
+            <div class="saved-row" aria-live="polite">
+              <p class="saved" title={savedPath}>
+                {savedByHotkey ? "Stopped by the hotkey. Saved to:" : "Saved to:"}
+                {savedPath}
+              </p>
+              <button
+                type="button"
+                class="secondary"
+                disabled={busy || recording}
+                onclick={revealSavedFile}
+              >
+                <Icon name="folderOpen" />
+                Open folder
+              </button>
+            </div>
+          {/if}
+
+          {#if errorMessage}
+            <p class="error" role="alert">{errorMessage}</p>
+          {/if}
         </div>
       </div>
+    {:else}
+      <section
+        class="settings-page"
+        aria-labelledby="settings-heading"
+        bind:this={settingsPage}
+      >
+        <div class="page-header">
+          <button
+            type="button"
+            class="ghost icon-button"
+            aria-label="Back"
+            title="Back"
+            onclick={() => void showMainPage(true)}
+          >
+            <Icon name="back" />
+          </button>
+          <h1 id="settings-heading" tabindex="-1" bind:this={settingsHeading}>Settings</h1>
+        </div>
+
+        <fieldset
+          class="settings"
+          aria-labelledby="settings-heading"
+          disabled={busy || recording || !settingsLoaded}
+        >
+          <div class="field">
+            <label for="codec">Codec</label>
+            <select
+              id="codec"
+              value={settings.codec}
+              onchange={(event) =>
+                void changeSetting("codec", event.currentTarget.value as Codec)}
+            >
+              {#if supportsBaseSelect}
+                <button type="button">
+                  <selectedcontent></selectedcontent>
+                  <Icon name="chevronDown" />
+                </button>
+              {/if}
+              <option value="h264">H.264 (MP4)</option>
+              <option value="hevc">HEVC (MP4)</option>
+              <option value="lossless">Lossless (MKV)</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="preset">Quality preset</label>
+            <select
+              id="preset"
+              value={settings.preset}
+              disabled={settings.codec === "lossless"}
+              onchange={(event) =>
+                void changeSetting("preset", event.currentTarget.value as Preset)}
+            >
+              {#if supportsBaseSelect}
+                <button type="button">
+                  <selectedcontent></selectedcontent>
+                  <Icon name="chevronDown" />
+                </button>
+              {/if}
+              <option value="low">Low</option>
+              <option value="standard">Standard</option>
+              <option value="high">High</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="fps">Frame rate</label>
+            <select
+              id="fps"
+              value={settings.fps}
+              onchange={(event) =>
+                void changeSetting("fps", Number(event.currentTarget.value))}
+            >
+              {#if supportsBaseSelect}
+                <button type="button">
+                  <selectedcontent></selectedcontent>
+                  <Icon name="chevronDown" />
+                </button>
+              {/if}
+              <option value={30}>30 fps</option>
+              <option value={60}>60 fps</option>
+            </select>
+          </div>
+
+          <div class="field field-wide">
+            <label for="save-dir">Save folder</label>
+            <div class="inline">
+              <input id="save-dir" type="text" bind:value={saveDirDraft} />
+              <button type="button" class="secondary" onclick={applySaveDir}>Apply</button>
+            </div>
+          </div>
+
+          <div class="checkbox-grid">
+            <label class="checkbox">
+              <input
+                type="checkbox"
+                checked={settings.with_cursor}
+                onchange={(event) =>
+                  void changeSetting("with_cursor", event.currentTarget.checked)}
+              />
+              Include cursor
+            </label>
+
+            <label class="checkbox">
+              <input
+                type="checkbox"
+                checked={settings.with_audio}
+                onchange={(event) =>
+                  void changeSetting("with_audio", event.currentTarget.checked)}
+              />
+              Record system audio
+            </label>
+
+            <label class="checkbox">
+              <input
+                type="checkbox"
+                checked={settings.minimize_on_start}
+                onchange={(event) =>
+                  void changeSetting("minimize_on_start", event.currentTarget.checked)}
+              />
+              Minimize when recording starts
+            </label>
+
+            <label class="checkbox">
+              <input
+                type="checkbox"
+                checked={settings.hotkey_enabled}
+                onchange={(event) =>
+                  void changeSetting("hotkey_enabled", event.currentTarget.checked)}
+              />
+              Enable hotkey ({hotkeyDisplay})
+            </label>
+          </div>
+
+          <div class="field field-wide">
+            <span class="field-label" id="hotkey-label">Start/stop recording hotkey</span>
+            <div class="inline">
+              <button
+                type="button"
+                class="secondary hotkey-capture"
+                class:capturing={hotkeyCapture === "starting" || hotkeyCapture === "capturing"}
+                aria-labelledby="hotkey-label"
+                aria-describedby="hotkey-value hotkey-status"
+                bind:this={hotkeyButton}
+                onclick={() => void beginHotkeyCapture()}
+                onkeydown={handleHotkeyKeydown}
+                onblur={() => void cancelHotkeyCapture()}
+              >
+                <span id="hotkey-value">
+                  {hotkeyCapture === "starting"
+                    ? "Preparing…"
+                    : hotkeyCapture === "capturing"
+                      ? "Press keys…"
+                      : hotkeyDisplay}
+                </span>
+              </button>
+              <button
+                type="button"
+                class="secondary"
+                onclick={(event) => void applyHotkey(defaultHotkey, event.currentTarget)}
+              >
+                Reset to default
+              </button>
+            </div>
+            <p
+              id="hotkey-status"
+              class="hotkey-status"
+              class:invalid={hotkeyRuleError !== ""}
+              aria-live="polite"
+            >
+              {#if hotkeyCapture === "capturing"}
+                {hotkeyRuleError || "Press a key combination (Esc to cancel)"}
+              {/if}
+            </p>
+          </div>
+        </fieldset>
+
+        {#if settingsError}
+          <p class="error" role="alert">{settingsError}</p>
+        {/if}
+      </section>
     {/if}
-  </fieldset>
-
-  <fieldset class="panel settings" disabled={busy || recording || !settingsLoaded}>
-    <legend>Settings</legend>
-
-    <div class="field">
-      <label for="codec">Codec</label>
-      <select
-        id="codec"
-        value={settings.codec}
-        onchange={(event) =>
-          void changeSetting("codec", event.currentTarget.value as Codec)}
-      >
-        <option value="h264">H.264 (MP4)</option>
-        <option value="hevc">HEVC (MP4)</option>
-        <option value="lossless">Lossless (MKV)</option>
-      </select>
-    </div>
-
-    <div class="field">
-      <label for="preset">Quality preset</label>
-      <select
-        id="preset"
-        value={settings.preset}
-        disabled={settings.codec === "lossless"}
-        onchange={(event) =>
-          void changeSetting("preset", event.currentTarget.value as Preset)}
-      >
-        <option value="low">Low</option>
-        <option value="standard">Standard</option>
-        <option value="high">High</option>
-      </select>
-    </div>
-
-    <div class="field">
-      <label for="fps">Frame rate</label>
-      <select
-        id="fps"
-        value={settings.fps}
-        onchange={(event) =>
-          void changeSetting("fps", Number(event.currentTarget.value))}
-      >
-        <option value={30}>30 fps</option>
-        <option value={60}>60 fps</option>
-      </select>
-    </div>
-
-    <div class="field field-wide">
-      <label for="save-dir">Save folder</label>
-      <div class="inline">
-        <input id="save-dir" type="text" bind:value={saveDirDraft} />
-        <button type="button" class="secondary" onclick={applySaveDir}>Apply</button>
-      </div>
-    </div>
-
-    <div class="checkbox-grid">
-      <label class="checkbox">
-        <input
-          type="checkbox"
-          checked={settings.with_cursor}
-          onchange={(event) =>
-            void changeSetting("with_cursor", event.currentTarget.checked)}
-        />
-        Include cursor
-      </label>
-
-      <label class="checkbox">
-        <input
-          type="checkbox"
-          checked={settings.with_audio}
-          onchange={(event) =>
-            void changeSetting("with_audio", event.currentTarget.checked)}
-        />
-        Record system audio
-      </label>
-
-      <label class="checkbox">
-        <input
-          type="checkbox"
-          checked={settings.minimize_on_start}
-          onchange={(event) =>
-            void changeSetting("minimize_on_start", event.currentTarget.checked)}
-        />
-        Minimize when recording starts
-      </label>
-
-      <label class="checkbox">
-        <input
-          type="checkbox"
-          checked={settings.hotkey_enabled}
-          onchange={(event) =>
-            void changeSetting("hotkey_enabled", event.currentTarget.checked)}
-        />
-        Enable hotkey (Ctrl+Shift+F9)
-      </label>
-    </div>
-  </fieldset>
-
-  <button
-    class="record-button"
-    class:stop={recording}
-    disabled={busy || (!recording && !targetIsSelected())}
-    onclick={toggleRecording}
-  >
-    {busy ? "Processing…" : recording ? "Stop recording" : "Start recording"}
-  </button>
-
-  {#if recording && !busy}
-    <p class="recording" aria-live="polite">
-      <span class="dot" aria-hidden="true"></span>
-      Recording {formatElapsed(elapsedSeconds)}
-    </p>
-  {/if}
-
-  {#if savedPath}
-    <div class="saved-row" aria-live="polite">
-      <p class="saved">
-        {savedByHotkey ? "Stopped by the hotkey. Saved to:" : "Saved to:"}
-        {savedPath}
-      </p>
-      <button
-        type="button"
-        class="secondary"
-        disabled={busy || recording}
-        onclick={revealSavedFile}
-      >
-        Open folder
-      </button>
-    </div>
-  {/if}
-
-  {#if errorMessage}
-    <p class="error" role="alert">{errorMessage}</p>
-  {/if}
-</main>
+  </main>
+</div>
 
 <style>
   :global(:root) {
@@ -554,7 +1012,6 @@
     --error-bg: #fde7e9;
     --success-bg: #eaf6ea;
     --focus: #005fb8;
-    --panel-shadow: 0 1px 2px rgb(16 24 40 / 6%);
     --picker-surface: var(--surface);
     --picker-shadow:
       0 12px 32px rgb(16 24 40 / 16%), 0 2px 8px rgb(16 24 40 / 10%);
@@ -566,9 +1023,13 @@
     text-rendering: optimizeLegibility;
   }
 
+  :global(html),
   :global(body) {
-    min-width: 20rem;
-    min-height: 100vh;
+    height: 100%;
+    overflow: hidden;
+  }
+
+  :global(body) {
     margin: 0;
     color: var(--text);
     background: var(--canvas);
@@ -578,64 +1039,132 @@
     line-height: 1.5;
   }
 
-  .container {
-    width: min(46rem, calc(100% - 2rem));
-    margin: 0 auto;
-    padding: 20px 0 24px;
+  /* Keep the title bar fixed and scroll only the area below it */
+  .app {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .content {
+    min-height: 0;
+    flex: 1 1 auto;
+    overflow: auto;
+  }
+
+  .main-view {
+    padding: 16px;
     display: grid;
     gap: 12px;
-    color: var(--text);
+  }
+
+  .settings-page {
+    padding: 8px 16px 16px;
+    display: grid;
+    gap: 12px;
+  }
+
+  .page-header {
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
 
   h1 {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin: 0 0 2px;
-    font-size: 24px;
-    font-weight: 600;
-    line-height: 1.2;
-    letter-spacing: -0.02em;
-    text-align: left;
-  }
-
-  h1::before {
-    width: 4px;
-    height: 0.78em;
-    border-radius: 2px;
-    background: var(--accent);
-    content: "";
-  }
-
-  .panel {
     min-width: 0;
     margin: 0;
-    padding: 16px;
-    border: 1px solid var(--panel-border);
-    border-radius: 10px;
-    background: var(--surface);
-    box-shadow: var(--panel-shadow);
-    display: grid;
-    gap: 12px;
-  }
-
-  legend {
-    padding: 0 8px;
-    background: var(--surface);
-    font-size: 13px;
+    font-size: 16px;
     font-weight: 600;
     line-height: 1.5;
   }
 
-  .mode-options {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 4px 20px;
-    min-width: 0;
+  /* This heading exists to receive focus programmatically, so show no outline */
+  h1:focus {
+    outline: none;
   }
 
-  .mode-options label,
+  fieldset {
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .target {
+    display: grid;
+    gap: 8px;
+  }
+
+  .segmented {
+    box-sizing: border-box;
+    height: 32px;
+    padding: 2px;
+    border: 1px solid var(--control-border);
+    border-radius: 6px;
+    justify-self: start;
+    display: flex;
+    gap: 2px;
+    background: var(--surface);
+  }
+
+  .segment {
+    position: relative;
+    display: flex;
+    cursor: pointer;
+  }
+
+  .segment-face {
+    height: 26px;
+    padding: 0 12px;
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text);
+    line-height: 1;
+    white-space: nowrap;
+    transition:
+      background-color 120ms ease-out,
+      color 120ms ease-out;
+  }
+
+  .segment input:not(:checked, :disabled) + .segment-face:hover {
+    background: color-mix(in srgb, var(--text) 6%, transparent);
+  }
+
+  .segment input:checked + .segment-face {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    font-weight: 600;
+  }
+
+  .segment input:disabled + .segment-face {
+    color: var(--text-muted);
+  }
+
+  .segment input:checked:disabled + .segment-face {
+    background: color-mix(in srgb, var(--text) 8%, transparent);
+  }
+
+  .segment input:focus-visible + .segment-face {
+    outline: 2px solid var(--focus);
+    outline-offset: 0;
+  }
+
   .checkbox {
     min-height: 32px;
     display: flex;
@@ -653,14 +1182,16 @@
     gap: 6px;
   }
 
-  .field > label {
+  .field > label,
+  .field > .field-label {
     font-size: 12px;
     font-weight: 600;
     line-height: 1.5;
   }
 
   .settings {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     column-gap: 16px;
     row-gap: 12px;
   }
@@ -689,8 +1220,8 @@
     box-sizing: border-box;
     width: 100%;
     min-width: 0;
-    height: 38px;
-    padding: 8px 10px;
+    height: 32px;
+    padding: 0 10px;
     border: 1px solid var(--control-border);
     border-radius: 6px;
     color: var(--text);
@@ -711,7 +1242,7 @@
 
     select {
       /* The UA default for base-select is inline-flex + align-items: normal (stretch).
-         That top-aligns the selected text and ::picker-icon within the fixed height, so center them */
+         That top-aligns the selected text and the icon within the fixed height, so center them */
       align-items: center;
       padding-block: 0;
       cursor: pointer;
@@ -727,7 +1258,8 @@
        The UA rule `select > button:first-child { all: unset; display: contents;
        interactivity: inert !important }` gets overridden by the button rules above, so
        restore it here explicitly (the :disabled variant matches specificity, so the `button:disabled` rule
-       does not win over it when the fieldset is disabled) */
+       does not win over it when the fieldset is disabled).
+       The open/close icon is drawn with the SVG in this button, not with ::picker-icon */
     select > button,
     select > button:disabled {
       all: unset;
@@ -743,26 +1275,24 @@
     }
 
     select::picker-icon {
-      width: 12px;
-      height: 12px;
-      margin-inline-start: auto;
-      flex: 0 0 12px;
+      display: none;
+    }
+
+    select > button > :global(svg) {
+      margin-inline-start: 8px;
+      flex: none;
       color: var(--text-muted);
-      background: currentColor;
-      content: "";
-      mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='m2.5 4.5 3.5 3 3.5-3' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 12px 12px no-repeat;
-      transform-origin: center;
       transition:
         color 120ms ease-out,
         transform 120ms ease-out;
     }
 
-    select:hover:not(:disabled)::picker-icon,
-    select:open::picker-icon {
+    select:hover:not(:disabled) > button > :global(svg),
+    select:open > button > :global(svg) {
       color: var(--accent-text);
     }
 
-    select:open::picker-icon {
+    select:open > button > :global(svg) {
       transform: rotate(180deg);
     }
 
@@ -771,7 +1301,14 @@
       inline-size: anchor-size(width);
       min-inline-size: anchor-size(width);
       max-inline-size: calc(100vw - 24px);
-      max-block-size: min(320px, calc(100vh - 24px));
+      /* Up to 5 items: rows 34px × 5 + row gaps 2px × 4 + top and bottom padding 4px × 2
+         + top and bottom border 1px × 2 = 188px. With position-area set, the containing block is
+         the area from below the select to the window bottom, so fitting in 100% minus top/bottom margin
+         4px × 2 keeps it inside the window. It always opens below the select and
+         never flips upward to cover the title bar or the select */
+      position-area: block-end span-inline-end;
+      position-try-fallbacks: none;
+      max-block-size: min(188px, calc(100% - 8px));
       margin-block: 4px;
       position-try-order: normal;
       padding: 4px;
@@ -852,7 +1389,6 @@
     }
   }
 
-  input[type="radio"],
   input[type="checkbox"] {
     width: 16px;
     height: 16px;
@@ -866,6 +1402,7 @@
       box-shadow 120ms ease-out;
   }
 
+  /* Three kinds of buttons: default (primary actions), secondary, ghost (mainly icons) */
   button {
     box-sizing: border-box;
     border: 1px solid var(--accent);
@@ -894,9 +1431,12 @@
 
   button.secondary {
     flex: none;
-    height: 38px;
+    height: 32px;
     padding: 0 12px;
     border-color: var(--control-border);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     color: var(--accent-text);
     background: var(--surface);
   }
@@ -913,6 +1453,72 @@
     background: var(--surface-subtle);
   }
 
+  button.ghost {
+    height: 32px;
+    border-color: transparent;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text);
+    background: transparent;
+  }
+
+  button.ghost:hover:not(:disabled) {
+    border-color: transparent;
+    background: color-mix(in srgb, var(--text) 8%, transparent);
+  }
+
+  button.ghost:active:not(:disabled) {
+    border-color: transparent;
+    background: color-mix(in srgb, var(--text) 14%, transparent);
+    box-shadow: none;
+  }
+
+  button.ghost:disabled {
+    border-color: transparent;
+    background: transparent;
+  }
+
+  .refresh,
+  .icon-button {
+    width: 32px;
+    padding: 0;
+    flex: none;
+    justify-content: center;
+  }
+
+  /* Make the hotkey capture field look close to a text input */
+  button.hotkey-capture {
+    min-width: 0;
+    flex: 1;
+    justify-content: flex-start;
+    color: var(--text);
+    font-weight: 400;
+  }
+
+  button.hotkey-capture > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  button.hotkey-capture.capturing,
+  button.hotkey-capture.capturing:hover {
+    border-color: var(--accent);
+    color: var(--accent-text);
+    background: var(--accent-soft);
+  }
+
+  .hotkey-status {
+    color: var(--text-muted);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
+  .hotkey-status.invalid {
+    color: var(--danger);
+  }
+
   .inline select,
   .inline input {
     min-width: 0;
@@ -921,8 +1527,13 @@
 
   .record-button {
     width: 100%;
-    height: 52px;
+    height: 44px;
     padding: 0 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    font-size: 14px;
   }
 
   button.stop {
@@ -954,9 +1565,12 @@
     opacity: 1;
   }
 
+  button.stop:disabled {
+    box-shadow: none;
+  }
+
   fieldset:disabled,
   fieldset:disabled label,
-  input[type="radio"]:disabled,
   input[type="checkbox"]:disabled {
     cursor: default;
     opacity: 1;
@@ -977,21 +1591,35 @@
     margin: 0;
   }
 
+  /* Reserve height for the status area so the layout does not shift when its content changes */
+  .status {
+    min-height: 80px;
+    display: grid;
+    align-content: start;
+    gap: 8px;
+  }
+
+  .summary {
+    overflow: hidden;
+    color: var(--text-muted);
+    line-height: 20px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .recording {
     box-sizing: border-box;
     width: fit-content;
-    height: 40px;
-    padding: 0 16px;
+    height: 32px;
+    padding: 0 12px;
     border: 1px solid var(--danger);
     border-radius: 999px;
-    justify-self: center;
     display: flex;
     align-items: center;
-    justify-content: center;
     gap: 8px;
     color: var(--danger);
     background: var(--error-bg);
-    font-size: 18px;
+    font-size: 15px;
     font-weight: 600;
     line-height: 1;
     font-variant-numeric: tabular-nums;
@@ -1008,9 +1636,9 @@
 
   .saved-row {
     min-width: 0;
-    padding: 10px 12px;
-    border: 1px solid var(--success);
-    border-radius: 8px;
+    padding: 6px 6px 6px 10px;
+    border-left: 3px solid var(--success);
+    border-radius: 6px;
     display: flex;
     align-items: center;
     flex-wrap: wrap;
@@ -1020,9 +1648,16 @@
     animation: state-enter 160ms ease-out;
   }
 
+  /* Truncate a long saved path to 2 lines (the full text stays in the element and also shows in title) */
   .saved {
     min-width: 0;
-    flex: 1 1 20rem;
+    flex: 1 1 16rem;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    line-height: 20px;
     overflow-wrap: anywhere;
   }
 
@@ -1031,12 +1666,12 @@
   }
 
   .error {
-    padding: 8px 10px;
-    border: 1px solid var(--danger);
-    border-left-width: 3px;
-    border-radius: 8px;
+    padding: 6px 10px;
+    border-left: 3px solid var(--danger);
+    border-radius: 6px;
     color: var(--danger);
     background: var(--error-bg);
+    line-height: 20px;
     overflow-wrap: anywhere;
     animation: state-enter 160ms ease-out;
   }
@@ -1064,7 +1699,7 @@
     }
   }
 
-  @media (max-width: 640px) {
+  @media (max-width: 519px) {
     .settings,
     .checkbox-grid {
       grid-template-columns: minmax(0, 1fr);
@@ -1094,7 +1729,6 @@
       --error-bg: #44211f;
       --success-bg: #18351e;
       --focus: #60a5fa;
-      --panel-shadow: 0 1px 2px rgb(0 0 0 / 35%);
       --picker-surface: var(--surface-subtle);
       --picker-shadow:
         0 14px 36px rgb(0 0 0 / 52%), 0 2px 10px rgb(0 0 0 / 36%);
@@ -1115,7 +1749,8 @@
   @media (prefers-reduced-motion: reduce) {
     select,
     input,
-    button {
+    button,
+    .segment-face {
       transition-duration: 0.01ms;
     }
 
@@ -1130,7 +1765,7 @@
     }
 
     @supports (appearance: base-select) {
-      select::picker-icon,
+      select > button > :global(svg),
       ::picker(select),
       select option {
         transition: none;

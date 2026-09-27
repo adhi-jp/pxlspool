@@ -13,8 +13,13 @@
     "windows": [
       {
         "title": "pixelspool",
-        "width": 800,
-        "height": 680
+        "width": 640,
+        "height": 336,
+        "minWidth": 320,
+        "minHeight": 200,
+        "decorations": false,
+        "resizable": true,
+        "shadow": true
       }
     ],
     "security": {

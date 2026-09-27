@@ -1,15 +1,16 @@
 mod audio;
+mod hotkey;
 mod lossless;
 mod recording;
 mod settings;
 
 use recording::RecordingState;
 use tauri::Manager;
-use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut, ShortcutEvent, ShortcutState};
+use tauri_plugin_global_shortcut::{Shortcut, ShortcutEvent, ShortcutState};
 
 fn hotkey_handler(app: &tauri::AppHandle, shortcut: &Shortcut, event: ShortcutEvent) {
     if event.state != ShortcutState::Pressed
-        || !shortcut.matches(Modifiers::CONTROL | Modifiers::SHIFT, Code::F9)
+        || !app.state::<hotkey::HotkeyState>().accepts(shortcut)
     {
         return;
     }
@@ -32,31 +33,29 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(RecordingState::default())
+        .manage(hotkey::HotkeyState::default())
         .setup(|app| {
             let settings_path = app.path().app_config_dir()?.join("settings.json");
             let settings_state = settings::SettingsState::new(settings_path);
-            let hotkey_enabled = settings_state.get().hotkey_enabled;
+            let settings = settings_state.get();
             app.manage(settings_state);
 
-            let shortcut_plugin = tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(hotkey_handler);
-            let shortcut_plugin = if hotkey_enabled {
-                shortcut_plugin.with_shortcut(settings::HOTKEY)?
-            } else {
-                shortcut_plugin
-            };
+            app.handle().plugin(
+                tauri_plugin_global_shortcut::Builder::new()
+                    .with_handler(hotkey_handler)
+                    .build(),
+            )?;
             // Even if another app has taken the hotkey, do not crash;
             // continue the launch without a hotkey (it can be re-enabled later in the settings).
-            if let Err(error) = app.handle().plugin(shortcut_plugin.build()) {
+            if let Err(error) = app.state::<hotkey::HotkeyState>().lock().register_stored(
+                &settings,
+                &mut hotkey::PluginRegistrar(app.handle()),
+            ) {
                 eprintln!(
-                    "Could not initialize the global hotkey (Ctrl+Shift+F9). \
-                     Another app may be using the same key: {error}"
+                    "Could not initialize the global hotkey ({}). \
+                     Another app may be using the same key: {error}",
+                    settings.hotkey
                 );
-                app.handle().plugin(
-                    tauri_plugin_global_shortcut::Builder::new()
-                        .with_handler(hotkey_handler)
-                        .build(),
-                )?;
             }
             Ok(())
         })
@@ -70,7 +69,10 @@ pub fn run() {
             recording::set_hotkey_target,
             recording::reveal_in_folder,
             settings::get_settings,
-            settings::update_settings
+            settings::update_settings,
+            hotkey::begin_hotkey_capture,
+            hotkey::end_hotkey_capture,
+            hotkey::apply_hotkey
         ])
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {

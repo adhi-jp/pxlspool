@@ -300,6 +300,7 @@ struct ActiveSession {
     wav: Option<PcmWavFile>,
     output_path: PathBuf,
     started_at: Instant,
+    minimized_on_start: bool,
 }
 
 #[derive(Default)]
@@ -387,12 +388,19 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
 }
 
 #[tauri::command]
-pub fn list_windows() -> Result<Vec<WindowInfo>, String> {
+pub fn list_windows(app: AppHandle) -> Result<Vec<WindowInfo>, String> {
+    let own_hwnd = app
+        .get_webview_window("main")
+        .ok_or_else(|| "Could not find the main window".to_string())?
+        .hwnd()
+        .map_err(|error| format!("Could not get the main window handle: {error}"))?
+        .0 as usize;
     let windows = Window::enumerate()
         .map_err(|error| format!("Could not get the window list: {error}"))?;
 
     Ok(windows
         .into_iter()
+        .filter(|window| window.as_raw_hwnd() as usize != own_hwnd)
         .filter_map(|window| {
             let title = window.title().ok()?;
             if title.is_empty() {
@@ -415,15 +423,14 @@ pub fn start_recording(
     settings: State<'_, SettingsState>,
 ) -> Result<(), String> {
     let settings = settings.get();
-    start_recording_internal(StartTarget::Selected(target), &settings, state.inner())?;
-    minimize_after_start(&app, settings.minimize_on_start);
-    Ok(())
+    start_recording_internal(StartTarget::Selected(target), &settings, state.inner(), &app)
 }
 
 fn start_recording_internal(
     target: StartTarget,
     settings: &AppSettings,
     state: &RecordingState,
+    app: &AppHandle,
 ) -> Result<(), String> {
     let mut session_slot = state.session();
     state.set_last_saved_path(None);
@@ -463,7 +470,11 @@ fn start_recording_internal(
                 .map_err(|error| format!("Could not get the primary monitor: {error}"))?;
             launch_for_item(monitor, cursor_capture, settings, &mut session_slot)
         }
+    }?;
+    if let Some(session) = session_slot.as_mut() {
+        session.minimized_on_start = minimize_after_start(app, settings.minimize_on_start);
     }
+    Ok(())
 }
 
 fn find_monitor(monitor_index: usize) -> Result<Monitor, String> {
@@ -632,6 +643,7 @@ where
                     wav: None,
                     output_path: output_path.clone(),
                     started_at: Instant::now(),
+                    minimized_on_start: false,
                 };
                 if let Err(error) = stop_session(failed_session) {
                     eprintln!("Failed to finalize after audio capture failed to start: {error}");
@@ -653,6 +665,7 @@ where
         wav: None,
         output_path,
         started_at: Instant::now(),
+        minimized_on_start: false,
     });
 
     Ok(())
@@ -727,6 +740,7 @@ where
         wav,
         output_path,
         started_at: Instant::now(),
+        minimized_on_start: false,
     });
 
     Ok(())
@@ -751,22 +765,28 @@ fn cleanup_failed_lossless_start(
 }
 
 #[tauri::command(async)]
-pub fn stop_recording(state: State<'_, RecordingState>) -> Result<String, String> {
-    stop_recording_internal(state.inner())
+pub fn stop_recording(
+    app: AppHandle,
+    state: State<'_, RecordingState>,
+) -> Result<String, String> {
+    let (result, restore) = stop_recording_internal(state.inner());
+    restore_after_stop(&app, restore);
+    result
 }
 
-fn stop_recording_internal(state: &RecordingState) -> Result<String, String> {
+fn stop_recording_internal(state: &RecordingState) -> (Result<String, String>, bool) {
     // Finalizing while holding the lock serializes it, so that no other start or
     // app exit (finalize_on_exit) runs during finalization.
     let mut session_slot = state.session();
-    let session = session_slot
-        .take()
-        .ok_or_else(|| "Not recording".to_string())?;
+    let Some(session) = session_slot.take() else {
+        return (Err("Not recording".to_string()), false);
+    };
+    let restore = session.minimized_on_start;
     let result = stop_session(session);
     if let Ok(path) = &result {
         state.set_last_saved_path(Some(path.clone()));
     }
-    result
+    (result, restore)
 }
 
 #[tauri::command(async)]
@@ -812,15 +832,15 @@ pub fn toggle_from_hotkey(app: &AppHandle) -> Result<(), String> {
     let _busy_guard = HotkeyBusyGuard(&state.hotkey_busy);
 
     if is_recording_internal(state.inner()) {
-        stop_recording_internal(state.inner()).map(|_| ())
+        let (result, restore) = stop_recording_internal(state.inner());
+        restore_after_stop(app, restore);
+        result.map(|_| ())
     } else {
         let target = state
             .hotkey_target()
             .map_or(StartTarget::PrimaryMonitor, StartTarget::Selected);
         let settings = app.state::<SettingsState>().get();
-        start_recording_internal(target, &settings, state.inner())?;
-        minimize_after_start(app, settings.minimize_on_start);
-        Ok(())
+        start_recording_internal(target, &settings, state.inner(), app)
     }
 }
 
@@ -873,16 +893,34 @@ fn create_output_path(codec: Codec, save_dir: &str) -> Result<PathBuf, String> {
     }
 }
 
-fn minimize_after_start(app: &AppHandle, enabled: bool) {
+fn minimize_after_start(app: &AppHandle, enabled: bool) -> bool {
+    if !enabled {
+        return false;
+    }
+    let Some(window) = app.get_webview_window("main") else {
+        eprintln!("Could not find the main window to minimize after recording started");
+        return false;
+    };
+    if let Err(error) = window.minimize() {
+        eprintln!("Could not minimize the window after recording started: {error}");
+        return false;
+    }
+    true
+}
+
+fn restore_after_stop(app: &AppHandle, enabled: bool) {
     if !enabled {
         return;
     }
     let Some(window) = app.get_webview_window("main") else {
-        eprintln!("Could not find the main window to minimize after recording started");
+        eprintln!("Could not find the main window to restore after recording stopped");
         return;
     };
-    if let Err(error) = window.minimize() {
-        eprintln!("Could not minimize the window after recording started: {error}");
+    if let Err(error) = window.unminimize() {
+        eprintln!("Could not restore the window after recording stopped: {error}");
+    }
+    if let Err(error) = window.set_focus() {
+        eprintln!("Could not bring the window to the front after recording stopped: {error}");
     }
 }
 
@@ -893,6 +931,7 @@ fn stop_session(session: ActiveSession) -> Result<String, String> {
         wav,
         output_path,
         started_at,
+        minimized_on_start: _,
     } = session;
     let _recording_duration = started_at.elapsed();
 

@@ -5,7 +5,8 @@ use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
-use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+use crate::hotkey::{self, HotkeyState, PluginRegistrar};
 
 pub const HOTKEY: &str = "Ctrl+Shift+F9";
 
@@ -43,6 +44,8 @@ pub struct Settings {
     pub minimize_on_start: bool,
     #[serde(default = "default_true")]
     pub hotkey_enabled: bool,
+    #[serde(default = "default_hotkey")]
+    pub hotkey: String,
 }
 
 impl Default for Settings {
@@ -56,6 +59,7 @@ impl Default for Settings {
             with_cursor: default_true(),
             minimize_on_start: default_true(),
             hotkey_enabled: default_true(),
+            hotkey: default_hotkey(),
         }
     }
 }
@@ -92,7 +96,11 @@ impl SettingsState {
         self.lock().clone()
     }
 
-    fn lock(&self) -> MutexGuard<'_, Settings> {
+    pub(crate) fn persist(&self, settings: &Settings) -> Result<(), String> {
+        save(&self.path, settings)
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Settings> {
         match self.settings.lock() {
             Ok(settings) => settings,
             Err(poisoned) => poisoned.into_inner(),
@@ -107,6 +115,9 @@ pub fn load(path: &Path) -> Settings {
         .map(|mut settings: Settings| {
             if !matches!(settings.fps, 30 | 60) {
                 settings.fps = default_fps();
+            }
+            if hotkey::parse(&settings.hotkey).is_err() {
+                settings.hotkey = default_hotkey();
             }
             settings
         })
@@ -136,45 +147,21 @@ pub fn get_settings(state: State<'_, SettingsState>) -> Settings {
 
 #[tauri::command(async)]
 pub fn update_settings(
-    settings: Settings,
+    mut settings: Settings,
     app: AppHandle,
     state: State<'_, SettingsState>,
+    hotkeys: State<'_, HotkeyState>,
 ) -> Result<(), String> {
+    let mut lifecycle = hotkeys.lock();
+    let mut stored = state.lock();
+    settings.hotkey.clone_from(&stored.hotkey);
     validate(&settings)?;
-
-    let previous_hotkey_enabled = state.lock().hotkey_enabled;
-    let hotkey_changed = previous_hotkey_enabled != settings.hotkey_enabled;
-    if hotkey_changed {
-        set_hotkey_registration(&app, settings.hotkey_enabled)?;
-    }
-
-    if let Err(error) = save(&state.path, &settings) {
-        if hotkey_changed {
-            if let Err(rollback_error) = set_hotkey_registration(&app, previous_hotkey_enabled) {
-                eprintln!("Failed to roll back the hotkey setting: {rollback_error}");
-            }
-        }
-        return Err(error);
-    }
-
-    *state.lock() = settings;
-    Ok(())
-}
-
-pub fn set_hotkey_registration(app: &AppHandle, enabled: bool) -> Result<(), String> {
-    let shortcuts = app.global_shortcut();
-    if enabled {
-        if !shortcuts.is_registered(HOTKEY) {
-            shortcuts
-                .register(HOTKEY)
-                .map_err(|error| format!("Could not register the hotkey: {error}"))?;
-        }
-    } else if shortcuts.is_registered(HOTKEY) {
-        shortcuts
-            .unregister(HOTKEY)
-            .map_err(|error| format!("Could not unregister the hotkey: {error}"))?;
-    }
-    Ok(())
+    lifecycle.update_settings(
+        &mut stored,
+        settings,
+        &mut PluginRegistrar(&app),
+        |settings| state.persist(settings),
+    )
 }
 
 fn validate(settings: &Settings) -> Result<(), String> {
@@ -184,7 +171,12 @@ fn validate(settings: &Settings) -> Result<(), String> {
     if settings.save_dir.trim().is_empty() || !Path::new(&settings.save_dir).is_absolute() {
         return Err("The save folder must be an absolute path".to_string());
     }
+    hotkey::parse(&settings.hotkey)?;
     Ok(())
+}
+
+fn default_hotkey() -> String {
+    HOTKEY.to_string()
 }
 
 fn default_codec() -> Codec {
@@ -240,6 +232,7 @@ mod tests {
             with_cursor: false,
             minimize_on_start: false,
             hotkey_enabled: false,
+            hotkey: "Ctrl+Alt+R".to_string(),
         };
 
         let json = serde_json::to_string(&settings).expect("settings should serialize");
@@ -263,6 +256,53 @@ mod tests {
         assert_eq!(settings.with_cursor, defaults.with_cursor);
         assert_eq!(settings.minimize_on_start, defaults.minimize_on_start);
         assert_eq!(settings.hotkey_enabled, defaults.hotkey_enabled);
+        assert_eq!(settings.hotkey, defaults.hotkey);
+    }
+
+    #[test]
+    fn old_settings_file_keeps_values_and_defaults_hotkey() {
+        let path = temporary_settings_path("old-hotkey");
+        fs::write(
+            &path,
+            br#"{"codec":"hevc","preset":"high","fps":30,"save_dir":"C:\\Recordings","with_audio":false,"with_cursor":false,"minimize_on_start":false,"hotkey_enabled":false}"#,
+        )
+        .expect("old settings should be written");
+
+        assert_eq!(
+            load(&path),
+            Settings {
+                codec: Codec::Hevc,
+                preset: Preset::High,
+                fps: 30,
+                save_dir: r"C:\Recordings".to_string(),
+                with_audio: false,
+                with_cursor: false,
+                minimize_on_start: false,
+                hotkey_enabled: false,
+                hotkey: HOTKEY.to_string(),
+            }
+        );
+        fs::remove_file(path).expect("test settings should be removed");
+    }
+
+    #[test]
+    fn validate_hotkey_boundaries() {
+        for hotkey in ["Ctrl+Alt+R", "F13", "F24", "Super+Shift+S"] {
+            let settings = Settings {
+                hotkey: hotkey.to_string(),
+                save_dir: env::temp_dir().to_string_lossy().into_owned(),
+                ..Settings::default()
+            };
+            assert!(validate(&settings).is_ok(), "{hotkey}");
+        }
+        for hotkey in ["F5", "F12", "F25", "R", "Ctrl+", "garbage"] {
+            let settings = Settings {
+                hotkey: hotkey.to_string(),
+                save_dir: env::temp_dir().to_string_lossy().into_owned(),
+                ..Settings::default()
+            };
+            assert!(validate(&settings).is_err(), "{hotkey}");
+        }
     }
 
     #[test]
@@ -276,6 +316,30 @@ mod tests {
         assert_eq!(settings.codec, Codec::Hevc);
         assert_eq!(settings.fps, default_fps());
         fs::remove_file(path).expect("test settings should be removed");
+    }
+
+    #[test]
+    fn load_sanitizes_invalid_hotkey_without_resetting_other_fields() {
+        for hotkey in ["garbage", "Win+Shift+R", "F5"] {
+            let path = temporary_settings_path("invalid-hotkey");
+            let mut expected = Settings {
+                codec: Codec::Hevc,
+                preset: Preset::High,
+                fps: 30,
+                save_dir: r"C:\Recordings".to_string(),
+                with_audio: false,
+                with_cursor: false,
+                minimize_on_start: false,
+                hotkey_enabled: false,
+                hotkey: hotkey.to_string(),
+            };
+            fs::write(&path, serde_json::to_vec(&expected).unwrap())
+                .expect("test settings should be written");
+            expected.hotkey = default_hotkey();
+
+            assert_eq!(load(&path), expected);
+            fs::remove_file(path).expect("test settings should be removed");
+        }
     }
 
     #[test]
