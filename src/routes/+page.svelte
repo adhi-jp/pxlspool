@@ -996,7 +996,7 @@
     --surface: #ffffff;
     --surface-subtle: #f8fafc;
     --panel-border: #d7dde5;
-    --control-border: #8a94a3;
+    --control-border: #808a99;
     --text: #18202b;
     --text-muted: #566274;
     --accent: #0f6cbd;
@@ -1733,10 +1733,6 @@
       --picker-shadow:
         0 14px 36px rgb(0 0 0 / 52%), 0 2px 10px rgb(0 0 0 / 36%);
       color-scheme: dark;
-    }
-
-    button.secondary {
-      background: var(--surface-subtle);
     }
 
     button.secondary:hover:not(:disabled),
