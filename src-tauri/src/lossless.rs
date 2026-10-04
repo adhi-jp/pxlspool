@@ -451,6 +451,10 @@ impl LosslessTail {
         self.writer_stop.store(true, Ordering::Release);
     }
 
+    pub fn writer_finished(&self) -> bool {
+        self.writer_finished.load(Ordering::Acquire)
+    }
+
     pub fn stop_writer(&mut self) {
         self.signal_writer_stop();
         let Some(writer) = self.writer.take() else {

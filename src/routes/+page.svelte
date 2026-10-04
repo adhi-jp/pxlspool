@@ -35,6 +35,13 @@
     hotkey: string;
   };
 
+  type RecordingStatus = {
+    recording: boolean;
+    saved_path: string | null;
+    error: string | null;
+    saved_by_hotkey: boolean;
+  };
+
   let monitors = $state<MonitorInfo[]>([]);
   let windows = $state<WindowInfo[]>([]);
   let captureMode = $state<"monitor" | "window">("monitor");
@@ -164,6 +171,7 @@
   let elapsedTimer: ReturnType<typeof setInterval> | undefined;
   let statusTimer: ReturnType<typeof setInterval> | undefined;
   let polling = false;
+  let recordingOperation = 0;
 
   onMount(() => {
     startStatusPolling();
@@ -233,6 +241,7 @@
   });
 
   async function initialize() {
+    const operation = recordingOperation;
     busy = true;
     errorMessage = "";
 
@@ -260,10 +269,10 @@
     }
 
     try {
-      recording = await invoke<boolean>("is_recording");
-      if (recording) startElapsedTimer();
+      const status = await invoke<RecordingStatus>("recording_status");
+      if (operation === recordingOperation) applyRecordingStatus(status);
     } catch (error) {
-      errorMessage = formatError(error);
+      if (operation === recordingOperation) errorMessage = formatError(error);
     } finally {
       busy = false;
       initialized = true;
@@ -279,6 +288,7 @@
   }
 
   async function startRecording() {
+    recordingOperation++;
     const target = selectedTarget();
     if (target === undefined) {
       errorMessage =
@@ -305,6 +315,7 @@
   }
 
   async function stopRecording() {
+    recordingOperation++;
     busy = true;
     errorMessage = "";
     stopElapsedTimer();
@@ -434,46 +445,45 @@
   async function pollRecordingState() {
     if (polling || busy) return;
     polling = true;
+    const operation = recordingOperation;
 
     try {
-      const active = await invoke<boolean>("is_recording");
-      if (active) {
-        if (!recording) {
-          recording = true;
-          savedPath = "";
-          savedByHotkey = false;
-          startElapsedTimer();
-        }
-        return;
-      }
-
-      const lastPath = await invoke<string | null>("last_saved_path");
-      if (recording) {
-        stopElapsedTimer();
-        recording = false;
-        if (lastPath) {
-          savedPath = lastPath;
-          savedByHotkey = true;
-        } else {
-          busy = true;
-          try {
-            savedPath = await invoke<string>("stop_recording");
-            savedByHotkey = false;
-          } catch (error) {
-            errorMessage = formatError(error);
-          } finally {
-            busy = false;
-          }
-        }
-      } else if (lastPath && lastPath !== savedPath) {
-        savedPath = lastPath;
-        savedByHotkey = true;
-      }
+      const status = await invoke<RecordingStatus>("recording_status");
+      if (operation !== recordingOperation || busy) return;
+      applyRecordingStatus(status);
     } catch (error) {
-      errorMessage = formatError(error);
+      if (operation === recordingOperation && !busy) {
+        errorMessage = formatError(error);
+      }
     } finally {
       polling = false;
     }
+  }
+
+  function applyRecordingStatus(status: RecordingStatus) {
+    const newOutcome =
+      (status.saved_path && status.saved_path !== savedPath) ||
+      (status.error && status.error !== errorMessage);
+    if (status.recording) {
+      if (!recording) {
+        startElapsedTimer();
+        errorMessage = "";
+      }
+      recording = true;
+      savedPath = "";
+      savedByHotkey = false;
+    } else {
+      if (recording) stopElapsedTimer();
+      recording = false;
+      if (status.saved_path && status.saved_path !== savedPath) errorMessage = "";
+      savedPath = status.saved_path ?? "";
+      savedByHotkey = status.saved_by_hotkey;
+      if (newOutcome && page === "settings") {
+        const focusInside = settingsPage?.contains(document.activeElement) ?? false;
+        void showMainPage(focusInside);
+      }
+    }
+    if (status.error) errorMessage = status.error;
   }
 
   function formatElapsed(seconds: number) {

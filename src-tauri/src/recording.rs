@@ -289,7 +289,7 @@ impl ActiveCapture {
     fn is_finished(&self) -> bool {
         match self {
             Self::Lossy { control, .. } => control.is_finished(),
-            Self::Lossless { control, .. } => control.is_finished(),
+            Self::Lossless { control, tail } => control.is_finished() || tail.writer_finished(),
         }
     }
 }
@@ -303,18 +303,52 @@ struct ActiveSession {
     minimized_on_start: bool,
 }
 
+#[derive(Clone, Default, Serialize)]
+pub struct RecordingStatus {
+    recording: bool,
+    saved_path: Option<String>,
+    error: Option<String>,
+    saved_by_hotkey: bool,
+}
+
+#[derive(Default)]
+struct RecordingLifecycle {
+    session: Option<ActiveSession>,
+    status: RecordingStatus,
+}
+
+impl RecordingLifecycle {
+    fn retain_completion(&mut self, result: &Result<String, String>, by_hotkey: bool) {
+        self.status = RecordingStatus {
+            recording: false,
+            saved_path: result.as_ref().ok().cloned(),
+            error: result.as_ref().err().cloned(),
+            saved_by_hotkey: by_hotkey,
+        };
+    }
+
+    fn completed_result(&self) -> Result<String, String> {
+        if let Some(error) = &self.status.error {
+            Err(error.clone())
+        } else if let Some(path) = &self.status.saved_path {
+            Ok(path.clone())
+        } else {
+            Err("Not recording".to_string())
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct RecordingState {
-    session: Mutex<Option<ActiveSession>>,
+    lifecycle: Mutex<RecordingLifecycle>,
     hotkey_target: Mutex<Option<CaptureTarget>>,
-    last_saved_path: Mutex<Option<String>>,
     hotkey_busy: AtomicBool,
 }
 
 impl RecordingState {
-    fn session(&self) -> MutexGuard<'_, Option<ActiveSession>> {
-        match self.session.lock() {
-            Ok(session) => session,
+    fn lifecycle(&self) -> MutexGuard<'_, RecordingLifecycle> {
+        match self.lifecycle.lock() {
+            Ok(lifecycle) => lifecycle,
             Err(poisoned) => poisoned.into_inner(),
         }
     }
@@ -332,21 +366,6 @@ impl RecordingState {
             Err(poisoned) => poisoned.into_inner(),
         };
         *stored = Some(target);
-    }
-
-    fn last_saved_path(&self) -> Option<String> {
-        match self.last_saved_path.lock() {
-            Ok(path) => path.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
-    }
-
-    fn set_last_saved_path(&self, path: Option<String>) {
-        let mut stored = match self.last_saved_path.lock() {
-            Ok(path) => path,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        *stored = path;
     }
 }
 
@@ -423,37 +442,41 @@ pub fn start_recording(
     settings: State<'_, SettingsState>,
 ) -> Result<(), String> {
     let settings = settings.get();
-    start_recording_internal(StartTarget::Selected(target), &settings, state.inner(), &app)
+    start_recording_internal(
+        StartTarget::Selected(target),
+        &settings,
+        &mut state.lifecycle(),
+        &app,
+    )
 }
 
 fn start_recording_internal(
     target: StartTarget,
     settings: &AppSettings,
-    state: &RecordingState,
+    lifecycle: &mut RecordingLifecycle,
     app: &AppHandle,
 ) -> Result<(), String> {
-    let mut session_slot = state.session();
-    state.set_last_saved_path(None);
-    if let Some(existing) = session_slot.as_ref() {
+    if let Some(existing) = lifecycle.session.as_ref() {
         if !existing.capture.is_finished() {
-            return Err("Already recording".to_string());
+            let error = "Already recording".to_string();
+            lifecycle.status.error = Some(error.clone());
+            return Err(error);
         }
     }
-    if let Some(finished) = session_slot.take() {
-        // A leftover session whose capture thread has already exited (for example, after a reload while recording).
-        // Finalize its file before accepting a new recording.
-        let _ = stop_session(finished);
+    if lifecycle.session.is_some() {
+        // Do not hide the failure of an ended recording behind a new recording.
+        stop_recording_internal(lifecycle, app, false)?;
     }
-
+    lifecycle.status = RecordingStatus::default();
     let cursor_capture = if settings.with_cursor {
         CursorCaptureSettings::WithCursor
     } else {
         CursorCaptureSettings::WithoutCursor
     };
-    match target {
+    let result = (|| match target {
         StartTarget::Selected(CaptureTarget::Monitor { monitor_index }) => {
             let monitor = find_monitor(monitor_index)?;
-            launch_for_item(monitor, cursor_capture, settings, &mut session_slot)
+            launch_for_item(monitor, cursor_capture, settings, &mut lifecycle.session)
         }
         StartTarget::Selected(CaptureTarget::Window { hwnd }) => {
             let window = Window::from_raw_hwnd(hwnd as *mut std::ffi::c_void);
@@ -463,17 +486,22 @@ fn start_recording_internal(
                         .to_string(),
                 );
             }
-            launch_for_item(window, cursor_capture, settings, &mut session_slot)
+            launch_for_item(window, cursor_capture, settings, &mut lifecycle.session)
         }
         StartTarget::PrimaryMonitor => {
             let monitor = Monitor::primary()
                 .map_err(|error| format!("Could not get the primary monitor: {error}"))?;
-            launch_for_item(monitor, cursor_capture, settings, &mut session_slot)
+            launch_for_item(monitor, cursor_capture, settings, &mut lifecycle.session)
         }
-    }?;
-    if let Some(session) = session_slot.as_mut() {
+    })();
+    if let Err(error) = result {
+        lifecycle.status.error = Some(error.clone());
+        return Err(error);
+    }
+    if let Some(session) = lifecycle.session.as_mut() {
         session.minimized_on_start = minimize_after_start(app, settings.minimize_on_start);
     }
+    lifecycle.status.recording = true;
     Ok(())
 }
 
@@ -769,41 +797,37 @@ pub fn stop_recording(
     app: AppHandle,
     state: State<'_, RecordingState>,
 ) -> Result<String, String> {
-    let (result, restore) = stop_recording_internal(state.inner());
-    restore_after_stop(&app, restore);
-    result
+    stop_recording_internal(&mut state.lifecycle(), &app, false)
 }
 
-fn stop_recording_internal(state: &RecordingState) -> (Result<String, String>, bool) {
-    // Finalizing while holding the lock serializes it, so that no other start or
-    // app exit (finalize_on_exit) runs during finalization.
-    let mut session_slot = state.session();
-    let Some(session) = session_slot.take() else {
-        return (Err("Not recording".to_string()), false);
+fn stop_recording_internal(
+    lifecycle: &mut RecordingLifecycle,
+    app: &AppHandle,
+    by_hotkey: bool,
+) -> Result<String, String> {
+    let Some(session) = lifecycle.session.take() else {
+        // Keep the result of the same stop so that a later stop does not lose the original error.
+        return lifecycle.completed_result();
     };
     let restore = session.minimized_on_start;
     let result = stop_session(session);
-    if let Ok(path) = &result {
-        state.set_last_saved_path(Some(path.clone()));
-    }
-    (result, restore)
+    lifecycle.retain_completion(&result, by_hotkey);
+    // Restore inside the lock as well, so it does not run after the minimize of the next recording.
+    restore_after_stop(app, restore);
+    result
 }
 
 #[tauri::command(async)]
-pub fn is_recording(state: State<'_, RecordingState>) -> bool {
-    is_recording_internal(state.inner())
-}
-
-fn is_recording_internal(state: &RecordingState) -> bool {
-    state
-        .session()
+pub fn recording_status(app: AppHandle, state: State<'_, RecordingState>) -> RecordingStatus {
+    let mut lifecycle = state.lifecycle();
+    if lifecycle
+        .session
         .as_ref()
-        .is_some_and(|session| !session.capture.is_finished())
-}
-
-#[tauri::command]
-pub fn last_saved_path(state: State<'_, RecordingState>) -> Option<String> {
-    state.last_saved_path()
+        .is_some_and(|session| session.capture.is_finished())
+    {
+        let _ = stop_recording_internal(&mut lifecycle, &app, false);
+    }
+    lifecycle.status.clone()
 }
 
 #[tauri::command]
@@ -831,25 +855,30 @@ pub fn toggle_from_hotkey(app: &AppHandle) -> Result<(), String> {
     }
     let _busy_guard = HotkeyBusyGuard(&state.hotkey_busy);
 
-    if is_recording_internal(state.inner()) {
-        let (result, restore) = stop_recording_internal(state.inner());
-        restore_after_stop(app, restore);
-        result.map(|_| ())
+    let target = state
+        .hotkey_target()
+        .map_or(StartTarget::PrimaryMonitor, StartTarget::Selected);
+    let settings = app.state::<SettingsState>().get();
+    let mut lifecycle = state.lifecycle();
+    if lifecycle
+        .session
+        .as_ref()
+        .is_some_and(|session| !session.capture.is_finished())
+    {
+        stop_recording_internal(&mut lifecycle, app, true).map(|_| ())
     } else {
-        let target = state
-            .hotkey_target()
-            .map_or(StartTarget::PrimaryMonitor, StartTarget::Selected);
-        let settings = app.state::<SettingsState>().get();
-        start_recording_internal(target, &settings, state.inner(), app)
+        start_recording_internal(target, &settings, &mut lifecycle, app)
     }
 }
 
 pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
     // Taking the lock waits for an ongoing stop_recording to complete finalize before
     // the exit check (so the process does not end during finalize and corrupt the recording).
-    let mut session_slot = state.session();
-    if let Some(session) = session_slot.take() {
-        stop_session(session).map(|_| ())
+    let mut lifecycle = state.lifecycle();
+    if let Some(session) = lifecycle.session.take() {
+        let result = stop_session(session);
+        lifecycle.retain_completion(&result, false);
+        result.map(|_| ())
     } else {
         Ok(())
     }
@@ -1098,5 +1127,40 @@ fn stop_lossless_session(
 fn push_unique_error(errors: &mut Vec<String>, error: String) {
     if !errors.contains(&error) {
         errors.push(error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_completion_survives_repeated_status_reads_and_duplicate_stops() {
+        let mut lifecycle = RecordingLifecycle::default();
+        let original =
+            Err("Recording failed: Failed to mux the audio / Temporary files kept".to_string());
+        lifecycle.retain_completion(&original, true);
+
+        for _ in 0..3 {
+            let snapshot = lifecycle.status.clone();
+            assert!(!snapshot.recording);
+            assert!(snapshot.saved_path.is_none());
+            assert_eq!(snapshot.error.as_ref(), original.as_ref().err());
+            assert!(snapshot.saved_by_hotkey);
+            assert_eq!(lifecycle.completed_result(), original);
+        }
+    }
+
+    #[test]
+    fn completion_origin_and_result_replace_previous_failure() {
+        let mut lifecycle = RecordingLifecycle::default();
+        lifecycle.retain_completion(&Err("Failed to start".to_string()), true);
+        for by_hotkey in [false, true, false] {
+            let saved = Ok("C:\\Recordings\\pixelspool.mkv".to_string());
+            lifecycle.retain_completion(&saved, by_hotkey);
+            assert_eq!(lifecycle.completed_result(), saved);
+            assert!(lifecycle.status.error.is_none());
+            assert_eq!(lifecycle.status.saved_by_hotkey, by_hotkey);
+        }
     }
 }
