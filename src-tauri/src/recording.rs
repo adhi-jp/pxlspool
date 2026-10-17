@@ -27,6 +27,8 @@ use windows_capture::settings::{
     Settings as CaptureSettings,
 };
 use windows_capture::window::Window;
+use windows_sys::Win32::Foundation::{FALSE, HWND};
+use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_SHOWMINNOACTIVE};
 
 #[derive(Serialize)]
 pub struct MonitorInfo {
@@ -47,6 +49,29 @@ pub struct WindowInfo {
 enum StartTarget {
     Selected(CaptureTarget),
     PrimaryMonitor,
+}
+
+// How the main window is handled when recording starts.
+enum StartWindow {
+    // GUI and hotkey: minimize as the settings say, and restore it and bring it to the front at stop.
+    Normal,
+    // CLI: to keep the focus where it is, minimize without activating another window,
+    // and do not restore it at stop either. Get the handle before taking the lock.
+    Quiet(Result<HWND, String>),
+}
+
+// Whether the main window may be restored and brought to the front after recording stops.
+// Even for a recording that started minimized, a stop caused by the CLI leaves the window as it is.
+#[derive(Clone, Copy)]
+pub(crate) enum WindowRestore {
+    Allowed,
+    Skipped,
+}
+
+impl WindowRestore {
+    fn should_restore(self, minimized_on_start: bool) -> bool {
+        matches!(self, Self::Allowed) && minimized_on_start
+    }
 }
 
 struct RecordingFlags {
@@ -462,6 +487,7 @@ pub fn start_recording(
         StartTarget::Selected(target),
         &settings,
         None,
+        StartWindow::Normal,
         &mut state.lifecycle(),
         &app,
     )
@@ -472,6 +498,7 @@ fn start_recording_internal(
     target: StartTarget,
     settings: &AppSettings,
     output: Option<&Path>,
+    start_window: StartWindow,
     lifecycle: &mut RecordingLifecycle,
     app: &AppHandle,
 ) -> Result<(), String> {
@@ -483,8 +510,13 @@ fn start_recording_internal(
         }
     }
     if lifecycle.session.is_some() {
-        // Do not hide the failure of an ended recording behind a new recording.
-        stop_recording_internal(lifecycle, app, StopCause::Manual)?;
+        // Do not hide the failure of an ended recording behind a new recording. A start from the CLI
+        // also does not restore the window that the ended recording minimized.
+        let restore = match start_window {
+            StartWindow::Normal => WindowRestore::Allowed,
+            StartWindow::Quiet(_) => WindowRestore::Skipped,
+        };
+        stop_recording_internal(lifecycle, app, StopCause::Manual, restore)?;
     }
     lifecycle.status = RecordingStatus::default();
     let cursor_capture = if settings.with_cursor {
@@ -537,7 +569,14 @@ fn start_recording_internal(
     }
     lifecycle.session_serial += 1;
     if let Some(session) = lifecycle.session.as_mut() {
-        session.minimized_on_start = minimize_after_start(app, settings.minimize_on_start);
+        session.minimized_on_start = match start_window {
+            StartWindow::Normal => minimize_after_start(app, settings.minimize_on_start),
+            // Whether or not it was minimized, no stop restores it.
+            StartWindow::Quiet(hwnd) => {
+                minimize_quietly_after_start(hwnd, settings.minimize_on_start);
+                false
+            }
+        };
     }
     lifecycle.status.recording = true;
     Ok(())
@@ -839,19 +878,25 @@ pub fn stop_recording(
     app: AppHandle,
     state: State<'_, RecordingState>,
 ) -> Result<String, String> {
-    stop_recording_internal(&mut state.lifecycle(), &app, StopCause::Manual)
+    stop_recording_internal(
+        &mut state.lifecycle(),
+        &app,
+        StopCause::Manual,
+        WindowRestore::Allowed,
+    )
 }
 
 fn stop_recording_internal(
     lifecycle: &mut RecordingLifecycle,
     app: &AppHandle,
     cause: StopCause,
+    window_restore: WindowRestore,
 ) -> Result<String, String> {
     let Some(session) = lifecycle.session.take() else {
         // Keep the result of the same stop so that a later stop does not lose the original error.
         return lifecycle.completed_result();
     };
-    let restore = session.minimized_on_start;
+    let restore = window_restore.should_restore(session.minimized_on_start);
     let result = stop_session(session);
     lifecycle.retain_completion(&result, cause);
     // Restore inside the lock as well, so it does not run after the minimize of the next recording.
@@ -861,17 +906,22 @@ fn stop_recording_internal(
 
 #[tauri::command(async)]
 pub fn recording_status(app: AppHandle, state: State<'_, RecordingState>) -> RecordingStatus {
-    status_snapshot(&app, &state)
+    status_snapshot(&app, &state, WindowRestore::Allowed)
 }
 
-pub(crate) fn status_snapshot(app: &AppHandle, state: &RecordingState) -> RecordingStatus {
+// When an ended recording is finalized here, the caller decides whether the window may be restored.
+pub(crate) fn status_snapshot(
+    app: &AppHandle,
+    state: &RecordingState,
+    window_restore: WindowRestore,
+) -> RecordingStatus {
     let mut lifecycle = state.lifecycle();
     if lifecycle
         .session
         .as_ref()
         .is_some_and(|session| session.capture.is_finished())
     {
-        let _ = stop_recording_internal(&mut lifecycle, app, StopCause::Manual);
+        let _ = stop_recording_internal(&mut lifecycle, app, StopCause::Manual, window_restore);
     }
     lifecycle.status.clone()
 }
@@ -881,7 +931,12 @@ pub(crate) fn status_snapshot(app: &AppHandle, state: &RecordingState) -> Record
 pub(crate) fn stop_for_cli(app: &AppHandle) -> Result<(String, bool), String> {
     let state = app.state::<RecordingState>();
     let mut lifecycle = state.lifecycle();
-    let saved_path = stop_recording_internal(&mut lifecycle, app, StopCause::Manual)?;
+    let saved_path = stop_recording_internal(
+        &mut lifecycle,
+        app,
+        StopCause::Manual,
+        WindowRestore::Skipped,
+    )?;
     Ok((saved_path, lifecycle.status.stopped_by_time_limit))
 }
 
@@ -900,12 +955,22 @@ pub(crate) fn start_for_cli(
         .state::<SettingsState>()
         .get()
         .with_overrides(overrides)?;
+    // Getting the handle off the main thread waits for the main thread to respond. Waiting inside the
+    // lock can deadlock with finalize_on_exit on the main thread, which waits for the lock, so get it first.
+    let start_window = StartWindow::Quiet(main_window_hwnd(app));
     let (warning, serial) = {
         let mut lifecycle = state.lifecycle();
         let start_target = target
             .clone()
             .map_or(StartTarget::PrimaryMonitor, StartTarget::Selected);
-        start_recording_internal(start_target, &settings, output, &mut lifecycle, app)?;
+        start_recording_internal(
+            start_target,
+            &settings,
+            output,
+            start_window,
+            &mut lifecycle,
+            app,
+        )?;
         let warning = size_warning(&settings, target.as_ref(), max_duration_secs);
         lifecycle.status.warning = warning.clone();
         (warning, lifecycle.session_serial)
@@ -934,7 +999,9 @@ fn arm_time_limit(app: &AppHandle, serial: u64, max_duration_secs: u64) {
                 .as_ref()
                 .is_some_and(|session| session.capture.is_finished());
             let cause = time_limit_stop_cause(capture_finished);
-            if let Err(error) = stop_recording_internal(&mut lifecycle, &app, cause) {
+            if let Err(error) =
+                stop_recording_internal(&mut lifecycle, &app, cause, WindowRestore::Skipped)
+            {
                 eprintln!("Failed to stop at the recording time limit: {error}");
             }
         })
@@ -1084,9 +1151,22 @@ pub fn toggle_from_hotkey(app: &AppHandle) -> Result<(), String> {
         .as_ref()
         .is_some_and(|session| !session.capture.is_finished())
     {
-        stop_recording_internal(&mut lifecycle, app, StopCause::Hotkey).map(|_| ())
+        stop_recording_internal(
+            &mut lifecycle,
+            app,
+            StopCause::Hotkey,
+            WindowRestore::Allowed,
+        )
+        .map(|_| ())
     } else {
-        start_recording_internal(target, &settings, None, &mut lifecycle, app)
+        start_recording_internal(
+            target,
+            &settings,
+            None,
+            StartWindow::Normal,
+            &mut lifecycle,
+            app,
+        )
     }
 }
 
@@ -1226,6 +1306,38 @@ fn minimize_after_start(app: &AppHandle, enabled: bool) -> bool {
         return false;
     }
     true
+}
+
+// Called from a thread other than the main thread, it waits for the main thread to respond.
+fn main_window_hwnd(app: &AppHandle) -> Result<HWND, String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "Could not find the main window".to_string())?;
+    let hwnd = window
+        .hwnd()
+        .map_err(|error| format!("Could not get the main window handle: {error}"))?;
+    Ok(hwnd.0)
+}
+
+// The Tauri minimize activates another window, so request a minimize without
+// activation. It is called from a thread holding the lock, so use ShowWindowAsync, which does not
+// wait for the window thread to process the request.
+fn minimize_quietly_after_start(hwnd: Result<HWND, String>, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let result = hwnd.and_then(|hwnd| {
+        // SAFETY: ShowWindowAsync only posts the request, and even with the handle of a closed
+        // window it only returns a failure.
+        if unsafe { ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE) } == FALSE {
+            Err(std::io::Error::last_os_error().to_string())
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(error) = result {
+        eprintln!("Could not minimize the window after recording started: {error}");
+    }
 }
 
 fn restore_after_stop(app: &AppHandle, enabled: bool) {
@@ -1479,6 +1591,14 @@ mod tests {
     fn time_limit_flags_only_a_recording_that_was_still_capturing() {
         assert_eq!(time_limit_stop_cause(false), StopCause::TimeLimit);
         assert_eq!(time_limit_stop_cause(true), StopCause::Manual);
+    }
+
+    #[test]
+    fn window_is_restored_only_when_minimized_and_allowed() {
+        assert!(WindowRestore::Allowed.should_restore(true));
+        assert!(!WindowRestore::Allowed.should_restore(false));
+        assert!(!WindowRestore::Skipped.should_restore(true));
+        assert!(!WindowRestore::Skipped.should_restore(false));
     }
 
     #[test]

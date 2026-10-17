@@ -194,6 +194,14 @@ $r.saved_path
   launch `pixelspool.exe` (from the same folder as the CLI) and wait up to about 10 seconds
   before running the command. `stop` and `status` do not launch it; if the app is not running, they
   return `ok:false` with exit code 1.
+- **No focus stealing**: operating through the CLI does not move focus away from the window
+  you are working in. An app launched by the CLI opens minimized without being
+  activated (it can be opened from the taskbar). For a recording started from the CLI,
+  if "Minimize when recording starts" is ON, the window is minimized without activating another
+  window, and however the recording stops, the window is not restored or brought to the front.
+  Even when a recording started with the record button in the app or the hotkey is ended by the CLI `stop`,
+  `status`, or `start`, the window is neither restored nor brought to the front.
+  A recording both started and stopped with the record button in the app or the hotkey behaves as before.
 - **Telling why a recording ended early**: if, before you run `stop` yourself, `status`
   returns `recording:false`, the recording has ended early (`--max-duration`
   elapsed, the target window was closed, or a person stopped it with the record button in the app or

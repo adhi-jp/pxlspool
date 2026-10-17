@@ -112,7 +112,10 @@ fn handle_request(app: &AppHandle, request: Request) -> Result<Value, String> {
         }
         Request::Status => {
             let state = app.state::<recording::RecordingState>();
-            serde_json::to_value(recording::status_snapshot(app, &state))
+            // A CLI status check does not move the window, even if it finalizes an ended recording.
+            let status =
+                recording::status_snapshot(app, &state, recording::WindowRestore::Skipped);
+            serde_json::to_value(status)
                 .map_err(|error| format!("Could not convert the recording status to JSON: {error}"))
         }
         Request::ListMonitors => {

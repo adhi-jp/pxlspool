@@ -6,9 +6,83 @@ mod lossless;
 mod recording;
 mod settings;
 
+use std::ffi::OsStr;
+
 use recording::RecordingState;
 use tauri::Manager;
 use tauri_plugin_global_shortcut::{Shortcut, ShortcutEvent, ShortcutState};
+use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWMINNOACTIVE};
+
+// The argument pixelspool-cli adds when it launches the app.
+const BACKGROUND_ARG: &str = "--background";
+
+// Whether the CLI launched the app. In that case, so as not to take focus, the window is
+// shown minimized without activating it.
+fn launched_in_background<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    args.into_iter().any(|arg| arg.as_ref() == OsStr::new(BACKGROUND_ARG))
+}
+
+// The label of the main window in tauri.conf.json (the default value of label).
+const MAIN_WINDOW_LABEL: &str = "main";
+
+// tauri.conf.json turns off automatic creation of the main window, so it is created here from that config.
+// A normal launch creates it as configured, then shows and activates it as before.
+// A launch from the CLI creates it hidden and not focused on creation,
+// and shows it minimized without activating it.
+// If the window cannot be created, the launch is aborted, as when Tauri fails to create it automatically.
+fn create_main_window(app: &tauri::App, background: bool) -> tauri::Result<()> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|config| config.label == MAIN_WINDOW_LABEL)
+        .ok_or(tauri::Error::WindowNotFound)?;
+    let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), config)?;
+    if !background {
+        builder.build()?;
+        return Ok(());
+    }
+    // The no-focus setting remains until the window closes, and later visibility changes do not
+    // activate the window either. So it is used only for launches from the CLI.
+    let window = builder.visible(false).focused(false).build()?;
+    show_minimized_without_activation(&window);
+    Ok(())
+}
+
+// Shows a window created hidden and not focused on creation, without activating it,
+// in the minimized state. On failure, logs it and continues the launch.
+fn show_minimized_without_activation(window: &tauri::WebviewWindow) {
+    // show on a window with this setting does not activate it.
+    if let Err(error) = window.show() {
+        eprintln!("Could not show the main window: {error}");
+        return;
+    }
+    let hwnd = match window.hwnd() {
+        Ok(hwnd) => hwnd.0,
+        Err(error) => {
+            eprintln!("Could not get the main window handle: {error}");
+            return;
+        }
+    };
+    // Tauri's minimize performs a minimize that activates another window (SW_MINIMIZE),
+    // so minimize directly with Win32 without activating. show restores a minimized
+    // window, so it is done before minimizing.
+    // setup runs on the main thread that owns the window, so ShowWindow completes
+    // here. The return value is the previous visibility state and does not indicate failure.
+    // SAFETY: hwnd is the handle of the main window, which is already created.
+    unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+    // Tauri (tao) operates the window based on the state it recorded itself, so have it
+    // record the minimize. minimize only rereads and records the actual minimized state, and
+    // does nothing to a window that is already minimized.
+    if let Err(error) = window.minimize() {
+        eprintln!("Could not sync the state of the minimized main window: {error}");
+    }
+}
 
 fn hotkey_handler(app: &tauri::AppHandle, shortcut: &Shortcut, event: ShortcutEvent) {
     if event.state != ShortcutState::Pressed
@@ -37,6 +111,7 @@ pub fn run() {
         .manage(RecordingState::default())
         .manage(hotkey::HotkeyState::default())
         .setup(|app| {
+            create_main_window(app, launched_in_background(std::env::args_os()))?;
             let settings_path = app.path().app_config_dir()?.join("settings.json");
             let settings_state = settings::SettingsState::new(settings_path);
             let settings = settings_state.get();
@@ -87,4 +162,16 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_launch_is_detected_only_with_the_background_argument() {
+        let app = "C:\\pixelspool\\pixelspool.exe";
+        assert!(launched_in_background([app, "--background"]));
+        assert!(!launched_in_background([app]));
+    }
 }

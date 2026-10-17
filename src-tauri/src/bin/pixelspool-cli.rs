@@ -457,10 +457,7 @@ fn launch_app() -> Result<(), String> {
     };
     let app = directory.join("pixelspool.exe");
     let application_name = wide_nul(app.as_os_str());
-    let mut quoted_app = OsString::from("\"");
-    quoted_app.push(&app);
-    quoted_app.push("\"");
-    let mut command_line = wide_nul(&quoted_app);
+    let mut command_line = wide_nul(&launch_command_line(&app));
     let current_directory = wide_nul(directory.as_os_str());
     let startup_info = STARTUPINFOW {
         cb: mem::size_of::<STARTUPINFOW>() as u32,
@@ -495,6 +492,14 @@ fn launch_app() -> Result<(), String> {
         CloseHandle(process_info.hProcess);
     }
     Ok(())
+}
+
+// With --background, the app opens minimized so that it does not take focus.
+fn launch_command_line(app: &Path) -> OsString {
+    let mut command_line = OsString::from("\"");
+    command_line.push(app);
+    command_line.push("\" --background");
+    command_line
 }
 
 fn wide_nul(value: &OsStr) -> Vec<u16> {
@@ -850,6 +855,15 @@ mod tests {
         assert!(output.is_ascii(), "{output}");
         assert!(output.contains("\\ud83c\\udfac"), "{output}");
         assert_eq!(serde_json::from_str::<Value>(&output).unwrap(), response);
+    }
+
+    #[test]
+    fn launch_command_line_quotes_the_app_path_and_asks_for_a_background_start() {
+        let app = Path::new("C:\\Program Files\\pixelspool\\pixelspool.exe");
+        assert_eq!(
+            launch_command_line(app),
+            OsString::from("\"C:\\Program Files\\pixelspool\\pixelspool.exe\" --background")
+        );
     }
 
     #[test]
