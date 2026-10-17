@@ -1,9 +1,28 @@
 // The wire format shared by the app (pipe server) and pixelspool-cli.
 // Both binaries compile this one file, so the format cannot drift apart.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\pixelspool";
+
+// settings.json and the start overrides use the same (lowercase) names.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Codec {
+    H264,
+    Hevc,
+    Lossless,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Preset {
+    Low,
+    Standard,
+    High,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -16,9 +35,23 @@ pub enum CaptureTarget {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
+    // Fields from codec on are optional. Omitted fields use the settings saved in the app, and
+    // without output the file is created in the save folder with an automatic name.
     Start {
         target: Option<CaptureTarget>,
         max_duration_secs: u64,
+        #[serde(default)]
+        codec: Option<Codec>,
+        #[serde(default)]
+        preset: Option<Preset>,
+        #[serde(default)]
+        fps: Option<u32>,
+        #[serde(default)]
+        with_audio: Option<bool>,
+        #[serde(default)]
+        with_cursor: Option<bool>,
+        #[serde(default)]
+        output: Option<PathBuf>,
     },
     Stop,
     Status,
@@ -41,6 +74,12 @@ mod tests {
             Request::Start {
                 target: Some(CaptureTarget::Window { hwnd: 42 }),
                 max_duration_secs: 5,
+                codec: None,
+                preset: None,
+                fps: None,
+                with_audio: None,
+                with_cursor: None,
+                output: None,
             }
         );
 
@@ -52,8 +91,39 @@ mod tests {
             Request::Start {
                 target: None,
                 max_duration_secs: 5,
+                codec: None,
+                preset: None,
+                fps: None,
+                with_audio: None,
+                with_cursor: None,
+                output: None,
             }
         );
+    }
+
+    #[test]
+    fn start_request_wire_format_carries_overrides_and_output() {
+        let request: Request = serde_json::from_str(
+            r#"{"cmd":"start","target":null,"max_duration_secs":3,"codec":"lossless","preset":"high","fps":30,"with_audio":false,"with_cursor":true,"output":"C:\\Rec\\demo.mkv"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            request,
+            Request::Start {
+                target: None,
+                max_duration_secs: 3,
+                codec: Some(Codec::Lossless),
+                preset: Some(Preset::High),
+                fps: Some(30),
+                with_audio: Some(false),
+                with_cursor: Some(true),
+                output: Some(PathBuf::from(r"C:\Rec\demo.mkv")),
+            }
+        );
+
+        let round_trip: Request =
+            serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
+        assert_eq!(round_trip, request);
     }
 
     #[test]

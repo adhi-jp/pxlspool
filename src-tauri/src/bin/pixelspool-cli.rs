@@ -12,19 +12,21 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::mem;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ipc_protocol::{CaptureTarget, Request, PIPE_NAME};
+use ipc_protocol::{CaptureTarget, Codec, Preset, Request, PIPE_NAME};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
 use windows_sys::Win32::System::Threading::{CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
 
 const USAGE: &str = "\
 Usage:
-  pixelspool-cli start --max-duration <SECONDS> [--monitor <INDEX> | --window <HWND>]
+  pixelspool-cli start --max-duration <SECONDS> [TARGET] [OPTIONS]
   pixelspool-cli stop
   pixelspool-cli status
   pixelspool-cli list monitors
@@ -33,12 +35,42 @@ Usage:
 Controls the running pixelspool app and prints one JSON object on stdout.
 start and list launch pixelspool.exe from this folder when it is not running.
 
-  start   Starts recording with the settings saved in the app. --max-duration is
-          required: the recording stops by itself after that many seconds.
-          Without --monitor or --window it records the primary monitor.
-  stop    Stops recording, waits until the file is saved, and prints saved_path.
-  status  Prints recording, saved_path, error, saved_by_hotkey, and warning.
-  list    Prints monitor indexes for --monitor or window handles for --window.
+  start   Starts recording. --max-duration is required: the recording stops by
+          itself after that many seconds. Options that are not given use the
+          settings saved in the app; the saved settings are never changed.
+          Without a target it records the primary monitor.
+  stop    Stops recording, waits until the file is saved, and prints saved_path
+          and stopped_by_time_limit.
+  status  Prints recording, saved_path, error, saved_by_hotkey,
+          stopped_by_time_limit, and warning.
+  list    Prints monitor indexes for --monitor, or window handles, titles, and
+          process names for --window.
+
+start targets:
+  --monitor <INDEX>       A monitor index from `list monitors`.
+  --window <HWND>         A window handle from `list windows`.
+  --window-title <TEXT>   The one window whose title contains TEXT (any case).
+  --process <NAME>        The one window of process NAME (any case; .exe is
+                          optional). --window-title and --process can be
+                          combined, but not with --monitor or --window. When no
+                          window or more than one window matches, start fails
+                          and prints the candidates (hwnd, title, process).
+
+start options (for this recording only):
+  --codec h264|hevc|lossless
+  --preset low|standard|high
+  --fps 30|60
+  --audio on|off          Record system audio.
+  --cursor on|off         Draw the mouse cursor.
+  --output <FILE>         The exact file to create: .mp4 for h264 and hevc, .mkv
+                          for lossless. Missing folders are created, and an
+                          existing file is never overwritten. A relative path is
+                          resolved against the current folder. Give a path on a
+                          Windows drive or share, e.g. C:\\Videos\\demo.mp4. From
+                          WSL, convert an absolute Windows-drive path such as
+                          `wslpath -w /mnt/c/Users/<you>/Videos/demo.mp4`.
+                          h264/hevc cannot be saved under \\\\wsl.localhost (use a
+                          Windows drive or --codec lossless).
 
 Exit codes: 0 ok, 1 failed or app not reachable, 2 usage error.
 ";
@@ -56,13 +88,54 @@ enum UsageError {
     Invalid(String),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Invocation {
+    // Send the parsed request as is.
+    Send(Request),
+    // Pick the one window in the window list that matches the filter, and send start targeting its hwnd.
+    StartMatchingWindow { start: Request, filter: WindowFilter },
+}
+
+// The --window-title and --process filter. When both are given, the window must match both.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WindowFilter {
+    title: Option<String>,
+    process: Option<String>,
+}
+
+impl WindowFilter {
+    fn matches(&self, window: &WindowCandidate) -> bool {
+        let title_matches = match &self.title {
+            Some(title) => window.title.to_lowercase().contains(&title.to_lowercase()),
+            None => true,
+        };
+        // A window whose process name could not be obtained (null) does not match --process.
+        let process_matches = match (&self.process, &window.process) {
+            (Some(process), Some(name)) => process_key(name) == process_key(process),
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        title_matches && process_matches
+    }
+}
+
+// One entry of list windows. Printed as is as a candidate when there is no single match.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WindowCandidate {
+    hwnd: usize,
+    title: String,
+    // Treated as null for older apps that do not return process (a missing field becomes None).
+    #[serde(default)]
+    process: Option<String>,
+}
+
 fn main() {
     let args: Vec<String> = env::args_os()
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    let request = match parse_args(&args) {
-        Ok(request) => request,
+    let invocation = match parse_args(&args) {
+        Ok(invocation) => invocation,
         Err(error) => {
             if let UsageError::Invalid(reason) = error {
                 eprintln!("error: {reason}\n");
@@ -71,21 +144,24 @@ fn main() {
             process::exit(EXIT_USAGE);
         }
     };
-    let response = send_request(&request)
-        .unwrap_or_else(|error| json!({ "ok": false, "error": error }));
+    let result = match invocation {
+        Invocation::Send(request) => send_request(&request),
+        Invocation::StartMatchingWindow { start, filter } => start_matching_window(start, &filter),
+    };
+    let response = result.unwrap_or_else(|error| json!({ "ok": false, "error": error }));
     println!("{}", ascii_json(&response));
     process::exit(exit_code(&response));
 }
 
-fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<Request, UsageError> {
+fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<Invocation, UsageError> {
     let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
     match args.as_slice() {
         [] | ["--help" | "-h"] => Err(UsageError::Help),
         ["start", options @ ..] => parse_start(options),
-        ["stop"] => Ok(Request::Stop),
-        ["status"] => Ok(Request::Status),
-        ["list", "monitors"] => Ok(Request::ListMonitors),
-        ["list", "windows"] => Ok(Request::ListWindows),
+        ["stop"] => Ok(Invocation::Send(Request::Stop)),
+        ["status"] => Ok(Invocation::Send(Request::Status)),
+        ["list", "monitors"] => Ok(Invocation::Send(Request::ListMonitors)),
+        ["list", "windows"] => Ok(Invocation::Send(Request::ListWindows)),
         [command @ ("stop" | "status"), ..] => {
             Err(invalid(format!("{command} takes no arguments")))
         }
@@ -94,9 +170,16 @@ fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<Request, UsageError> {
     }
 }
 
-fn parse_start(options: &[&str]) -> Result<Request, UsageError> {
+fn parse_start(options: &[&str]) -> Result<Invocation, UsageError> {
     let mut max_duration_secs = None;
     let mut target = None;
+    let mut filter = WindowFilter::default();
+    let mut codec = None;
+    let mut preset = None;
+    let mut fps = None;
+    let mut with_audio = None;
+    let mut with_cursor = None;
+    let mut output = None;
     let mut options = options.iter().copied();
     while let Some(option) = options.next() {
         match option {
@@ -118,16 +201,168 @@ fn parse_start(options: &[&str]) -> Result<Request, UsageError> {
                 let hwnd = number_value(&mut options, option, "windows")?;
                 target = Some(CaptureTarget::Window { hwnd });
             }
+            "--window-title" => {
+                let title = option_value(&mut options, option)?.to_string();
+                set_once(&mut filter.title, title, option)?;
+            }
+            "--process" => {
+                let name = option_value(&mut options, option)?.to_string();
+                set_once(&mut filter.process, name, option)?;
+            }
+            "--codec" => {
+                let value = match option_value(&mut options, option)? {
+                    "h264" => Codec::H264,
+                    "hevc" => Codec::Hevc,
+                    "lossless" => Codec::Lossless,
+                    _ => return Err(invalid("--codec must be one of: h264, hevc, lossless")),
+                };
+                set_once(&mut codec, value, option)?;
+            }
+            "--preset" => {
+                let value = match option_value(&mut options, option)? {
+                    "low" => Preset::Low,
+                    "standard" => Preset::Standard,
+                    "high" => Preset::High,
+                    _ => return Err(invalid("--preset must be one of: low, standard, high")),
+                };
+                set_once(&mut preset, value, option)?;
+            }
+            "--fps" => {
+                let value = match option_value(&mut options, option)?.parse::<u32>() {
+                    Ok(value @ (30 | 60)) => value,
+                    _ => return Err(invalid("--fps must be 30 or 60")),
+                };
+                set_once(&mut fps, value, option)?;
+            }
+            "--audio" => {
+                let value = switch_value(&mut options, option)?;
+                set_once(&mut with_audio, value, option)?;
+            }
+            "--cursor" => {
+                let value = switch_value(&mut options, option)?;
+                set_once(&mut with_cursor, value, option)?;
+            }
+            "--output" => {
+                let path = output_path(option_value(&mut options, option)?)?;
+                set_once(&mut output, path, option)?;
+            }
             _ => return Err(invalid(format!("unknown option for start: {option}"))),
         }
     }
     let Some(max_duration_secs) = max_duration_secs else {
         return Err(invalid("start requires --max-duration <SECONDS>"));
     };
-    Ok(Request::Start {
+    let match_window = filter.title.is_some() || filter.process.is_some();
+    if match_window && target.is_some() {
+        return Err(invalid(
+            "--window-title and --process cannot be combined with --monitor or --window",
+        ));
+    }
+    let start = Request::Start {
         target,
         max_duration_secs,
+        codec,
+        preset,
+        fps,
+        with_audio,
+        with_cursor,
+        output,
+    };
+    Ok(if match_window {
+        Invocation::StartMatchingWindow { start, filter }
+    } else {
+        Invocation::Send(start)
     })
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, option: &str) -> Result<(), UsageError> {
+    if slot.is_some() {
+        return Err(invalid(format!("{option} is given more than once")));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn switch_value<'a>(
+    options: &mut impl Iterator<Item = &'a str>,
+    option: &str,
+) -> Result<bool, UsageError> {
+    match option_value(options, option)? {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(invalid(format!("{option} must be on or off"))),
+    }
+}
+
+// The app runs in a different working folder, so a relative path is made absolute here before sending.
+fn output_path(value: &str) -> Result<PathBuf, UsageError> {
+    let path = Path::new(value);
+    if is_rooted_without_drive(path) {
+        return Err(invalid(
+            "--output needs a Windows path with a drive or share, such as C:\\Videos\\demo.mp4; \
+             from WSL, convert an absolute Windows-drive path such as \
+             `wslpath -w /mnt/c/Users/<you>/Videos/demo.mp4`; h264/hevc cannot be saved \
+             under \\\\wsl.localhost (use a Windows drive or --codec lossless)",
+        ));
+    }
+    std::path::absolute(path)
+        .map_err(|error| invalid(format!("--output cannot be resolved: {error}")))
+}
+
+// /x and \x are rooted paths with neither a drive nor a share name, and Windows reads them as
+// paths rooted on the current drive (such as C:\x). WSL paths (/home/...) would point elsewhere, so they are rejected.
+fn is_rooted_without_drive(path: &Path) -> bool {
+    matches!(path.components().next(), Some(Component::RootDir))
+}
+
+// Case-insensitive; a trailing .exe is optional.
+fn process_key(name: &str) -> String {
+    let name = name.to_lowercase();
+    match name.strip_suffix(".exe") {
+        Some(stem) => stem.to_string(),
+        None => name,
+    }
+}
+
+// Returns the hwnd when exactly one window matches. Otherwise returns a failure response with candidates
+// (all windows when nothing matches, only the matches when several match).
+fn select_window(windows: &[WindowCandidate], filter: &WindowFilter) -> Result<usize, Value> {
+    let matched: Vec<&WindowCandidate> = windows
+        .iter()
+        .filter(|window| filter.matches(window))
+        .collect();
+    match matched.as_slice() {
+        [window] => Ok(window.hwnd),
+        [] => Err(json!({
+            "ok": false,
+            "error": "No window matches the filter",
+            "candidates": windows,
+        })),
+        _ => Err(json!({
+            "ok": false,
+            "error": "More than one window matches the filter. Specify the hwnd with --window",
+            "candidates": matched,
+        })),
+    }
+}
+
+// Send the list and start requests over separate connections (one request per connection).
+fn start_matching_window(mut start: Request, filter: &WindowFilter) -> Result<Value, String> {
+    let listed = send_request(&Request::ListWindows)?;
+    if exit_code(&listed) != 0 {
+        return Ok(listed);
+    }
+    let windows = listed.get("windows").cloned().unwrap_or(Value::Null);
+    let windows: Vec<WindowCandidate> = serde_json::from_value(windows)
+        .map_err(|error| format!("Received an invalid response from pixelspool: {error}"))?;
+    let hwnd = match select_window(&windows, filter) {
+        Ok(hwnd) => hwnd,
+        Err(failure) => return Ok(failure),
+    };
+    if let Request::Start { target, .. } = &mut start {
+        *target = Some(CaptureTarget::Window { hwnd });
+    }
+    send_request(&start)
 }
 
 fn option_value<'a>(
@@ -295,41 +530,176 @@ fn exit_code(response: &Value) -> i32 {
 mod tests {
     use super::*;
 
+    fn start(target: Option<CaptureTarget>, max_duration_secs: u64) -> Request {
+        Request::Start {
+            target,
+            max_duration_secs,
+            codec: None,
+            preset: None,
+            fps: None,
+            with_audio: None,
+            with_cursor: None,
+            output: None,
+        }
+    }
+
     #[test]
     fn valid_commands_map_to_requests() {
-        let cases: [(&[&str], Request); 8] = [
+        let cases: [(&[&str], Invocation); 9] = [
             (
                 &["start", "--max-duration", "5"],
-                Request::Start {
-                    target: None,
-                    max_duration_secs: 5,
-                },
+                Invocation::Send(start(None, 5)),
             ),
             (
                 &["start", "--max-duration", "30", "--monitor", "1"],
-                Request::Start {
-                    target: Some(CaptureTarget::Monitor { monitor_index: 1 }),
-                    max_duration_secs: 30,
-                },
+                Invocation::Send(start(
+                    Some(CaptureTarget::Monitor { monitor_index: 1 }),
+                    30,
+                )),
             ),
             (
                 &["start", "--max-duration", "60", "--window", "42"],
-                Request::Start {
-                    target: Some(CaptureTarget::Window { hwnd: 42 }),
-                    max_duration_secs: 60,
-                },
+                Invocation::Send(start(Some(CaptureTarget::Window { hwnd: 42 }), 60)),
             ),
             (
                 &["start", "--window", "42", "--max-duration", "60"],
-                Request::Start {
-                    target: Some(CaptureTarget::Window { hwnd: 42 }),
-                    max_duration_secs: 60,
+                Invocation::Send(start(Some(CaptureTarget::Window { hwnd: 42 }), 60)),
+            ),
+            (
+                &["start", "--max-duration", "5", "--fps", "30"],
+                Invocation::Send(Request::Start {
+                    target: None,
+                    max_duration_secs: 5,
+                    codec: None,
+                    preset: None,
+                    fps: Some(30),
+                    with_audio: None,
+                    with_cursor: None,
+                    output: None,
+                }),
+            ),
+            (&["stop"], Invocation::Send(Request::Stop)),
+            (&["status"], Invocation::Send(Request::Status)),
+            (&["list", "monitors"], Invocation::Send(Request::ListMonitors)),
+            (&["list", "windows"], Invocation::Send(Request::ListWindows)),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(parse_args(args), Ok(expected), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn start_options_map_to_overrides_output_and_window_filters() {
+        let cases: [(&[&str], Invocation); 5] = [
+            (
+                &[
+                    "start",
+                    "--max-duration",
+                    "3",
+                    "--codec",
+                    "hevc",
+                    "--preset",
+                    "low",
+                    "--fps",
+                    "30",
+                    "--audio",
+                    "off",
+                    "--cursor",
+                    "on",
+                    "--output",
+                    r"C:\Rec\nested\demo.mp4",
+                    "--monitor",
+                    "1",
+                ],
+                Invocation::Send(Request::Start {
+                    target: Some(CaptureTarget::Monitor { monitor_index: 1 }),
+                    max_duration_secs: 3,
+                    codec: Some(Codec::Hevc),
+                    preset: Some(Preset::Low),
+                    fps: Some(30),
+                    with_audio: Some(false),
+                    with_cursor: Some(true),
+                    output: Some(PathBuf::from(r"C:\Rec\nested\demo.mp4")),
+                }),
+            ),
+            (
+                &[
+                    "start",
+                    "--max-duration",
+                    "3",
+                    "--codec",
+                    "lossless",
+                    "--preset",
+                    "high",
+                    "--fps",
+                    "60",
+                    "--audio",
+                    "on",
+                    "--cursor",
+                    "off",
+                    "--output",
+                    r"\\server\share\demo.mkv",
+                ],
+                Invocation::Send(Request::Start {
+                    target: None,
+                    max_duration_secs: 3,
+                    codec: Some(Codec::Lossless),
+                    preset: Some(Preset::High),
+                    fps: Some(60),
+                    with_audio: Some(true),
+                    with_cursor: Some(false),
+                    output: Some(PathBuf::from(r"\\server\share\demo.mkv")),
+                }),
+            ),
+            (
+                &[
+                    "start",
+                    "--max-duration",
+                    "3",
+                    "--codec",
+                    "h264",
+                    "--preset",
+                    "standard",
+                ],
+                Invocation::Send(Request::Start {
+                    target: None,
+                    max_duration_secs: 3,
+                    codec: Some(Codec::H264),
+                    preset: Some(Preset::Standard),
+                    fps: None,
+                    with_audio: None,
+                    with_cursor: None,
+                    output: None,
+                }),
+            ),
+            (
+                &["start", "--window-title", "pixelspool-cli-test", "--max-duration", "5"],
+                Invocation::StartMatchingWindow {
+                    start: start(None, 5),
+                    filter: WindowFilter {
+                        title: Some("pixelspool-cli-test".to_string()),
+                        process: None,
+                    },
                 },
             ),
-            (&["stop"], Request::Stop),
-            (&["status"], Request::Status),
-            (&["list", "monitors"], Request::ListMonitors),
-            (&["list", "windows"], Request::ListWindows),
+            (
+                &[
+                    "start",
+                    "--max-duration",
+                    "5",
+                    "--process",
+                    "powershell",
+                    "--window-title",
+                    "cli-test",
+                ],
+                Invocation::StartMatchingWindow {
+                    start: start(None, 5),
+                    filter: WindowFilter {
+                        title: Some("cli-test".to_string()),
+                        process: Some("powershell".to_string()),
+                    },
+                },
+            ),
         ];
         for (args, expected) in cases {
             assert_eq!(parse_args(args), Ok(expected), "{args:?}");
@@ -338,7 +708,7 @@ mod tests {
 
     #[test]
     fn invalid_usage_is_rejected_before_any_request() {
-        let cases: [&[&str]; 16] = [
+        let cases: [&[&str]; 30] = [
             &[],
             &["--help"],
             &["start"],
@@ -349,7 +719,21 @@ mod tests {
             &["start", "--max-duration", "5", "--max-duration", "6"],
             &["start", "--max-duration", "5", "--monitor", "1", "--window", "42"],
             &["start", "--max-duration", "5", "--monitor", "first"],
-            &["start", "--max-duration", "5", "--fps", "30"],
+            &["start", "--max-duration", "5", "--codec", "vp9"],
+            &["start", "--max-duration", "5", "--preset", "max"],
+            &["start", "--max-duration", "5", "--fps", "24"],
+            &["start", "--max-duration", "5", "--fps", "sixty"],
+            &["start", "--max-duration", "5", "--audio", "yes"],
+            &["start", "--max-duration", "5", "--cursor", "true"],
+            &["start", "--max-duration", "5", "--codec"],
+            &["start", "--max-duration", "5", "--output"],
+            &["start", "--max-duration", "5", "--window-title"],
+            &["start", "--max-duration", "5", "--process"],
+            &["start", "--max-duration", "5", "--codec", "h264", "--codec", "hevc"],
+            &["start", "--max-duration", "5", "--window-title", "x", "--monitor", "1"],
+            &["start", "--max-duration", "5", "--window", "42", "--process", "notepad"],
+            &["start", "--max-duration", "5", "--output", "/tmp/x.mp4"],
+            &["start", "--max-duration", "5", "--output", r"\x.mp4"],
             &["record"],
             &["stop", "now"],
             &["status", "--verbose"],
@@ -360,6 +744,103 @@ mod tests {
             assert!(parse_args(args).is_err(), "{args:?}");
         }
         assert_eq!(parse_args::<&str>(&[]), Err(UsageError::Help));
+    }
+
+    #[test]
+    fn output_paths_without_a_drive_or_share_are_rejected() {
+        for path in ["/x", r"\x", "/home/user/demo.mp4"] {
+            assert!(is_rooted_without_drive(Path::new(path)), "{path}");
+        }
+        for path in [r"C:\x", r"\\server\share\x", "C:x", "demo.mp4"] {
+            assert!(!is_rooted_without_drive(Path::new(path)), "{path}");
+        }
+    }
+
+    fn window(hwnd: usize, title: &str, process: Option<&str>) -> WindowCandidate {
+        WindowCandidate {
+            hwnd,
+            title: title.to_string(),
+            process: process.map(str::to_string),
+        }
+    }
+
+    fn filter(title: Option<&str>, process: Option<&str>) -> WindowFilter {
+        WindowFilter {
+            title: title.map(str::to_string),
+            process: process.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn window_filter_matches_title_part_and_process_name_ignoring_case() {
+        let windows = [
+            window(1, "pixelspool-cli-test A", Some("powershell.exe")),
+            window(2, "Untitled - Notepad", Some("Notepad.exe")),
+            window(3, "Administrator: PIXELSPOOL-CLI-TEST B", None),
+            window(4, "Windows PowerShell", Some("PowerShell.EXE")),
+        ];
+        for (title, process, hwnd) in [
+            (Some("notepad"), None, 2),
+            (Some("UNTITLED - notepad"), None, 2),
+            (None, Some("notepad"), 2),
+            (None, Some("NOTEPAD.EXE"), 2),
+            (Some("cli-test"), Some("powershell"), 1),
+            (Some("windows"), Some("powershell.exe"), 4),
+        ] {
+            assert_eq!(
+                select_window(&windows, &filter(title, process)),
+                Ok(hwnd),
+                "{title:?} {process:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_partial_process_name_does_not_match() {
+        let shell = window(1, "Windows PowerShell", Some("powershell.exe"));
+        assert!(!filter(None, Some("power")).matches(&shell));
+    }
+
+    #[test]
+    fn a_window_without_a_process_name_never_matches_a_process_filter() {
+        let unnamed = window(3, "Administrator: Windows PowerShell", None);
+        for process in ["powershell", "powershell.exe", "", ".exe"] {
+            assert!(!filter(None, Some(process)).matches(&unnamed), "{process}");
+        }
+        assert!(filter(Some("administrator"), None).matches(&unnamed));
+    }
+
+    #[test]
+    fn no_match_lists_every_window_and_several_matches_list_only_the_matches() {
+        let windows = [
+            window(1, "pixelspool-cli-test A", Some("powershell.exe")),
+            window(2, "Untitled - Notepad", Some("Notepad.exe")),
+            window(3, "pixelspool-cli-test B", None),
+        ];
+
+        assert_eq!(
+            select_window(&windows, &filter(Some("zzz-none"), None)),
+            Err(json!({
+                "ok": false,
+                "error": "No window matches the filter",
+                "candidates": [
+                    { "hwnd": 1, "title": "pixelspool-cli-test A", "process": "powershell.exe" },
+                    { "hwnd": 2, "title": "Untitled - Notepad", "process": "Notepad.exe" },
+                    { "hwnd": 3, "title": "pixelspool-cli-test B", "process": null },
+                ],
+            }))
+        );
+        assert_eq!(
+            select_window(&windows, &filter(Some("CLI-TEST"), None)),
+            Err(json!({
+                "ok": false,
+                "error": "More than one window matches the filter. Specify the hwnd with --window",
+                "candidates": [
+                    { "hwnd": 1, "title": "pixelspool-cli-test A", "process": "powershell.exe" },
+                    { "hwnd": 3, "title": "pixelspool-cli-test B", "process": null },
+                ],
+            }))
+        );
     }
 
     #[test]

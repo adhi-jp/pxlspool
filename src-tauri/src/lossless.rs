@@ -651,6 +651,13 @@ impl LosslessPaths {
     }
 }
 
+// Paths of the temporary files placed next to the output file (video, audio, muxing).
+// Ones kept by a failed recording may be the only copy of that recording.
+pub fn temp_paths_for(final_path: &Path) -> Result<[PathBuf; 3], String> {
+    let paths = LosslessPaths::new(final_path.to_path_buf())?;
+    Ok([paths.video_path, paths.audio_path, paths.finalizing_path])
+}
+
 fn run_writer(
     shared: LosslessShared,
     stop: Arc<AtomicBool>,

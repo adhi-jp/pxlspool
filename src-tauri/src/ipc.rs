@@ -8,6 +8,7 @@ use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 
 use crate::ipc_protocol::{Request, PIPE_NAME};
 use crate::recording;
+use crate::settings::RecordingOverrides;
 
 pub fn spawn_server(app: AppHandle) {
     // The pipe must be created inside an async runtime that has an IO driver, so it is created in the task.
@@ -76,15 +77,38 @@ fn handle_request(app: &AppHandle, request: Request) -> Result<Value, String> {
         Request::Start {
             target,
             max_duration_secs,
+            codec,
+            preset,
+            fps,
+            with_audio,
+            with_cursor,
+            output,
         } => {
-            let warning = recording::start_for_cli(app, target, max_duration_secs)?;
+            let overrides = RecordingOverrides {
+                codec,
+                preset,
+                fps,
+                with_audio,
+                with_cursor,
+            };
+            let warning = recording::start_for_cli(
+                app,
+                target,
+                max_duration_secs,
+                &overrides,
+                output.as_deref(),
+            )?;
             Ok(match warning {
                 Some(warning) => json!({ "warning": warning }),
                 None => json!({}),
             })
         }
         Request::Stop => {
-            recording::stop_for_cli(app).map(|saved_path| json!({ "saved_path": saved_path }))
+            let (saved_path, stopped_by_time_limit) = recording::stop_for_cli(app)?;
+            Ok(json!({
+                "saved_path": saved_path,
+                "stopped_by_time_limit": stopped_by_time_limit,
+            }))
         }
         Request::Status => {
             let state = app.state::<recording::RecordingState>();

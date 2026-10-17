@@ -40,6 +40,7 @@
     saved_path: string | null;
     error: string | null;
     saved_by_hotkey: boolean;
+    stopped_by_time_limit: boolean;
     warning: string | null;
   };
 
@@ -67,6 +68,7 @@
   let elapsedSeconds = $state(0);
   let savedPath = $state("");
   let savedByHotkey = $state(false);
+  let savedByTimeLimit = $state(false);
   let errorMessage = $state("");
   let warningMessage = $state("");
   let settingsError = $state("");
@@ -304,6 +306,7 @@
     errorMessage = "";
     savedPath = "";
     savedByHotkey = false;
+    savedByTimeLimit = false;
 
     try {
       await invoke("start_recording", { target });
@@ -325,6 +328,7 @@
     try {
       savedPath = await invoke<string>("stop_recording");
       savedByHotkey = false;
+      savedByTimeLimit = false;
     } catch (error) {
       errorMessage = formatError(error);
     } finally {
@@ -474,12 +478,14 @@
       recording = true;
       savedPath = "";
       savedByHotkey = false;
+      savedByTimeLimit = false;
     } else {
       if (recording) stopElapsedTimer();
       recording = false;
       if (status.saved_path && status.saved_path !== savedPath) errorMessage = "";
       savedPath = status.saved_path ?? "";
       savedByHotkey = status.saved_by_hotkey;
+      savedByTimeLimit = status.stopped_by_time_limit;
       if (newOutcome && page === "settings") {
         const focusInside = settingsPage?.contains(document.activeElement) ?? false;
         void showMainPage(focusInside);
@@ -798,7 +804,11 @@
           {#if savedPath}
             <div class="saved-row" aria-live="polite">
               <p class="saved" title={savedPath}>
-                {savedByHotkey ? "Stopped by the hotkey. Saved to:" : "Saved to:"}
+                {savedByTimeLimit
+                  ? "Stopped at the time limit. Saved to:"
+                  : savedByHotkey
+                    ? "Stopped by the hotkey. Saved to:"
+                    : "Saved to:"}
                 {savedPath}
               </p>
               <button

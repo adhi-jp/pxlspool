@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -8,8 +8,8 @@ use crate::audio::{
     AudioCapture, AudioErrorSink, AudioSink, AudioSinkResult, FirstFrameSignal, PcmWavFile,
 };
 use crate::ipc_protocol::CaptureTarget;
-use crate::lossless::{LosslessFlags, LosslessHandler, LosslessShared, LosslessTail};
-use crate::settings::{Codec, Settings as AppSettings, SettingsState};
+use crate::lossless::{self, LosslessFlags, LosslessHandler, LosslessShared, LosslessTail};
+use crate::settings::{Codec, RecordingOverrides, Settings as AppSettings, SettingsState};
 use chrono::Local;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State, UserAttentionType};
@@ -40,6 +40,8 @@ pub struct MonitorInfo {
 pub struct WindowInfo {
     hwnd: usize,
     title: String,
+    // For windows of elevated or protected processes, the name cannot be retrieved and is null.
+    process: Option<String>,
 }
 
 enum StartTarget {
@@ -303,7 +305,17 @@ pub struct RecordingStatus {
     saved_path: Option<String>,
     error: Option<String>,
     saved_by_hotkey: bool,
+    stopped_by_time_limit: bool,
     warning: Option<String>,
+}
+
+// What ended the recording. Held with the latest result and used to show the status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopCause {
+    // The stop command, the GUI button, finalizing a recording that ended naturally, and so on.
+    Manual,
+    Hotkey,
+    TimeLimit,
 }
 
 #[derive(Default)]
@@ -315,12 +327,13 @@ struct RecordingLifecycle {
 }
 
 impl RecordingLifecycle {
-    fn retain_completion(&mut self, result: &Result<String, String>, by_hotkey: bool) {
+    fn retain_completion(&mut self, result: &Result<String, String>, cause: StopCause) {
         self.status = RecordingStatus {
             recording: false,
             saved_path: result.as_ref().ok().cloned(),
             error: result.as_ref().err().cloned(),
-            saved_by_hotkey: by_hotkey,
+            saved_by_hotkey: cause == StopCause::Hotkey,
+            stopped_by_time_limit: cause == StopCause::TimeLimit,
             warning: None,
         };
     }
@@ -431,6 +444,7 @@ pub fn list_windows(app: AppHandle) -> Result<Vec<WindowInfo>, String> {
             Some(WindowInfo {
                 hwnd: window.as_raw_hwnd() as usize,
                 title,
+                process: window.process_name().ok(),
             })
         })
         .collect())
@@ -447,14 +461,17 @@ pub fn start_recording(
     start_recording_internal(
         StartTarget::Selected(target),
         &settings,
+        None,
         &mut state.lifecycle(),
         &app,
     )
 }
 
+// If output is None, create the file in the save folder with an automatic name.
 fn start_recording_internal(
     target: StartTarget,
     settings: &AppSettings,
+    output: Option<&Path>,
     lifecycle: &mut RecordingLifecycle,
     app: &AppHandle,
 ) -> Result<(), String> {
@@ -467,7 +484,7 @@ fn start_recording_internal(
     }
     if lifecycle.session.is_some() {
         // Do not hide the failure of an ended recording behind a new recording.
-        stop_recording_internal(lifecycle, app, false)?;
+        stop_recording_internal(lifecycle, app, StopCause::Manual)?;
     }
     lifecycle.status = RecordingStatus::default();
     let cursor_capture = if settings.with_cursor {
@@ -478,7 +495,13 @@ fn start_recording_internal(
     let result = (|| match target {
         StartTarget::Selected(CaptureTarget::Monitor { monitor_index }) => {
             let monitor = find_monitor(monitor_index)?;
-            launch_for_item(monitor, cursor_capture, settings, &mut lifecycle.session)
+            launch_for_item(
+                monitor,
+                cursor_capture,
+                settings,
+                output,
+                &mut lifecycle.session,
+            )
         }
         StartTarget::Selected(CaptureTarget::Window { hwnd }) => {
             let window = Window::from_raw_hwnd(hwnd as *mut std::ffi::c_void);
@@ -488,12 +511,24 @@ fn start_recording_internal(
                         .to_string(),
                 );
             }
-            launch_for_item(window, cursor_capture, settings, &mut lifecycle.session)
+            launch_for_item(
+                window,
+                cursor_capture,
+                settings,
+                output,
+                &mut lifecycle.session,
+            )
         }
         StartTarget::PrimaryMonitor => {
             let monitor = Monitor::primary()
                 .map_err(|error| format!("Could not get the primary monitor: {error}"))?;
-            launch_for_item(monitor, cursor_capture, settings, &mut lifecycle.session)
+            launch_for_item(
+                monitor,
+                cursor_capture,
+                settings,
+                output,
+                &mut lifecycle.session,
+            )
         }
     })();
     if let Err(error) = result {
@@ -523,12 +558,16 @@ fn launch_for_item<T>(
     item: T,
     cursor_capture: CursorCaptureSettings,
     recording_settings: &AppSettings,
+    output: Option<&Path>,
     session_slot: &mut Option<ActiveSession>,
 ) -> Result<(), String>
 where
     T: TryInto<GraphicsCaptureItemType> + Send + 'static,
 {
-    let output_path = create_output_path(recording_settings.codec, &recording_settings.save_dir)?;
+    let output_path = match output {
+        Some(output) => claim_output_file(recording_settings.codec, output)?,
+        None => create_output_path(recording_settings.codec, &recording_settings.save_dir)?,
+    };
     let first_frame = Arc::new(OnceLock::new());
     match recording_settings.codec {
         Codec::H264 | Codec::Hevc => {
@@ -800,13 +839,13 @@ pub fn stop_recording(
     app: AppHandle,
     state: State<'_, RecordingState>,
 ) -> Result<String, String> {
-    stop_recording_internal(&mut state.lifecycle(), &app, false)
+    stop_recording_internal(&mut state.lifecycle(), &app, StopCause::Manual)
 }
 
 fn stop_recording_internal(
     lifecycle: &mut RecordingLifecycle,
     app: &AppHandle,
-    by_hotkey: bool,
+    cause: StopCause,
 ) -> Result<String, String> {
     let Some(session) = lifecycle.session.take() else {
         // Keep the result of the same stop so that a later stop does not lose the original error.
@@ -814,7 +853,7 @@ fn stop_recording_internal(
     };
     let restore = session.minimized_on_start;
     let result = stop_session(session);
-    lifecycle.retain_completion(&result, by_hotkey);
+    lifecycle.retain_completion(&result, cause);
     // Restore inside the lock as well, so it does not run after the minimize of the next recording.
     restore_after_stop(app, restore);
     result
@@ -832,30 +871,41 @@ pub(crate) fn status_snapshot(app: &AppHandle, state: &RecordingState) -> Record
         .as_ref()
         .is_some_and(|session| session.capture.is_finished())
     {
-        let _ = stop_recording_internal(&mut lifecycle, app, false);
+        let _ = stop_recording_internal(&mut lifecycle, app, StopCause::Manual);
     }
     lifecycle.status.clone()
 }
 
-pub(crate) fn stop_for_cli(app: &AppHandle) -> Result<String, String> {
-    stop_recording_internal(&mut app.state::<RecordingState>().lifecycle(), app, false)
+// Returns the saved path and whether that recording stopped at the time limit. The latter is read in
+// the same lock as the stop, so it is not lost even if a GUI or hotkey start comes in between.
+pub(crate) fn stop_for_cli(app: &AppHandle) -> Result<(String, bool), String> {
+    let state = app.state::<RecordingState>();
+    let mut lifecycle = state.lifecycle();
+    let saved_path = stop_recording_internal(&mut lifecycle, app, StopCause::Manual)?;
+    Ok((saved_path, lifecycle.status.stopped_by_time_limit))
 }
 
 // Start from the CLI. Stops automatically at the time limit, and if the estimated size exceeds the
 // limit, starts recording and then returns a warning (also shown in the GUI, and the taskbar flashes).
+// The overrides apply only to this recording; the saved settings are not changed.
 pub(crate) fn start_for_cli(
     app: &AppHandle,
     target: Option<CaptureTarget>,
     max_duration_secs: u64,
+    overrides: &RecordingOverrides,
+    output: Option<&Path>,
 ) -> Result<Option<String>, String> {
     let state = app.state::<RecordingState>();
-    let settings = app.state::<SettingsState>().get();
+    let settings = app
+        .state::<SettingsState>()
+        .get()
+        .with_overrides(overrides)?;
     let (warning, serial) = {
         let mut lifecycle = state.lifecycle();
         let start_target = target
             .clone()
             .map_or(StartTarget::PrimaryMonitor, StartTarget::Selected);
-        start_recording_internal(start_target, &settings, &mut lifecycle, app)?;
+        start_recording_internal(start_target, &settings, output, &mut lifecycle, app)?;
         let warning = size_warning(&settings, target.as_ref(), max_duration_secs);
         lifecycle.status.warning = warning.clone();
         (warning, lifecycle.session_serial)
@@ -879,7 +929,12 @@ fn arm_time_limit(app: &AppHandle, serial: u64, max_duration_secs: u64) {
             if !lifecycle.time_limit_applies(serial) {
                 return;
             }
-            if let Err(error) = stop_recording_internal(&mut lifecycle, &app, false) {
+            let capture_finished = lifecycle
+                .session
+                .as_ref()
+                .is_some_and(|session| session.capture.is_finished());
+            let cause = time_limit_stop_cause(capture_finished);
+            if let Err(error) = stop_recording_internal(&mut lifecycle, &app, cause) {
                 eprintln!("Failed to stop at the recording time limit: {error}");
             }
         })
@@ -901,6 +956,16 @@ fn request_attention(app: &AppHandle) {
 // The time limit is used to stop only while the recording that set it continues.
 fn time_limit_applies(session_active: bool, current_serial: u64, armed_serial: u64) -> bool {
     session_active && current_serial == armed_serial
+}
+
+// A recording that had already ended naturally when the limit was reached (the target window closed, and so on)
+// is not treated as stopped by the time limit.
+fn time_limit_stop_cause(capture_finished: bool) -> StopCause {
+    if capture_finished {
+        StopCause::Manual
+    } else {
+        StopCause::TimeLimit
+    }
 }
 
 // Default bitrate of AAC audio in windows-capture.
@@ -1019,9 +1084,9 @@ pub fn toggle_from_hotkey(app: &AppHandle) -> Result<(), String> {
         .as_ref()
         .is_some_and(|session| !session.capture.is_finished())
     {
-        stop_recording_internal(&mut lifecycle, app, true).map(|_| ())
+        stop_recording_internal(&mut lifecycle, app, StopCause::Hotkey).map(|_| ())
     } else {
-        start_recording_internal(target, &settings, &mut lifecycle, app)
+        start_recording_internal(target, &settings, None, &mut lifecycle, app)
     }
 }
 
@@ -1031,7 +1096,7 @@ pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
     let mut lifecycle = state.lifecycle();
     if let Some(session) = lifecycle.session.take() {
         let result = stop_session(session);
-        lifecycle.retain_completion(&result, false);
+        lifecycle.retain_completion(&result, StopCause::Manual);
         result.map(|_| ())
     } else {
         Ok(())
@@ -1048,10 +1113,7 @@ fn create_output_path(codec: Codec, save_dir: &str) -> Result<PathBuf, String> {
     fs::create_dir_all(&output_directory)
         .map_err(|error| format!("Could not create the save folder: {error}"))?;
     let timestamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
-    let extension = match codec {
-        Codec::H264 | Codec::Hevc => "mp4",
-        Codec::Lossless => "mkv",
-    };
+    let extension = output_extension(codec);
     let mut counter = 1;
     loop {
         let filename = if counter == 1 {
@@ -1073,6 +1135,81 @@ fn create_output_path(codec: Codec, save_dir: &str) -> Result<PathBuf, String> {
                 return Err(format!("Could not create the output file: {error}"));
             }
         }
+    }
+}
+
+fn output_extension(codec: Codec) -> &'static str {
+    match codec {
+        Codec::H264 | Codec::Hevc => "mp4",
+        Codec::Lossless => "mkv",
+    }
+}
+
+fn check_output_extension(codec: Codec, output: &Path) -> Result<(), String> {
+    let expected = output_extension(codec);
+    let matches = output
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(expected));
+    if matches {
+        Ok(())
+    } else {
+        Err(format!("The output file extension must be .{expected}"))
+    }
+}
+
+fn output_exists_error(path: &Path) -> String {
+    format!("The output file already exists: {}", path.display())
+}
+
+fn is_wsl_share(path: &Path) -> bool {
+    let text = path.to_string_lossy().to_ascii_lowercase();
+    [
+        r"\\wsl.localhost\",
+        r"\\wsl$\",
+        r"\\?\unc\wsl.localhost\",
+        r"\\?\unc\wsl$\",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
+}
+
+// Claim the given output file with create_new. An existing file is never opened (never overwritten).
+fn claim_output_file(codec: Codec, output: &Path) -> Result<PathBuf, String> {
+    check_output_extension(codec, output)?;
+    // Media Foundation fails on the WSL side only after recording starts, so reject it before the start.
+    if matches!(codec, Codec::H264 | Codec::Hevc) && is_wsl_share(output) {
+        return Err(
+            r"H.264/HEVC cannot save directly to the WSL side (\\wsl.localhost). Specify a path on a Windows drive or use --codec lossless"
+                .to_string(),
+        );
+    }
+    if codec == Codec::Lossless {
+        // Do not let a new recording overwrite temporary files kept by a failed recording.
+        for temp_path in lossless::temp_paths_for(output)? {
+            match temp_path.try_exists() {
+                Ok(false) => {}
+                Ok(true) => return Err(output_exists_error(&temp_path)),
+                Err(error) => {
+                    return Err(format!("Could not create the output file: {error}"));
+                }
+            }
+        }
+    }
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not create the save folder: {error}"))?;
+    }
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+    {
+        Ok(_) => Ok(output.to_path_buf()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(output_exists_error(output))
+        }
+        Err(error) => Err(format!("Could not create the output file: {error}")),
     }
 }
 
@@ -1294,7 +1431,7 @@ mod tests {
         let mut lifecycle = RecordingLifecycle::default();
         let original =
             Err("Recording failed: Failed to mux the audio / Temporary files kept".to_string());
-        lifecycle.retain_completion(&original, true);
+        lifecycle.retain_completion(&original, StopCause::Hotkey);
 
         for _ in 0..3 {
             let snapshot = lifecycle.status.clone();
@@ -1309,13 +1446,161 @@ mod tests {
     #[test]
     fn completion_origin_and_result_replace_previous_failure() {
         let mut lifecycle = RecordingLifecycle::default();
-        lifecycle.retain_completion(&Err("Failed to start".to_string()), true);
-        for by_hotkey in [false, true, false] {
+        lifecycle.retain_completion(&Err("Failed to start".to_string()), StopCause::Hotkey);
+        for (cause, by_hotkey) in [
+            (StopCause::Manual, false),
+            (StopCause::Hotkey, true),
+            (StopCause::Manual, false),
+        ] {
             let saved = Ok("C:\\Recordings\\pixelspool.mkv".to_string());
-            lifecycle.retain_completion(&saved, by_hotkey);
+            lifecycle.retain_completion(&saved, cause);
             assert_eq!(lifecycle.completed_result(), saved);
             assert!(lifecycle.status.error.is_none());
             assert_eq!(lifecycle.status.saved_by_hotkey, by_hotkey);
+        }
+    }
+
+    #[test]
+    fn stop_cause_sets_only_its_own_flag() {
+        let mut lifecycle = RecordingLifecycle::default();
+        let saved = Ok("C:\\Recordings\\pixelspool.mp4".to_string());
+        for (cause, by_hotkey, by_time_limit) in [
+            (StopCause::TimeLimit, false, true),
+            (StopCause::Hotkey, true, false),
+            (StopCause::Manual, false, false),
+        ] {
+            lifecycle.retain_completion(&saved, cause);
+            assert_eq!(lifecycle.status.saved_by_hotkey, by_hotkey, "{cause:?}");
+            assert_eq!(lifecycle.status.stopped_by_time_limit, by_time_limit, "{cause:?}");
+        }
+    }
+
+    #[test]
+    fn time_limit_flags_only_a_recording_that_was_still_capturing() {
+        assert_eq!(time_limit_stop_cause(false), StopCause::TimeLimit);
+        assert_eq!(time_limit_stop_cause(true), StopCause::Manual);
+    }
+
+    #[test]
+    fn output_extension_must_match_the_codec_ignoring_case() {
+        for (codec, accepted, rejected, message) in [
+            (
+                Codec::H264,
+                ["a.mp4", "a.MP4"],
+                ["a.mkv", "a"],
+                "The output file extension must be .mp4",
+            ),
+            (
+                Codec::Hevc,
+                ["a.mp4", "a.Mp4"],
+                ["a.mkv", "a.mp4.tmp"],
+                "The output file extension must be .mp4",
+            ),
+            (
+                Codec::Lossless,
+                ["a.mkv", "a.MKV"],
+                ["a.mp4", "a"],
+                "The output file extension must be .mkv",
+            ),
+        ] {
+            for name in accepted {
+                assert_eq!(check_output_extension(codec, Path::new(name)), Ok(()), "{name}");
+            }
+            for name in rejected {
+                assert_eq!(
+                    check_output_extension(codec, Path::new(name)),
+                    Err(message.to_string()),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    fn temporary_directory(label: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock should be after the Unix epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "pixelspool-{label}-{}-{unique}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn claiming_an_output_creates_missing_folders_and_never_reuses_an_existing_file() {
+        let directory = temporary_directory("claim-output");
+        let output = directory.join("nested").join("demo.mp4");
+
+        assert_eq!(claim_output_file(Codec::H264, &output), Ok(output.clone()));
+        assert!(output.is_file());
+
+        fs::write(&output, b"earlier recording").expect("test output should be written");
+        let modified = fs::metadata(&output).unwrap().modified().unwrap();
+        assert_eq!(
+            claim_output_file(Codec::H264, &output),
+            Err(format!(
+                "The output file already exists: {}",
+                output.display()
+            ))
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"earlier recording");
+        assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), modified);
+
+        fs::remove_dir_all(directory).expect("test directory should be removed");
+    }
+
+    #[test]
+    fn lossless_claim_refuses_to_reuse_any_retained_temporary_file() {
+        for name in [
+            "demo.mkv.video.tmp.mkv",
+            "demo.mkv.audio.tmp.wav",
+            "demo.mkv.finalizing.tmp.mkv",
+        ] {
+            let directory = temporary_directory("claim-lossless");
+            fs::create_dir_all(&directory).expect("test directory should be created");
+            let output = directory.join("demo.mkv");
+            let retained = directory.join(name);
+            fs::write(&retained, b"only copy").expect("retained file should be written");
+
+            assert_eq!(
+                claim_output_file(Codec::Lossless, &output),
+                Err(format!(
+                    "The output file already exists: {}",
+                    retained.display()
+                )),
+                "{name}"
+            );
+            assert_eq!(fs::read(&retained).unwrap(), b"only copy", "{name}");
+            assert!(!output.exists(), "{name}");
+
+            fs::remove_dir_all(directory).expect("test directory should be removed");
+        }
+    }
+
+    #[test]
+    fn wsl_share_prefixes_are_detected_ignoring_case() {
+        for path in [
+            r"\\wsl.localhost\d\a.mp4",
+            r"\\WSL$\d\a.mp4",
+            r"\\?\UNC\Wsl.LocalHost\d\a.mp4",
+            r"\\?\unc\wsl$\d\a.mp4",
+        ] {
+            assert!(is_wsl_share(Path::new(path)), "{path}");
+        }
+        for path in [r"C:\x\y.mp4", r"\\server\share\y.mp4", "y.mp4"] {
+            assert!(!is_wsl_share(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn hardware_codecs_are_rejected_for_a_wsl_share_before_touching_the_disk() {
+        for codec in [Codec::H264, Codec::Hevc] {
+            let result = claim_output_file(codec, Path::new(r"\\wsl.localhost\d\a.mp4"));
+            assert!(
+                result.as_ref().is_err_and(|message| message.contains("WSL")),
+                "{result:?}"
+            );
         }
     }
 

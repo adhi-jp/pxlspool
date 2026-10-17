@@ -8,23 +8,10 @@ use tauri::{AppHandle, State};
 
 use crate::hotkey::{self, HotkeyState, PluginRegistrar};
 
+// Defined in the protocol module in order to use the same types as the CLI overrides.
+pub use crate::ipc_protocol::{Codec, Preset};
+
 pub const HOTKEY: &str = "Ctrl+Shift+F9";
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "lowercase")]
-pub enum Codec {
-    H264,
-    Hevc,
-    Lossless,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "lowercase")]
-pub enum Preset {
-    Low,
-    Standard,
-    High,
-}
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Settings {
@@ -61,6 +48,40 @@ impl Default for Settings {
             hotkey_enabled: default_true(),
             hotkey: default_hotkey(),
         }
+    }
+}
+
+// Setting overrides used for one recording only. Fields that are None use the saved settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecordingOverrides {
+    pub codec: Option<Codec>,
+    pub preset: Option<Preset>,
+    pub fps: Option<u32>,
+    pub with_audio: Option<bool>,
+    pub with_cursor: Option<bool>,
+}
+
+impl Settings {
+    // Returns a copy with the overrides applied. The saved settings (settings.json) are not changed.
+    pub fn with_overrides(&self, overrides: &RecordingOverrides) -> Result<Self, String> {
+        let mut settings = self.clone();
+        if let Some(codec) = overrides.codec {
+            settings.codec = codec;
+        }
+        if let Some(preset) = overrides.preset {
+            settings.preset = preset;
+        }
+        if let Some(fps) = overrides.fps {
+            settings.fps = fps;
+        }
+        if let Some(with_audio) = overrides.with_audio {
+            settings.with_audio = with_audio;
+        }
+        if let Some(with_cursor) = overrides.with_cursor {
+            settings.with_cursor = with_cursor;
+        }
+        validate_fps(settings.fps)?;
+        Ok(settings)
     }
 }
 
@@ -165,14 +186,20 @@ pub fn update_settings(
 }
 
 fn validate(settings: &Settings) -> Result<(), String> {
-    if !matches!(settings.fps, 30 | 60) {
-        return Err("The frame rate must be 30 or 60".to_string());
-    }
+    validate_fps(settings.fps)?;
     if settings.save_dir.trim().is_empty() || !Path::new(&settings.save_dir).is_absolute() {
         return Err("The save folder must be an absolute path".to_string());
     }
     hotkey::parse(&settings.hotkey)?;
     Ok(())
+}
+
+fn validate_fps(fps: u32) -> Result<(), String> {
+    if matches!(fps, 30 | 60) {
+        Ok(())
+    } else {
+        Err("The frame rate must be 30 or 60".to_string())
+    }
 }
 
 fn default_hotkey() -> String {
@@ -355,6 +382,86 @@ mod tests {
                 Err("The save folder must be an absolute path".to_string())
             );
         }
+    }
+
+    #[test]
+    fn overrides_replace_only_the_given_fields_and_reject_other_frame_rates() {
+        let saved = Settings {
+            codec: Codec::H264,
+            preset: Preset::Standard,
+            fps: 60,
+            save_dir: r"C:\Recordings".to_string(),
+            with_audio: true,
+            with_cursor: true,
+            minimize_on_start: false,
+            hotkey_enabled: false,
+            hotkey: "Ctrl+Alt+R".to_string(),
+        };
+        let cases = [
+            (RecordingOverrides::default(), saved.clone()),
+            (
+                RecordingOverrides {
+                    codec: Some(Codec::Lossless),
+                    ..RecordingOverrides::default()
+                },
+                Settings {
+                    codec: Codec::Lossless,
+                    ..saved.clone()
+                },
+            ),
+            (
+                RecordingOverrides {
+                    preset: Some(Preset::High),
+                    ..RecordingOverrides::default()
+                },
+                Settings {
+                    preset: Preset::High,
+                    ..saved.clone()
+                },
+            ),
+            (
+                RecordingOverrides {
+                    fps: Some(30),
+                    ..RecordingOverrides::default()
+                },
+                Settings {
+                    fps: 30,
+                    ..saved.clone()
+                },
+            ),
+            (
+                RecordingOverrides {
+                    with_audio: Some(false),
+                    ..RecordingOverrides::default()
+                },
+                Settings {
+                    with_audio: false,
+                    ..saved.clone()
+                },
+            ),
+            (
+                RecordingOverrides {
+                    with_cursor: Some(false),
+                    ..RecordingOverrides::default()
+                },
+                Settings {
+                    with_cursor: false,
+                    ..saved.clone()
+                },
+            ),
+        ];
+        for (overrides, expected) in cases {
+            assert_eq!(saved.with_overrides(&overrides), Ok(expected), "{overrides:?}");
+        }
+
+        let rejected = RecordingOverrides {
+            fps: Some(24),
+            ..RecordingOverrides::default()
+        };
+        assert_eq!(
+            saved.with_overrides(&rejected),
+            Err("The frame rate must be 30 or 60".to_string())
+        );
     }
 
     #[test]

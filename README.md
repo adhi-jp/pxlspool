@@ -45,7 +45,11 @@ call it by its full path.
 ### Commands
 
 ```
-pixelspool-cli start --max-duration <SECONDS> [--monitor <N> | --window <HWND>]
+pixelspool-cli start --max-duration <SECONDS>
+                     [--monitor <N> | --window <HWND> | --window-title <TEXT> [--process <NAME>] | --process <NAME>]
+                     [--codec h264|hevc|lossless] [--preset low|standard|high]
+                     [--fps 30|60] [--audio on|off] [--cursor on|off]
+                     [--output <FILE>]
 pixelspool-cli stop
 pixelspool-cli status
 pixelspool-cli list monitors
@@ -60,21 +64,76 @@ pixelspool-cli --help
   ```
   {"ok":true}
   ```
+  - **Choosing a window by name**: `--window-title <TEXT>` selects the window whose title
+    contains that text (case-insensitive), and `--process <NAME>`
+    selects the window whose executable name matches (case-insensitive;
+    the match is exact, but `.exe` can be omitted). When both are given, only windows that match
+    both are targets. They cannot be combined with `--monitor` / `--window`
+    (exit code 2). When there are zero or several matches, recording does not
+    start, and `ok:false` and `candidates` are returned (see below).
+    A window whose process cannot be opened (such as an app running as administrator)
+    has `process` set to `null` and does not match `--process`. Select such
+    windows by title or with `--window`.
+    `--window-title` can also match a console (such as cmd.exe) whose title shows
+    the running command line. Combine it with `--process`, or
+    check `candidates` and specify the hwnd with `--window`.
+  - **Per-recording setting overrides**: `--codec` (`h264` / `hevc` / `lossless`),
+    `--preset` (`low` / `standard` / `high`), `--fps` (`30` / `60`),
+    `--audio` (`on` / `off`), and `--cursor` (`on` / `off`) give that recording alone
+    values different from the app settings. Omitted items use the saved settings.
+    The saved settings (`settings.json`) are not changed. The settings row in the GUI does
+    not reflect the overrides and keeps showing the saved settings.
+    The size warning estimate uses the overridden values. An invalid value gives exit code 2.
+  - **Choosing the output file**: `--output <FILE>` lets you specify the file to create
+    directly. When it is omitted, the file is named automatically in the save folder,
+    as before.
+    - The extension must match the codec actually used (`.mp4` for H.264 / HEVC,
+      `.mkv` for lossless; case-insensitive). Otherwise the result is `ok:false`.
+    - An existing file is never overwritten. If it already exists, the result is `ok:false` and
+      recording does not start. For a lossless recording, temporary files in the same place
+      (`<FILE>.video.tmp.mkv` / `<FILE>.audio.tmp.wav` /
+      `<FILE>.finalizing.tmp.mkv`; for example: `demo.mkv.audio.tmp.wav`) that are left over also give `ok:false`.
+    - Missing folders are created.
+    - A relative path is resolved against the folder the CLI was run from. A path with no drive
+      letter and no UNC prefix that starts with `/` or `\` (such as `/home/u/x.mp4`) is a usage error
+      (exit code 2).
+    - **Pass a Windows path**. From WSL, convert absolute paths with `wslpath -w`,
+      as in `--output "$(wslpath -w /mnt/c/Users/<you>/Videos/demo.mp4)"`.
+      `wslpath -w` does not convert relative paths (`./demo.mp4` is printed as plain `demo.mp4`,
+      without conversion).
+    - Lossless can save to locations on the WSL side such as `\\wsl.localhost\...`.
+      H.264 / HEVC cannot save there, and for such a destination `start`
+      returns `ok:false` immediately. When the CLI runs in a folder on the Linux side, a relative
+      `--output` resolves to `\\wsl.localhost\...`, so with H.264 / HEVC it is
+      rejected.
+    - Even where the encoder cannot start (for example, HEVC is unavailable), `start`
+      returns `ok:true`. The encoder is created at the first frame, so the recording
+      ends right away, and the error is returned by `status` / `stop` (or once by the next `start`).
+      The file claimed for `--output` remains, so before retrying with the same name,
+      delete it.
+    - It does not wait for a window that is not open yet. Run `start` again after
+      the window appears.
 - `stop`: stops recording, waits for the file to be finalized, and returns the saved path.
   ```
-  {"ok":true,"saved_path":"C:\\Users\\me\\Videos\\pixelspool\\pixelspool_20261017_103000.mp4"}
+  {"ok":true,"saved_path":"C:\\Users\\me\\Videos\\pixelspool\\pixelspool_20261017_103000.mp4","stopped_by_time_limit":false}
   ```
+  For a recording stopped because `--max-duration` elapsed, `stopped_by_time_limit`
+  is `true`. A failed `stop` (`ok:false`) does not include this field.
 - `status`: returns the current status. `recording` tells whether a recording is running, `saved_path` /
   `error` are the result of the latest recording (`null` if none), `saved_by_hotkey` tells
-  whether it was stopped with the hotkey, and `warning` is the size warning described below (`null` if none).
+  whether it was stopped with the hotkey, `stopped_by_time_limit` tells whether the latest recording
+  stopped because `--max-duration` elapsed, and `warning` is the size warning described below
+  (`null` if none).
   ```
-  {"ok":true,"recording":false,"saved_path":"C:\\...\\pixelspool_20261017_103000.mp4","error":null,"saved_by_hotkey":false,"warning":null}
+  {"ok":true,"recording":false,"saved_path":"C:\\...\\pixelspool_20261017_103000.mp4","error":null,"saved_by_hotkey":false,"stopped_by_time_limit":false,"warning":null}
   ```
 - `list monitors` / `list windows`: the list of targets that can be passed to `start`.
   ```
   {"ok":true,"monitors":[{"index":1,"name":"...","width":1920,"height":1080}]}
-  {"ok":true,"windows":[{"hwnd":1234567,"title":"..."}]}
+  {"ok":true,"windows":[{"hwnd":1234567,"title":"...","process":"notepad.exe"}]}
   ```
+  `process` is the executable name of the process of the window. For a window whose process
+  cannot be opened (such as an app running as administrator), it is `null`.
   The monitor `index` is the Windows display number (it starts at 1, and
   numbers can be skipped). Pass the value shown to `--monitor` as is.
 - `--help` or no arguments: prints the usage to stderr and exits with code 2.
@@ -85,6 +144,12 @@ pixelspool-cli --help
   to stdout. Non-ASCII characters are escaped as `\uXXXX`, so in any shell
   code page the output is not garbled and can be read directly with `jq` or `ConvertFrom-Json`.
 - Success is `{"ok":true,...}`, and failure is `{"ok":false,"error":"<message>"}`.
+- A failure because `--window-title` / `--process` matched zero or several windows includes
+  `candidates` (an array of `{"hwnd","title","process"}`). With zero matches it holds
+  all windows, and with several matches only the matching windows. Recording does not start.
+  ```
+  {"ok":false,"error":"<message>","candidates":[{"hwnd":1234567,"title":"...","process":"notepad.exe"}]}
+  ```
 - Exit codes: `0` success / `1` the operation failed or the app cannot be reached /
   `2` usage error (nothing is printed to stdout, and the usage is printed to stderr).
 
@@ -132,9 +197,13 @@ $r.saved_path
 - **Telling why a recording ended early**: if, before you run `stop` yourself, `status`
   returns `recording:false`, the recording has ended early (`--max-duration`
   elapsed, the target window was closed, or a person stopped it with the record button in the app or
-  the hotkey. When it was stopped with the hotkey, `status` shows
-  `saved_by_hotkey:true`). The saved path is available from `status` or
-  from a later `stop` (`stop` returns the same path).
+  the hotkey). When it stopped because `--max-duration` elapsed,
+  `stopped_by_time_limit:true` is shown, and when it was stopped with the hotkey,
+  `saved_by_hotkey:true` is shown in `status`, so the cause of the stop can be told apart
+  directly (when the window was closed and when it was stopped with the record button in the app,
+  both are `false`). The saved path is available from `status` or
+  from a later `stop` (`stop` returns the same path, and
+  `stopped_by_time_limit` has the same value too).
 - **When a naturally ended recording failed**: the next `start` returns that failure
   once. Running `start` again starts the recording.
 - **One recording at a time**: `start` while recording gives `{"ok":false,"error":"Already recording"}`
@@ -147,9 +216,11 @@ $r.saved_path
   The lossless estimate is a rough figure that depends on the screen content. After seeing the warning,
   you can review `--max-duration`. A recording started with the record button in the app or the hotkey
   shows no warning.
-- **Settings come from the saved GUI settings**: the codec, frame rate, audio,
-  cursor, save folder, and others use the app settings as they are. There are no CLI options to
-  override them individually.
+- **Settings come from the saved GUI settings**: the codec, preset, frame rate,
+  audio, cursor, save folder, and others, unless overridden with `start` options,
+  use the saved settings of the app. An override applies only to that recording,
+  and the settings are not changed. With `--output`, the save folder can be specified
+  per recording.
 - **Security**: the CLI and the app communicate over the local named pipe
   `\\.\pipe\pixelspool`. Any process running as the same Windows user
   can start and stop recording through this pipe. It cannot be controlled by another user
