@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 use crate::audio::{
     AudioCapture, AudioErrorSink, AudioSink, AudioSinkResult, FirstFrameSignal, PcmWavFile,
 };
+use crate::ipc_protocol::CaptureTarget;
 use crate::lossless::{LosslessFlags, LosslessHandler, LosslessShared, LosslessTail};
 use crate::settings::{Codec, Settings as AppSettings, SettingsState};
 use chrono::Local;
-use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State};
+use serde::Serialize;
+use tauri::{AppHandle, Manager, State, UserAttentionType};
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::encoder::{
     AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoSettingsBuilder,
@@ -39,13 +40,6 @@ pub struct MonitorInfo {
 pub struct WindowInfo {
     hwnd: usize,
     title: String,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CaptureTarget {
-    Monitor { monitor_index: usize },
-    Window { hwnd: usize },
 }
 
 enum StartTarget {
@@ -309,12 +303,15 @@ pub struct RecordingStatus {
     saved_path: Option<String>,
     error: Option<String>,
     saved_by_hotkey: bool,
+    warning: Option<String>,
 }
 
 #[derive(Default)]
 struct RecordingLifecycle {
     session: Option<ActiveSession>,
     status: RecordingStatus,
+    // Incremented at each recording start. Matched so that a time-limit stop does not stop a later recording.
+    session_serial: u64,
 }
 
 impl RecordingLifecycle {
@@ -324,7 +321,12 @@ impl RecordingLifecycle {
             saved_path: result.as_ref().ok().cloned(),
             error: result.as_ref().err().cloned(),
             saved_by_hotkey: by_hotkey,
+            warning: None,
         };
+    }
+
+    fn time_limit_applies(&self, armed_serial: u64) -> bool {
+        time_limit_applies(self.session.is_some(), self.session_serial, armed_serial)
     }
 
     fn completed_result(&self) -> Result<String, String> {
@@ -498,6 +500,7 @@ fn start_recording_internal(
         lifecycle.status.error = Some(error.clone());
         return Err(error);
     }
+    lifecycle.session_serial += 1;
     if let Some(session) = lifecycle.session.as_mut() {
         session.minimized_on_start = minimize_after_start(app, settings.minimize_on_start);
     }
@@ -819,15 +822,166 @@ fn stop_recording_internal(
 
 #[tauri::command(async)]
 pub fn recording_status(app: AppHandle, state: State<'_, RecordingState>) -> RecordingStatus {
+    status_snapshot(&app, &state)
+}
+
+pub(crate) fn status_snapshot(app: &AppHandle, state: &RecordingState) -> RecordingStatus {
     let mut lifecycle = state.lifecycle();
     if lifecycle
         .session
         .as_ref()
         .is_some_and(|session| session.capture.is_finished())
     {
-        let _ = stop_recording_internal(&mut lifecycle, &app, false);
+        let _ = stop_recording_internal(&mut lifecycle, app, false);
     }
     lifecycle.status.clone()
+}
+
+pub(crate) fn stop_for_cli(app: &AppHandle) -> Result<String, String> {
+    stop_recording_internal(&mut app.state::<RecordingState>().lifecycle(), app, false)
+}
+
+// Start from the CLI. Stops automatically at the time limit, and if the estimated size exceeds the
+// limit, starts recording and then returns a warning (also shown in the GUI, and the taskbar flashes).
+pub(crate) fn start_for_cli(
+    app: &AppHandle,
+    target: Option<CaptureTarget>,
+    max_duration_secs: u64,
+) -> Result<Option<String>, String> {
+    let state = app.state::<RecordingState>();
+    let settings = app.state::<SettingsState>().get();
+    let (warning, serial) = {
+        let mut lifecycle = state.lifecycle();
+        let start_target = target
+            .clone()
+            .map_or(StartTarget::PrimaryMonitor, StartTarget::Selected);
+        start_recording_internal(start_target, &settings, &mut lifecycle, app)?;
+        let warning = size_warning(&settings, target.as_ref(), max_duration_secs);
+        lifecycle.status.warning = warning.clone();
+        (warning, lifecycle.session_serial)
+    };
+    // Window operations may wait for the main thread, so do them after the lock is released.
+    if warning.is_some() {
+        request_attention(app);
+    }
+    arm_time_limit(app, serial, max_duration_secs);
+    Ok(warning)
+}
+
+fn arm_time_limit(app: &AppHandle, serial: u64, max_duration_secs: u64) {
+    let app = app.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("pixelspool-time-limit".to_string())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(max_duration_secs));
+            let state = app.state::<RecordingState>();
+            let mut lifecycle = state.lifecycle();
+            if !lifecycle.time_limit_applies(serial) {
+                return;
+            }
+            if let Err(error) = stop_recording_internal(&mut lifecycle, &app, false) {
+                eprintln!("Failed to stop at the recording time limit: {error}");
+            }
+        })
+    {
+        eprintln!("Could not start the recording time limit timer: {error}");
+    }
+}
+
+fn request_attention(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        eprintln!("Could not find the main window to notify of the size warning");
+        return;
+    };
+    if let Err(error) = window.request_user_attention(Some(UserAttentionType::Critical)) {
+        eprintln!("Could not flash the taskbar for the size warning: {error}");
+    }
+}
+
+// The time limit is used to stop only while the recording that set it continues.
+fn time_limit_applies(session_active: bool, current_serial: u64, armed_serial: u64) -> bool {
+    session_active && current_serial == armed_serial
+}
+
+// Default bitrate of AAC audio in windows-capture.
+const AAC_AUDIO_BITS_PER_SECOND: u128 = 192_000;
+// Lossless-format audio (equivalent to PCM at 48 kHz / 16 bit / 2 ch).
+const LOSSLESS_AUDIO_BYTES_PER_SECOND: u128 = 192_000;
+// Approximate bytes per pixel per frame in the lossless format (0.46), from about 57 MB/s measured at 1080p60.
+// A rough guide for the warning; it can grow several times over depending on the screen content.
+const LOSSLESS_BYTES_PER_PIXEL_PERCENT: u128 = 46;
+const SIZE_WARNING_BYTES: u128 = 4 * 1024 * 1024 * 1024;
+
+fn size_warning(
+    settings: &AppSettings,
+    target: Option<&CaptureTarget>,
+    max_duration_secs: u64,
+) -> Option<String> {
+    let dimensions = match settings.codec {
+        Codec::Lossless => target_dimensions(target),
+        Codec::H264 | Codec::Hevc => None,
+    };
+    let bytes = estimated_size_bytes(settings, dimensions, max_duration_secs)?;
+    if !exceeds_size_warning(bytes) {
+        return None;
+    }
+    let gigabytes = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    Some(format!(
+        "The recording is expected to exceed 4 GB (about {gigabytes:.1} GB at the limit of {max_duration_secs} seconds). Review --max-duration"
+    ))
+}
+
+// For the lossless format, no estimate is made when the dimensions cannot be got (and no warning is given).
+fn estimated_size_bytes(
+    settings: &AppSettings,
+    dimensions: Option<(u32, u32)>,
+    max_duration_secs: u64,
+) -> Option<u128> {
+    let secs = u128::from(max_duration_secs);
+    match settings.codec {
+        Codec::H264 | Codec::Hevc => {
+            let audio = if settings.with_audio {
+                AAC_AUDIO_BITS_PER_SECOND
+            } else {
+                0
+            };
+            let video = u128::from(settings.codec.bitrate(settings.preset));
+            Some((video + audio) * secs / 8)
+        }
+        Codec::Lossless => {
+            let (width, height) = dimensions?;
+            let video = u128::from(width)
+                * u128::from(height)
+                * u128::from(settings.fps)
+                * secs
+                * LOSSLESS_BYTES_PER_PIXEL_PERCENT
+                / 100;
+            let audio = if settings.with_audio {
+                LOSSLESS_AUDIO_BYTES_PER_SECOND * secs
+            } else {
+                0
+            };
+            Some(video + audio)
+        }
+    }
+}
+
+fn exceeds_size_warning(bytes: u128) -> bool {
+    bytes > SIZE_WARNING_BYTES
+}
+
+fn target_dimensions(target: Option<&CaptureTarget>) -> Option<(u32, u32)> {
+    let monitor = match target {
+        None => Monitor::primary().ok()?,
+        Some(CaptureTarget::Monitor { monitor_index }) => find_monitor(*monitor_index).ok()?,
+        Some(CaptureTarget::Window { hwnd }) => {
+            let window = Window::from_raw_hwnd(*hwnd as *mut std::ffi::c_void);
+            let width = u32::try_from(window.width().ok()?).unwrap_or(0);
+            let height = u32::try_from(window.height().ok()?).unwrap_or(0);
+            return Some((width, height));
+        }
+    };
+    Some((monitor.width().ok()?, monitor.height().ok()?))
 }
 
 #[tauri::command]
@@ -1133,6 +1287,7 @@ fn push_unique_error(errors: &mut Vec<String>, error: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Preset;
 
     #[test]
     fn failed_completion_survives_repeated_status_reads_and_duplicate_stops() {
@@ -1162,5 +1317,71 @@ mod tests {
             assert!(lifecycle.status.error.is_none());
             assert_eq!(lifecycle.status.saved_by_hotkey, by_hotkey);
         }
+    }
+
+    fn recording_settings(codec: Codec, with_audio: bool) -> AppSettings {
+        AppSettings {
+            codec,
+            preset: Preset::Standard,
+            fps: 60,
+            with_audio,
+            ..AppSettings::default()
+        }
+    }
+
+    #[test]
+    fn hardware_codec_estimate_warns_for_an_hour_but_not_a_minute() {
+        let settings = recording_settings(Codec::H264, true);
+        let hour = estimated_size_bytes(&settings, None, 3600).unwrap();
+        let minute = estimated_size_bytes(&settings, None, 60).unwrap();
+        assert!(exceeds_size_warning(hour));
+        assert!(!exceeds_size_warning(minute));
+        assert!(size_warning(&settings, None, 3600).is_some());
+        assert!(size_warning(&settings, None, 60).is_none());
+    }
+
+    #[test]
+    fn lossless_1080p60_estimate_crosses_the_limit_between_70_and_80_seconds() {
+        let settings = recording_settings(Codec::Lossless, true);
+        let full_hd = Some((1920, 1080));
+        let below = estimated_size_bytes(&settings, full_hd, 70).unwrap();
+        let above = estimated_size_bytes(&settings, full_hd, 80).unwrap();
+        assert!(!exceeds_size_warning(below));
+        assert!(exceeds_size_warning(above));
+        assert_eq!(estimated_size_bytes(&settings, None, 3600), None);
+    }
+
+    #[test]
+    fn disabling_audio_removes_exactly_the_audio_term() {
+        let with_audio = recording_settings(Codec::H264, true);
+        let without_audio = recording_settings(Codec::H264, false);
+        assert_eq!(
+            estimated_size_bytes(&with_audio, None, 3600).unwrap()
+                - estimated_size_bytes(&without_audio, None, 3600).unwrap(),
+            86_400_000
+        );
+
+        let with_audio = recording_settings(Codec::Lossless, true);
+        let without_audio = recording_settings(Codec::Lossless, false);
+        let full_hd = Some((1920, 1080));
+        assert_eq!(
+            estimated_size_bytes(&with_audio, full_hd, 80).unwrap()
+                - estimated_size_bytes(&without_audio, full_hd, 80).unwrap(),
+            15_360_000
+        );
+    }
+
+    #[test]
+    fn size_warning_starts_one_byte_above_four_gibibytes() {
+        assert_eq!(SIZE_WARNING_BYTES, 4 * 1024 * 1024 * 1024);
+        assert!(!exceeds_size_warning(SIZE_WARNING_BYTES));
+        assert!(exceeds_size_warning(SIZE_WARNING_BYTES + 1));
+    }
+
+    #[test]
+    fn time_limit_stops_only_the_session_it_was_armed_for() {
+        assert!(time_limit_applies(true, 3, 3));
+        assert!(!time_limit_applies(true, 4, 3));
+        assert!(!time_limit_applies(false, 3, 3));
     }
 }

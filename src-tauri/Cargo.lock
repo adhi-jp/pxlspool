@@ -2579,8 +2579,10 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-global-shortcut",
  "tauri-plugin-opener",
+ "tokio",
  "wasapi",
  "windows-capture",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,5 +1,7 @@
 mod audio;
 mod hotkey;
+mod ipc;
+mod ipc_protocol;
 mod lossless;
 mod recording;
 mod settings;
@@ -57,6 +59,8 @@ pub fn run() {
                     settings.hotkey
                 );
             }
+            // Even if the pipe cannot be created (another instance is running, for example), log it and continue the launch.
+            ipc::spawn_server(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

@@ -40,6 +40,7 @@
     saved_path: string | null;
     error: string | null;
     saved_by_hotkey: boolean;
+    warning: string | null;
   };
 
   let monitors = $state<MonitorInfo[]>([]);
@@ -67,6 +68,7 @@
   let savedPath = $state("");
   let savedByHotkey = $state(false);
   let errorMessage = $state("");
+  let warningMessage = $state("");
   let settingsError = $state("");
 
   // The page being shown. The app always starts on the main page at launch.
@@ -484,6 +486,7 @@
       }
     }
     if (status.error) errorMessage = status.error;
+    warningMessage = status.warning ?? "";
   }
 
   function formatElapsed(seconds: number) {
@@ -810,6 +813,10 @@
             </div>
           {/if}
 
+          {#if warningMessage}
+            <p class="warning" role="status">{warningMessage}</p>
+          {/if}
+
           {#if errorMessage}
             <p class="error" role="alert">{errorMessage}</p>
           {/if}
@@ -1021,6 +1028,9 @@
     --success: #107c10;
     --error-bg: #fde7e9;
     --success-bg: #eaf6ea;
+    --warning: #7a4b00;
+    --warning-border: #b87400;
+    --warning-bg: #fff4ce;
     --focus: #005fb8;
     --picker-surface: var(--surface);
     --picker-shadow:
@@ -1686,6 +1696,17 @@
     animation: state-enter 160ms ease-out;
   }
 
+  .warning {
+    padding: 6px 10px;
+    border-left: 3px solid var(--warning-border);
+    border-radius: 6px;
+    color: var(--warning);
+    background: var(--warning-bg);
+    line-height: 20px;
+    overflow-wrap: anywhere;
+    animation: state-enter 160ms ease-out;
+  }
+
   @keyframes recording-pulse {
     0%,
     100% {
@@ -1738,6 +1759,9 @@
       --success: #54b054;
       --error-bg: #44211f;
       --success-bg: #18351e;
+      --warning: #f7c873;
+      --warning-border: #d9a441;
+      --warning-bg: #3d2f12;
       --focus: #60a5fa;
       --picker-surface: var(--surface-subtle);
       --picker-shadow:
@@ -1766,6 +1790,7 @@
     }
 
     .saved-row,
+    .warning,
     .error {
       animation-duration: 0.01ms;
     }

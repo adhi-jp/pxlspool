@@ -46,6 +46,19 @@ Release build:
 cmd.exe /c 'cd /d C:\Development\tools\pixelspool && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pixelspool-target&& pnpm tauri build'
 ```
 
+The build produces two binaries next to each other in the cargo target dir:
+the GUI `pixelspool.exe` and the console `pixelspool-cli.exe` (built from
+`src-tauri/src/bin/pixelspool-cli.rs`). `src-tauri/Cargo.toml` sets
+`default-run = "pixelspool"` so `cargo run` still starts the GUI.
+
+If cargo changes `src-tauri/Cargo.lock` in the mirror, copy it back to the
+WSL repo (the repo is the source of truth, and the next sync would overwrite
+the mirror's copy):
+
+```
+rsync -a /mnt/c/Development/tools/pixelspool/src-tauri/Cargo.lock "${REPO_ROOT:?Set REPO_ROOT to the WSL checkout}"/src-tauri/Cargo.lock
+```
+
 ## Known interop constraints
 
 - Toolchain: Windows-side `cargo` (`stable-x86_64-pc-windows-msvc`),
