@@ -31,6 +31,12 @@
     "active": true,
     "targets": "all",
     "externalBin": ["binaries/ffmpeg"],
+    "resources": {
+      "licenses/ffmpeg/COPYING.LGPLv3": "licenses/ffmpeg/COPYING.LGPLv3",
+      "licenses/ffmpeg/COPYING.GPLv3": "licenses/ffmpeg/COPYING.GPLv3",
+      "licenses/ffmpeg/NOTICE.txt": "licenses/ffmpeg/NOTICE.txt",
+      "../src/lib/LICENSE-fluentui-system-icons.txt": "licenses/fluentui-system-icons/LICENSE.txt"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

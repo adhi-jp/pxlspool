@@ -1,0 +1,41 @@
+FFmpeg bundled executable
+
+pixelspool includes ffmpeg.exe for lossless recording and finalization.
+
+Executable inspected on 2026-10-24:
+  Version: N-126168-gb16b5f2a01-20260815
+  SHA-256: 834313b01f95acf0cf4ae3a48950648fd4099f428726f273ab389cf9de333c54
+  Compiler reported by executable: gcc 15.2.0
+  Observed configuration includes --enable-version3, --disable-libx264 and
+  --disable-libx265; no --enable-gpl flag was reported.
+
+COPYING.LGPLv3 contains the GNU Lesser General Public License version 3.
+COPYING.GPLv3 contains the GNU General Public License version 3, incorporated
+by LGPLv3. Both files are preserved byte-for-byte from the upstream FFmpeg
+revision identified by this executable's version string:
+  b16b5f2a01f3c4f8c9a7769d7a35e8b193946d3e
+  https://github.com/FFmpeg/FFmpeg/commit/b16b5f2a01f3c4f8c9a7769d7a35e8b193946d3e
+  https://github.com/FFmpeg/FFmpeg/tree/b16b5f2a01f3c4f8c9a7769d7a35e8b193946d3e
+
+Upstream license files:
+  https://raw.githubusercontent.com/FFmpeg/FFmpeg/b16b5f2a01f3c4f8c9a7769d7a35e8b193946d3e/COPYING.LGPLv3
+  https://raw.githubusercontent.com/FFmpeg/FFmpeg/b16b5f2a01f3c4f8c9a7769d7a35e8b193946d3e/COPYING.GPLv3
+
+The pixelspool repository's AGENTS.md documents BtbN FFmpeg-Builds and the
+ffmpeg-master-latest-win64-lgpl.zip package as the sidecar's build origin:
+  https://github.com/BtbN/FFmpeg-Builds/releases
+Build recipes and dependency package scripts:
+  https://github.com/BtbN/FFmpeg-Builds
+  https://github.com/BtbN/FFmpeg-Builds/tree/master/scripts.d
+The release page's automatically generated Source code archives are for the
+FFmpeg-Builds recipe repository. The FFmpeg source revision is linked above.
+BtbN's latest tag moves; a current latest archive must not be assumed to match
+this executable. The original downloaded archive and its exact build-recipe
+and dependency-source revisions have not been independently matched here.
+
+When replacing ffmpeg.exe, retain its original archive, release URL, checksums,
+build recipes and source information; run the replacement's -version, -L and
+-encoders; verify LGPL licensing plus utvideo and flac availability; update
+this notice's version, hash and exact source revision; and refresh both license
+files from that revision. Ship this notice and both license files alongside
+the replacement. Verify the resulting installer includes these files.

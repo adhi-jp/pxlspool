@@ -37,9 +37,8 @@ be stopped with the record button in the app or the hotkey.
 recording, among other things. The recording itself is always done by the pixelspool app, and
 the CLI only returns the result as JSON. It works from bash in WSL and from PowerShell.
 
-`pixelspool-cli.exe` is built in the same folder as `pixelspool.exe`
-(for a release build, `%LOCALAPPDATA%\pixelspool-target\release\`;
-for a debug build, `...\debug\`). The installer and adding to PATH are not set up yet, so
+`pixelspool-cli.exe` is built in the same folder as `pixelspool.exe` and is included in the
+installer together with the GUI. It is not added to PATH, so take its location in the install folder and
 call it by its full path.
 
 ### Commands
@@ -280,6 +279,16 @@ If Edge is not in its standard location, set `EDGE_PATH` to the path of its exec
 
 ## Distribution notes
 
-When distributing with ffmpeg (LGPL) bundled, the ffmpeg license documents and
-a statement of where to get its source code are required. See AGENTS.md for details.
-The installer, code signing, and automatic updates are not set up yet.
+For a portable distribution, put `pixelspool.exe`, `pixelspool-cli.exe`, `ffmpeg.exe`, and the
+`licenses/` directory in the same folder. Lossless recording uses the
+`ffmpeg.exe` next to the GUI, and the CLI connects to the GUI to control recording.
+
+The Tauri bundle settings include `licenses/ffmpeg/NOTICE.txt`, `COPYING.LGPLv3`,
+`COPYING.GPLv3`, and `licenses/fluentui-system-icons/LICENSE.txt`.
+When replacing FFmpeg, update the version, hash, source, and license information
+following the steps in [NOTICE.txt](src-tauri/licenses/ffmpeg/NOTICE.txt), and
+confirm that the distribution includes these documents.
+For the current FFmpeg, the original distribution archive and the versions of the build recipe and dependency sources
+have not been matched against each other, so license compliance for distribution cannot be called complete with this bundle alone.
+
+Adding to PATH, code signing, and automatic updates are not set up yet.
