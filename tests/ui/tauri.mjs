@@ -1,0 +1,39 @@
+export const defaults = {
+  codec: "h264", preset: "standard", fps: 60, save_dir: "C:\\Videos",
+  with_audio: true, with_cursor: true, minimize_on_start: true,
+  hotkey_enabled: true, hotkey: "Ctrl+Shift+F9",
+};
+export const idle = {
+  recording: false, saved_path: null, error: null, saved_by_hotkey: false,
+  stopped_by_time_limit: false, warning: null,
+};
+export const mock = { calls: [], handlers: new Map(), settings: { ...defaults }, status: { ...idle } };
+export function reset() {
+  mock.calls.length = 0;
+  mock.handlers.clear();
+  mock.settings = { ...defaults };
+  mock.status = { ...idle };
+}
+export async function invoke(command, args) {
+  mock.calls.push(command);
+  if (mock.handlers.has(command)) return mock.handlers.get(command)(args);
+  switch (command) {
+    case "get_settings": return { ...mock.settings };
+    case "list_monitors": return [{ index: 1, name: "Monitor", width: 1920, height: 1080 }];
+    case "list_windows": return [{ hwnd: 42, title: "Window" }];
+    case "recording_status": return { ...mock.status };
+    case "update_settings": mock.settings = { ...args.settings }; return;
+    case "apply_hotkey": mock.settings.hotkey = args.hotkey; return { ...mock.settings };
+    case "start_recording":
+    case "set_hotkey_target":
+    case "begin_hotkey_capture":
+    case "end_hotkey_capture": return;
+    default: throw new Error(`Unexpected Tauri command: ${command}`);
+  }
+}
+export function getCurrentWindow() {
+  return {
+    isMaximized: async () => false, onResized: async () => () => {},
+    minimize: async () => {}, toggleMaximize: async () => {}, close: async () => {},
+  };
+}

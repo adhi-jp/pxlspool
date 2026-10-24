@@ -239,6 +239,16 @@ $r.saved_path
 The repository lives in WSL, and builds use the Windows-side toolchain through WSL
 interop. See [AGENTS.md](AGENTS.md) for the canonical commands and constraints.
 
+Run the browser tests for recording controls and the settings page after following AGENTS.md to sync the
+Windows-side build mirror and install the dependencies:
+
+```bash
+cmd.exe /c 'cd /d C:\Development\tools\pixelspool && pnpm test:ui'
+```
+
+They use Node and Microsoft Edge on Windows, and mock the actual recording.
+If Edge is not in its standard location, set `EDGE_PATH` to the path of its executable.
+
 ## Requirements
 
 - Windows 11 (tested on the development machine, build 26200; other environments are untested)

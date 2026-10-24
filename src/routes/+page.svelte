@@ -314,6 +314,10 @@
       startElapsedTimer();
     } catch (error) {
       errorMessage = formatError(error);
+      if (page === "settings") {
+        const focusInside = settingsPage?.contains(document.activeElement) ?? false;
+        void showMainPage(focusInside);
+      }
     } finally {
       busy = false;
     }
@@ -387,6 +391,9 @@
   }
 
   async function persistSettings() {
+    const returnFocus = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : undefined;
     busy = true;
     settingsError = "";
 
@@ -403,6 +410,10 @@
     } finally {
       busy = false;
     }
+    await tick();
+    const active = document.activeElement;
+    const focusLost = !active || active === document.body || active === returnFocus;
+    if (page === "settings" && focusLost) returnFocus?.focus();
   }
 
   async function revealSavedFile() {
