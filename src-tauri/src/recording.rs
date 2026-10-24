@@ -831,8 +831,7 @@ where
                 return Err(format!("Could not start recording: {error}"));
             }
         };
-        let audio_stop = Arc::new(AtomicBool::new(false));
-        match AudioCapture::start(sink, error_sink, first_frame, audio_stop) {
+        match AudioCapture::start(sink, error_sink, first_frame, shared.audio_stop_handle()) {
             Ok(audio) => (Some(audio), Some(wav)),
             Err(error) => {
                 cleanup_failed_lossless_start(control, Some(wav), &mut tail);
