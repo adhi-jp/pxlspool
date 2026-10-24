@@ -102,8 +102,11 @@ pixelspool-cli --help
       `wslpath -w` does not convert relative paths (`./demo.mp4` is printed as plain `demo.mp4`,
       without conversion).
     - Lossless can save to locations on the WSL side such as `\\wsl.localhost\...`.
-      H.264 / HEVC cannot save there, and for such a destination `start`
-      returns `ok:false` immediately. When the CLI runs in a folder on the Linux side, a relative
+      H.264 / HEVC, because of a limitation of the current encoder, also cannot save directly to a regular
+      network share (`\\server\share\...`) or an extended UNC path (`\\?\UNC\...`).
+      UNC destinations, including WSL, are rejected both as the save folder setting and with `--output`
+      before recording starts, and the CLI `start` returns `ok:false` immediately.
+      Save on a Windows drive, or use lossless. When the CLI runs in a folder on the Linux side, a relative
       `--output` resolves to `\\wsl.localhost\...`, so with H.264 / HEVC it is
       rejected.
     - Even where the encoder cannot start (for example, HEVC is unavailable), `start`

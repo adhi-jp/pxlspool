@@ -1,5 +1,6 @@
+use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -1189,6 +1190,7 @@ fn create_output_path(codec: Codec, save_dir: &str) -> Result<PathBuf, String> {
             "Could not create the save folder: Specify an absolute path".to_string(),
         );
     }
+    check_output_location(codec, &output_directory)?;
     fs::create_dir_all(&output_directory)
         .map_err(|error| format!("Could not create the save folder: {error}"))?;
     let timestamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
@@ -1241,28 +1243,57 @@ fn output_exists_error(path: &Path) -> String {
     format!("The output file already exists: {}", path.display())
 }
 
-fn is_wsl_share(path: &Path) -> bool {
-    let text = path.to_string_lossy().to_ascii_lowercase();
-    [
-        r"\\wsl.localhost\",
-        r"\\wsl$\",
-        r"\\?\unc\wsl.localhost\",
-        r"\\?\unc\wsl$\",
-    ]
-    .iter()
-    .any(|prefix| text.starts_with(prefix))
+fn unc_server(path: &Path) -> Option<&OsStr> {
+    let mut components = path.components();
+    let Component::Prefix(prefix) = components.next()? else {
+        return None;
+    };
+    match prefix.kind() {
+        Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _) => Some(server),
+        // Windows accepts case-insensitive UNC, but std parses only the uppercase
+        // verbatim spelling as VerbatimUNC. Preserve the lowercase WSL forms too.
+        Prefix::Verbatim(name) if name.eq_ignore_ascii_case("UNC") => {
+            components.find_map(|component| match component {
+                Component::Normal(server) => Some(server),
+                _ => None,
+            })
+        }
+        _ => None,
+    }
 }
 
-// Claim the given output file with create_new. An existing file is never opened (never overwritten).
-fn claim_output_file(codec: Codec, output: &Path) -> Result<PathBuf, String> {
-    check_output_extension(codec, output)?;
-    // Media Foundation fails on the WSL side only after recording starts, so reject it before the start.
-    if matches!(codec, Codec::H264 | Codec::Hevc) && is_wsl_share(output) {
+fn is_wsl_share(path: &Path) -> bool {
+    unc_server(path).is_some_and(|server| {
+        server.eq_ignore_ascii_case("wsl.localhost") || server.eq_ignore_ascii_case("wsl$")
+    })
+}
+
+fn check_output_location(codec: Codec, output: &Path) -> Result<(), String> {
+    if !matches!(codec, Codec::H264 | Codec::Hevc) {
+        return Ok(());
+    }
+    if is_wsl_share(output) {
         return Err(
             r"H.264/HEVC cannot save directly to the WSL side (\\wsl.localhost). Specify a path on a Windows drive or use --codec lossless"
                 .to_string(),
         );
     }
+    // windows-capture 2.0.1 strips the first four characters from canonical
+    // paths. Canonical UNC becomes relative UNC\server\share, so reject it
+    // before creating directories or claiming an output file.
+    if unc_server(output).is_some() {
+        return Err(
+            r"The current H.264/HEVC encoder cannot save directly to a UNC path. Specify a path on a Windows drive or use --codec lossless"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+// Claim the given output file with create_new. An existing file is never opened (never overwritten).
+fn claim_output_file(codec: Codec, output: &Path) -> Result<PathBuf, String> {
+    check_output_extension(codec, output)?;
+    check_output_location(codec, output)?;
     if codec == Codec::Lossless {
         // Do not let a new recording overwrite temporary files kept by a failed recording.
         for temp_path in lossless::temp_paths_for(output)? {
@@ -1721,6 +1752,102 @@ mod tests {
                 "{result:?}"
             );
         }
+    }
+
+    #[test]
+    fn automatic_hardware_output_rejects_unc_before_filesystem_access() {
+        for codec in [Codec::H264, Codec::Hevc] {
+            for (directory, expected) in [
+                (r"\\wsl.localhost\d\pixelspool-preflight", "WSL"),
+                (r"\\WSL$\d\pixelspool-preflight", "WSL"),
+                (r"\\?\UNC\Wsl.LocalHost\d\pixelspool-preflight", "WSL"),
+                (r"\\?\UNC\wsl$\d\pixelspool-preflight", "WSL"),
+                (r"\\pixelspool.invalid\share\pixelspool-preflight", "UNC"),
+                (r"\\?\UNC\pixelspool.invalid\share\pixelspool-preflight", "UNC"),
+            ] {
+                // The NUL makes even the unfixed filesystem path fail before a Win32
+                // call. Valid path acceptance is covered separately by pure preflight tests.
+                let directory = format!("{directory}\\\0");
+                let result = create_output_path(codec, &directory);
+                assert!(
+                    result.as_ref().is_err_and(|message| message.contains(expected)),
+                    "{codec:?} {directory:?}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_hardware_output_rejects_unc_before_filesystem_access() {
+        for codec in [Codec::H264, Codec::Hevc] {
+            for (directory, expected) in [
+                (r"\\wsl.localhost\d\pixelspool-preflight", "WSL"),
+                (r"\\WSL$\d\pixelspool-preflight", "WSL"),
+                (r"\\?\UNC\Wsl.LocalHost\d\pixelspool-preflight", "WSL"),
+                (r"\\?\UNC\wsl$\d\pixelspool-preflight", "WSL"),
+                (r"\\pixelspool.invalid\share\pixelspool-preflight", "UNC"),
+                (r"\\?\UNC\pixelspool.invalid\share\pixelspool-preflight", "UNC"),
+            ] {
+                let output = PathBuf::from(format!("{directory}\\\0\\demo.mp4"));
+                let result = claim_output_file(codec, &output);
+                assert!(
+                    result.as_ref().is_err_and(|message| message.contains(expected)),
+                    "{codec:?} {output:?}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn output_location_preflight_distinguishes_unc_wsl_and_local_prefixes() {
+        for (path, expected) in [
+            (r"\\server\share\demo.mp4", "UNC"),
+            (r"\\?\UNC\server\share\demo.mp4", "UNC"),
+            (r"\\?\unc\server\share\demo.mp4", "UNC"),
+            (r"\\wsl.localhost\d\demo.mp4", "WSL"),
+            (r"\\WSL$\d\demo.mp4", "WSL"),
+            (r"\\?\UNC\WsL.LoCaLhOsT\d\demo.mp4", "WSL"),
+            (r"\\?\unc\wsl$\d\demo.mp4", "WSL"),
+            (r"\\wsl.localhost.example\share\demo.mp4", "UNC"),
+        ] {
+            for codec in [Codec::H264, Codec::Hevc] {
+                let error = check_output_location(codec, Path::new(path)).unwrap_err();
+                assert!(error.contains(expected), "{codec:?} {path}: {error}");
+                assert!(error.contains("--codec lossless"), "{error}");
+                if expected == "UNC" {
+                    assert!(!error.contains("WSL"), "{path}: {error}");
+                }
+            }
+            // Pure preflight proves lossless accepts valid network paths without IO.
+            assert_eq!(check_output_location(Codec::Lossless, Path::new(path)), Ok(()));
+        }
+        for path in [
+            r"C:\Recordings\demo.mp4",
+            r"\\?\C:\Recordings\demo.mp4",
+            r"C:demo.mp4",
+            r"\Recordings\demo.mp4",
+            "demo.mp4",
+        ] {
+            for codec in [Codec::H264, Codec::Hevc, Codec::Lossless] {
+                assert_eq!(check_output_location(codec, Path::new(path)), Ok(()), "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_output_reserves_distinct_local_files_for_every_codec() {
+        let directory = temporary_directory("automatic-output");
+        let save_dir = directory.to_str().unwrap();
+        for codec in [Codec::H264, Codec::Hevc, Codec::Lossless] {
+            let first = create_output_path(codec, save_dir).unwrap();
+            fs::write(&first, b"earlier recording").unwrap();
+            let second = create_output_path(codec, save_dir).unwrap();
+            assert_ne!(first, second);
+            assert_eq!(fs::read(&first).unwrap(), b"earlier recording");
+            assert_eq!(fs::metadata(&second).unwrap().len(), 0);
+            assert_eq!(first.extension().unwrap(), output_extension(codec));
+        }
+        fs::remove_dir_all(directory).expect("test directory should be removed");
     }
 
     fn recording_settings(codec: Codec, with_audio: bool) -> AppSettings {
