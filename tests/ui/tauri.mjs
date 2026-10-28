@@ -7,15 +7,20 @@ export const idle = {
   recording: false, saved_path: null, error: null, saved_by_hotkey: false,
   stopped_by_time_limit: false, warning: null,
 };
-export const mock = { calls: [], handlers: new Map(), settings: { ...defaults }, status: { ...idle } };
+// calls keeps command names; invocations also keeps each call's arguments.
+export const mock = {
+  calls: [], invocations: [], handlers: new Map(), settings: { ...defaults }, status: { ...idle },
+};
 export function reset() {
   mock.calls.length = 0;
+  mock.invocations.length = 0;
   mock.handlers.clear();
   mock.settings = { ...defaults };
   mock.status = { ...idle };
 }
 export async function invoke(command, args) {
   mock.calls.push(command);
+  mock.invocations.push({ command, args });
   if (mock.handlers.has(command)) return mock.handlers.get(command)(args);
   switch (command) {
     case "get_settings": return { ...mock.settings };
@@ -24,7 +29,9 @@ export async function invoke(command, args) {
     case "recording_status": return { ...mock.status };
     case "update_settings": mock.settings = { ...args.settings }; return;
     case "apply_hotkey": mock.settings.hotkey = args.hotkey; return { ...mock.settings };
+    case "select_region": return null;
     case "start_recording":
+    case "finish_region_select":
     case "set_hotkey_target":
     case "begin_hotkey_capture":
     case "end_hotkey_capture": return;

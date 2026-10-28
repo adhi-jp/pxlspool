@@ -4,6 +4,7 @@ mod ipc;
 mod ipc_protocol;
 mod lossless;
 mod recording;
+mod region;
 mod settings;
 
 use std::ffi::OsStr;
@@ -110,6 +111,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(RecordingState::default())
         .manage(hotkey::HotkeyState::default())
+        .manage(region::RegionState::default())
         .setup(|app| {
             create_main_window(app, launched_in_background(std::env::args_os()))?;
             let settings_path = app.path().app_config_dir()?.join("settings.json");
@@ -146,19 +148,31 @@ pub fn run() {
             recording::recording_status,
             recording::set_hotkey_target,
             recording::reveal_in_folder,
+            region::select_region,
+            region::finish_region_select,
             settings::get_settings,
             settings::update_settings,
             hotkey::begin_hotkey_capture,
             hotkey::end_hotkey_capture,
             hotkey::apply_hotkey
         ])
-        .on_window_event(|window, event| {
-            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+        .on_window_event(|window, event| match event {
+            // Only closing the main window finalizes the recording and then exits.
+            // Closing the region selection window does not touch the recording.
+            tauri::WindowEvent::CloseRequested { .. } if window.label() == MAIN_WINDOW_LABEL => {
                 let state = window.state::<RecordingState>();
                 if let Err(error) = recording::finalize_on_exit(state.inner()) {
                     eprintln!("Failed to finalize the recording: {error}");
                 }
+                // Even if the region selection window is open, closing the main window exits the app.
+                window.app_handle().exit(0);
             }
+            tauri::WindowEvent::Destroyed => {
+                window
+                    .state::<region::RegionState>()
+                    .cancel_if_overlay(window.label());
+            }
+            _ => {}
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

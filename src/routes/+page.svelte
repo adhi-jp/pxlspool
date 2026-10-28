@@ -16,9 +16,19 @@
     title: string;
   };
 
+  // The region is in physical pixels, origin at the top-left of the monitor (width and height are even).
+  type Region = {
+    monitor_index: number;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  };
+
   type CaptureTarget =
     | { kind: "monitor"; monitor_index: number }
-    | { kind: "window"; hwnd: number };
+    | { kind: "window"; hwnd: number }
+    | ({ kind: "region" } & Region);
 
   type Codec = "h264" | "hevc" | "lossless";
   type Preset = "low" | "standard" | "high";
@@ -46,9 +56,16 @@
 
   let monitors = $state<MonitorInfo[]>([]);
   let windows = $state<WindowInfo[]>([]);
-  let captureMode = $state<"monitor" | "window">("monitor");
+  let captureMode = $state<"monitor" | "window" | "region">("monitor");
   let selectedMonitorIndex = $state<number | undefined>(undefined);
   let selectedWindowHwnd = $state<number | undefined>(undefined);
+  let selectedRegion = $state<Region | null>(null);
+  let selectingRegion = $state(false);
+  let regionButton = $state<HTMLButtonElement>();
+  // Use the region only if it belongs to the selected monitor (switching monitors makes it look unselected).
+  let currentRegion = $derived(
+    selectedRegion?.monitor_index === selectedMonitorIndex ? selectedRegion : null,
+  );
   let settings = $state<AppSettings>({
     codec: "h264",
     preset: "standard",
@@ -176,6 +193,9 @@
   let statusTimer: ReturnType<typeof setInterval> | undefined;
   let polling = false;
   let recordingOperation = 0;
+  // The monitor or window target last sent to the hotkey, and whether the last value sent was null.
+  let lastNonRegionHotkeyTarget: CaptureTarget | undefined;
+  let hotkeyTargetCleared = false;
 
   onMount(() => {
     startStatusPolling();
@@ -186,11 +206,19 @@
   $effect(() => {
     if (!initialized) return;
     const target = selectedTarget();
-    if (target !== undefined) {
-      void invoke("set_hotkey_target", { target }).catch((error) => {
-        errorMessage = formatError(error);
-      });
+    let next: CaptureTarget | null | undefined = target;
+    if (target === undefined) {
+      // In region mode with no region selected, send no target so the hotkey does not record the previous target.
+      // With nothing selected in other modes, keep the previous target. If region mode cleared the target, return to the previous monitor or window.
+      if (captureMode === "region") next = null;
+      else if (hotkeyTargetCleared) next = lastNonRegionHotkeyTarget;
     }
+    if (next === undefined) return;
+    hotkeyTargetCleared = next === null;
+    if (next && next.kind !== "region") lastNonRegionHotkeyTarget = next;
+    void invoke("set_hotkey_target", { target: next }).catch((error) => {
+      errorMessage = formatError(error);
+    });
   });
 
   // When the page is destroyed, restore the hotkey if a capture is in progress.
@@ -298,7 +326,9 @@
       errorMessage =
         captureMode === "monitor"
           ? "Select a monitor to record"
-          : "Select a window to record";
+          : captureMode === "window"
+            ? "Select a window to record"
+            : "Select a region to record";
       return;
     }
 
@@ -362,11 +392,34 @@
     }
   }
 
+  // Wait until the selection overlay closes. On cancel (null), keep the previous region.
+  async function selectRegion() {
+    if (selectedMonitorIndex === undefined) return;
+    selectingRegion = true;
+    errorMessage = "";
+    try {
+      const region = await invoke<Region | null>("select_region", {
+        monitorIndex: selectedMonitorIndex,
+      });
+      if (region) selectedRegion = region;
+    } catch (error) {
+      errorMessage = formatError(error);
+    } finally {
+      selectingRegion = false;
+    }
+    // Return focus that was lost to disabling during selection to the button.
+    await tick();
+    regionButton?.focus();
+  }
+
   function selectedTarget(): CaptureTarget | undefined {
     if (captureMode === "monitor") {
       return selectedMonitorIndex === undefined
         ? undefined
         : { kind: "monitor", monitor_index: selectedMonitorIndex };
+    }
+    if (captureMode === "region") {
+      return currentRegion ? { kind: "region", ...currentRegion } : undefined;
     }
     return selectedWindowHwnd === undefined
       ? undefined
@@ -697,61 +750,97 @@
   <main class="content" bind:this={contentArea}>
     {#if page === "main"}
       <div class="main-view">
-        <fieldset class="target" disabled={busy || recording}>
+        <fieldset class="target" disabled={busy || recording || selectingRegion}>
           <legend class="visually-hidden">Recording target</legend>
-          <div class="segmented">
-            <label class="segment">
-              <input
-                class="visually-hidden"
-                type="radio"
-                name="capture-mode"
-                value="monitor"
-                bind:group={captureMode}
-              />
-              <span class="segment-face">
-                <Icon name="desktop" />
-                Monitor
-              </span>
-            </label>
-            <label class="segment">
-              <input
-                class="visually-hidden"
-                type="radio"
-                name="capture-mode"
-                value="window"
-                bind:group={captureMode}
-              />
-              <span class="segment-face">
-                <Icon name="window" />
-                Window
-              </span>
-            </label>
+          <div class="target-head">
+            <div class="segmented">
+              <label class="segment">
+                <input
+                  class="visually-hidden"
+                  type="radio"
+                  name="capture-mode"
+                  value="monitor"
+                  bind:group={captureMode}
+                />
+                <span class="segment-face">
+                  <Icon name="desktop" />
+                  Monitor
+                </span>
+              </label>
+              <label class="segment">
+                <input
+                  class="visually-hidden"
+                  type="radio"
+                  name="capture-mode"
+                  value="window"
+                  bind:group={captureMode}
+                />
+                <span class="segment-face">
+                  <Icon name="window" />
+                  Window
+                </span>
+              </label>
+              <label class="segment">
+                <input
+                  class="visually-hidden"
+                  type="radio"
+                  name="capture-mode"
+                  value="region"
+                  bind:group={captureMode}
+                />
+                <span class="segment-face">
+                  <Icon name="region" />
+                  Region
+                </span>
+              </label>
+            </div>
+            {#if captureMode === "region"}
+              {@const summary = currentRegion
+                ? `${currentRegion.width} × ${currentRegion.height} · Position ${currentRegion.x}, ${currentRegion.y}`
+                : "No region selected"}
+              <p class="region-summary" id="region-summary" title={summary}>{summary}</p>
+            {/if}
           </div>
 
-          {#if captureMode === "monitor"}
+          {#if captureMode !== "window"}
             <div class="field">
               <label class="visually-hidden" for="monitor">Monitor to record</label>
-              <select
-                id="monitor"
-                bind:value={selectedMonitorIndex}
-                disabled={monitors.length === 0}
-              >
-                {#if supportsBaseSelect}
-                  <button type="button">
-                    <selectedcontent></selectedcontent>
-                    <Icon name="chevronDown" />
+              <div class="inline">
+                <select
+                  id="monitor"
+                  bind:value={selectedMonitorIndex}
+                  disabled={monitors.length === 0}
+                >
+                  {#if supportsBaseSelect}
+                    <button type="button">
+                      <selectedcontent></selectedcontent>
+                      <Icon name="chevronDown" />
+                    </button>
+                  {/if}
+                  {#if monitors.length === 0}
+                    <option value={undefined}>No monitors found</option>
+                  {:else}
+                    {#each monitors as monitor (monitor.index)}
+                      <option value={monitor.index}>
+                        {monitor.name} ({monitor.width} × {monitor.height})
+                      </option>
+                    {/each}
+                  {/if}
+                </select>
+                {#if captureMode === "region"}
+                  <button
+                    type="button"
+                    class="secondary region-button"
+                    aria-describedby="region-summary"
+                    disabled={selectedMonitorIndex === undefined}
+                    bind:this={regionButton}
+                    onclick={() => void selectRegion()}
+                  >
+                    <Icon name="region" />
+                    {currentRegion ? "Reselect" : "Select region"}
                   </button>
                 {/if}
-                {#if monitors.length === 0}
-                  <option value={undefined}>No monitors found</option>
-                {:else}
-                  {#each monitors as monitor (monitor.index)}
-                    <option value={monitor.index}>
-                      {monitor.name} ({monitor.width} × {monitor.height})
-                    </option>
-                  {/each}
-                {/if}
-              </select>
+              </div>
             </div>
           {:else}
             <div class="field">
@@ -793,7 +882,7 @@
         <button
           class="record-button"
           class:stop={recording}
-          disabled={busy || (!recording && !targetIsSelected())}
+          disabled={busy || selectingRegion || (!recording && !targetIsSelected())}
           onclick={toggleRecording}
         >
           <Icon name={recording ? "stop" : "record"} />
@@ -1150,13 +1239,31 @@
     gap: 8px;
   }
 
+  /* Put the region summary beside the mode switch so region mode does not change the height */
+  .target-head {
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .region-summary {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    line-height: 20px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .segmented {
+    flex: none;
     box-sizing: border-box;
     height: 32px;
     padding: 2px;
     border: 1px solid var(--control-border);
     border-radius: 6px;
-    justify-self: start;
     display: flex;
     gap: 2px;
     background: var(--surface);

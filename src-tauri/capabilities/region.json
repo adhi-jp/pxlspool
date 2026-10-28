@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "region",
+  "description": "Capability for the region selection overlay windows",
+  "windows": ["region-selector-*"],
+  "permissions": ["core:default"]
+}

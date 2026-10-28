@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::audio::FirstFrameSignal;
+use crate::recording::{pack_bgra_rows, read_back, readback_size, CaptureRegion};
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -45,12 +46,14 @@ struct LatestFrame {
 
 pub struct LosslessFlags {
     shared: LosslessShared,
+    region: Option<CaptureRegion>,
 }
 
 pub struct LosslessHandler {
     shared: LosslessShared,
+    region: Option<CaptureRegion>,
+    // Dimensions of the first frame (the whole frame before cropping, even with a region).
     geometry: Option<(u32, u32)>,
-    readback: Vec<u8>,
     staging: Vec<u8>,
 }
 
@@ -219,9 +222,11 @@ impl LosslessShared {
         }
     }
 
-    pub fn flags(&self) -> LosslessFlags {
+    // region is set only when recording part of a monitor.
+    pub(crate) fn flags(&self, region: Option<CaptureRegion>) -> LosslessFlags {
         LosslessFlags {
             shared: self.clone(),
+            region,
         }
     }
 
@@ -342,8 +347,8 @@ impl GraphicsCaptureApiHandler for LosslessHandler {
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
         Ok(Self {
             shared: ctx.flags.shared,
+            region: ctx.flags.region,
             geometry: None,
-            readback: Vec::new(),
             staging: Vec::new(),
         })
     }
@@ -370,8 +375,18 @@ impl GraphicsCaptureApiHandler for LosslessHandler {
             return Ok(());
         }
 
+        // If the region does not fit the frame, stop without publishing even the first frame.
+        let (output_width, output_height) = match readback_size(self.region, width, height) {
+            Ok(size) => size,
+            Err(error) => {
+                self.shared.record_error(error);
+                capture_control.stop();
+                return Ok(());
+            }
+        };
+
         let first_frame_at = self.geometry.is_none().then(Instant::now);
-        let frame_buffer = match frame.buffer() {
+        let mut frame_buffer = match read_back(frame, self.region) {
             Ok(buffer) => buffer,
             Err(error) => {
                 self.shared
@@ -380,38 +395,23 @@ impl GraphicsCaptureApiHandler for LosslessHandler {
                 return Ok(());
             }
         };
-        let pixels = frame_buffer.as_nopadding_buffer(&mut self.readback);
-        let expected_bytes = match (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|pixels| pixels.checked_mul(4))
-        {
-            Some(expected_bytes) => expected_bytes,
-            None => {
-                self.shared
-                    .record_error("The frame size is too large".to_string());
-                capture_control.stop();
-                return Ok(());
-            }
-        };
-        if pixels.len() != expected_bytes {
-            self.shared.record_error(format!(
-                "Invalid BGRA frame size (expected {expected_bytes}, got {})",
-                pixels.len()
-            ));
+        let row_pitch = frame_buffer.row_pitch() as usize;
+        if let Err(error) = pack_bgra_rows(
+            frame_buffer.as_raw_buffer(), row_pitch, (output_width, output_height),
+            (output_width, output_height), false, &mut self.staging,
+        ) {
+            self.shared.record_error(error);
             capture_control.stop();
             return Ok(());
         }
-
-        self.staging.clear();
-        self.staging.extend_from_slice(pixels);
         {
             let mut latest = match self.shared.inner.latest.lock() {
                 Ok(latest) => latest,
                 Err(poisoned) => poisoned.into_inner(),
             };
             std::mem::swap(&mut latest.pixels, &mut self.staging);
-            latest.width = width;
-            latest.height = height;
+            latest.width = output_width;
+            latest.height = output_height;
             latest.sequence = latest.sequence.saturating_add(1);
         }
 
@@ -1133,8 +1133,8 @@ mod tests {
     fn handler(shared: LosslessShared) -> LosslessHandler {
         LosslessHandler {
             shared,
+            region: None,
             geometry: None,
-            readback: Vec::new(),
             staging: Vec::new(),
         }
     }

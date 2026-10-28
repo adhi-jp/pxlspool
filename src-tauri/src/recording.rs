@@ -12,14 +12,14 @@ use crate::ipc_protocol::CaptureTarget;
 use crate::lossless::{self, LosslessFlags, LosslessHandler, LosslessShared, LosslessTail};
 use crate::settings::{Codec, RecordingOverrides, Settings as AppSettings, SettingsState};
 use chrono::Local;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, UserAttentionType};
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::encoder::{
     AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoSettingsBuilder,
     VideoSettingsSubType,
 };
-use windows_capture::frame::Frame;
+use windows_capture::frame::{Frame, FrameBuffer};
 use windows_capture::graphics_capture_api::InternalCaptureControl;
 use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
@@ -52,6 +52,151 @@ enum StartTarget {
     PrimaryMonitor,
 }
 
+// The target that the hotkey records.
+#[derive(Clone, Default)]
+enum HotkeyTarget {
+    // Never set from the GUI: record the primary monitor, as before.
+    #[default]
+    Unset,
+    // The GUI set no target (region mode with no region selected): refuse the start.
+    Cleared,
+    Selected(CaptureTarget),
+}
+
+impl HotkeyTarget {
+    fn start_target(self) -> Result<StartTarget, String> {
+        match self {
+            Self::Unset => Ok(StartTarget::PrimaryMonitor),
+            Self::Cleared => Err(
+                "No region is selected. Select a region before recording".to_string(),
+            ),
+            Self::Selected(target) => Ok(StartTarget::Selected(target)),
+        }
+    }
+}
+
+// Recording region, in physical pixels with the top-left of the monitor as the origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct CaptureRegion {
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+impl CaptureRegion {
+    // Whether the whole region fits in a screen of width x height.
+    fn fits(self, width: u32, height: u32) -> bool {
+        self.x
+            .checked_add(self.width)
+            .is_some_and(|right| right <= width)
+            && self
+                .y
+                .checked_add(self.height)
+                .is_some_and(|bottom| bottom <= height)
+    }
+
+    // Check at recording start. Call it before creating the output file.
+    // Odd dimensions are refused because it has not been verified that H.264/HEVC can handle them.
+    fn check_on_monitor(self, monitor_width: u32, monitor_height: u32) -> Result<(), String> {
+        let even = |length: u32| length >= 2 && length.is_multiple_of(2);
+        if !even(self.width) || !even(self.height) {
+            return Err("The region width and height must be even numbers of 2 or more".to_string());
+        }
+        if !self.fits(monitor_width, monitor_height) {
+            return Err("The selected region is outside the screen. Select the region again".to_string());
+        }
+        Ok(())
+    }
+}
+
+// Dimensions to read back from one frame. With a region, return the region dimensions only if the
+// whole region fits in the frame (truncating it would change the output dimensions from the chosen region).
+pub(crate) fn readback_size(
+    region: Option<CaptureRegion>,
+    frame_width: u32,
+    frame_height: u32,
+) -> Result<(u32, u32), String> {
+    match region {
+        None => Ok((frame_width, frame_height)),
+        Some(region) if region.fits(frame_width, frame_height) => {
+            Ok((region.width, region.height))
+        }
+        Some(_) => Err(
+            "The screen resolution changed and the region no longer fits on the screen, so the recording ended"
+                .to_string(),
+        ),
+    }
+}
+
+// Read the frame back to the CPU. With a region, crop only that part on the GPU
+// before reading it back. buffer_crop does not check that the end lies inside the frame, so
+// first confirm with readback_size that the region fits, then call it.
+pub(crate) fn read_back<'a>(
+    frame: &'a mut Frame<'_>,
+    region: Option<CaptureRegion>,
+) -> Result<FrameBuffer<'a>, windows_capture::frame::Error> {
+    match region {
+        None => frame.buffer(),
+        Some(region) => frame.buffer_crop(
+            region.x,
+            region.y,
+            region.x + region.width,
+            region.y + region.height,
+        ),
+    }
+}
+
+// Pack the mapped BGRA rows straight into the owned buffer, with no intermediate copy to strip the
+// RowPitch padding. When needed, flip vertically and crop or pad with black, anchored at the top-left, in the same pass.
+pub(crate) fn pack_bgra_rows(
+    pixels: &[u8],
+    row_pitch: usize,
+    source_size: (u32, u32),
+    target_size: (u32, u32),
+    bottom_up: bool,
+    output: &mut Vec<u8>,
+) -> Result<(), String> {
+    let (width, height) = source_size;
+    let (target_width, target_height) = target_size;
+    if width == 0 || height == 0 || target_width == 0 || target_height == 0 {
+        return Err("Invalid BGRA frame dimensions".to_string());
+    }
+    let too_large = || "The frame size is too large".to_string();
+    let source_row_bytes = (width as usize).checked_mul(4).ok_or_else(too_large)?;
+    let source_bytes = row_pitch.checked_mul(height as usize).ok_or_else(too_large)?;
+    if row_pitch < source_row_bytes || pixels.len() < source_bytes {
+        return Err("Invalid BGRA frame row pitch or buffer length".to_string());
+    }
+    let target_row_bytes = (target_width as usize).checked_mul(4).ok_or_else(too_large)?;
+    let target_bytes = target_row_bytes
+        .checked_mul(target_height as usize)
+        .ok_or_else(too_large)?;
+
+    // For a lossless recording with no row padding, copy the contiguous area in one go, as before.
+    if !bottom_up && source_size == target_size && row_pitch == source_row_bytes {
+        output.clear();
+        output.extend_from_slice(&pixels[..target_bytes]);
+        return Ok(());
+    }
+    if output.len() != target_bytes {
+        output.resize(target_bytes, 0);
+    }
+    if width < target_width || height < target_height {
+        output.fill(0);
+    }
+    let copy_rows = height.min(target_height) as usize;
+    let copy_bytes = source_row_bytes.min(target_row_bytes);
+    for y in 0..copy_rows {
+        let source_start = y * row_pitch;
+        let target_y = if bottom_up { target_height as usize - 1 - y } else { y };
+        let target_start = target_y * target_row_bytes;
+        output[target_start..target_start + copy_bytes]
+            .copy_from_slice(&pixels[source_start..source_start + copy_bytes]);
+    }
+    Ok(())
+}
+
 // How the main window is handled when recording starts.
 enum StartWindow {
     // GUI and hotkey: minimize as the settings say, and restore it and bring it to the front at stop.
@@ -77,6 +222,7 @@ impl WindowRestore {
 
 struct RecordingFlags {
     output_path: PathBuf,
+    region: Option<CaptureRegion>,
     first_frame: FirstFrameSignal,
     with_audio: bool,
     codec: Codec,
@@ -94,12 +240,12 @@ struct RecordingHandler {
     encoder: EncoderSlot,
     encoder_size: Option<(u32, u32)>,
     output_path: PathBuf,
+    region: Option<CaptureRegion>,
     first_frame: FirstFrameSignal,
     with_audio: bool,
     codec: Codec,
     fps: u32,
     bitrate: u32,
-    readback: Vec<u8>,
     send_buffer: Vec<u8>,
     pipeline_error: Option<String>,
     encoder_failed: bool,
@@ -129,48 +275,15 @@ impl RecordingHandler {
             .timestamp()
             .map_err(|error| format!("Could not get the frame capture time: {error}"))?
             .Duration;
-        let width = frame.width();
-        let height = frame.height();
-        let frame_buffer = frame
-            .buffer()
+        let (width, height) = readback_size(self.region, frame.width(), frame.height())?;
+        let mut frame_buffer = read_back(frame, self.region)
             .map_err(|error| format!("Could not read the frame back to the CPU: {error}"))?;
-        let pixels = frame_buffer.as_nopadding_buffer(&mut self.readback);
-        let expected_bytes = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|count| count.checked_mul(4))
-            .ok_or_else(|| "The frame size is too large".to_string())?;
-        if pixels.len() != expected_bytes {
-            return Err(format!(
-                "Invalid BGRA frame size (expected {expected_bytes}, got {})",
-                pixels.len()
-            ));
-        }
-
-        let target_row_bytes = (target_width as usize) * 4;
-        let target_bytes = (target_width as usize)
-            .checked_mul(target_height as usize)
-            .and_then(|count| count.checked_mul(4))
-            .ok_or_else(|| "The frame size is too large".to_string())?;
-        if self.send_buffer.len() != target_bytes {
-            self.send_buffer.resize(target_bytes, 0);
-        }
-        if width < target_width || height < target_height {
-            // The encoder dimensions cannot change even after a window resize, so
-            // crop anchored at the top left, pad the margin with black, and keep recording.
-            // (not needed when both sides are at least the target, because the copy below overwrites every byte)
-            self.send_buffer.fill(0);
-        }
-
-        let source_row_bytes = (width as usize) * 4;
-        let copy_rows = height.min(target_height) as usize;
-        let copy_bytes = (width.min(target_width) as usize) * 4;
-        for y in 0..copy_rows {
-            let source_start = y * source_row_bytes;
-            // Media Foundation uncompressed BGRA is laid out bottom-up, so flip it vertically while packing.
-            let destination_start = (target_height as usize - 1 - y) * target_row_bytes;
-            self.send_buffer[destination_start..destination_start + copy_bytes]
-                .copy_from_slice(&pixels[source_start..source_start + copy_bytes]);
-        }
+        let row_pitch = frame_buffer.row_pitch() as usize;
+        // The BGRA bytes of this VideoEncoder are bottom-up. Margins left after a dimension change are black.
+        pack_bgra_rows(
+            frame_buffer.as_raw_buffer(), row_pitch, (width, height),
+            (target_width, target_height), true, &mut self.send_buffer,
+        )?;
 
         Ok(timestamp)
     }
@@ -201,12 +314,12 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
             encoder: EncoderSlot::Pending,
             encoder_size: None,
             output_path: ctx.flags.output_path,
+            region: ctx.flags.region,
             first_frame: ctx.flags.first_frame,
             with_audio: ctx.flags.with_audio,
             codec: ctx.flags.codec,
             fps: ctx.flags.fps,
             bitrate: ctx.flags.bitrate,
-            readback: Vec::new(),
             send_buffer: Vec::new(),
             pipeline_error: None,
             encoder_failed: false,
@@ -223,12 +336,24 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
             // The video timeline is zero-based at the capture time of this frame, so take
             // the audio base time before creating the encoder (which takes a few hundred ms) as well.
             let first_frame_at = Instant::now();
+            // The encoder dimensions are fixed to the region (or to the first frame if there is none).
+            let (width, height) = match readback_size(self.region, frame.width(), frame.height())
+            {
+                Ok(size) => size,
+                Err(error) => {
+                    self.encoder_failed = true;
+                    self.record_pipeline_error(error);
+                    self.encoder = EncoderSlot::Done;
+                    capture_control.stop();
+                    return Ok(());
+                }
+            };
             let sub_type = match self.codec {
                 Codec::H264 => VideoSettingsSubType::H264,
                 Codec::Hevc => VideoSettingsSubType::HEVC,
                 Codec::Lossless => unreachable!(),
             };
-            let video_settings = VideoSettingsBuilder::new(frame.width(), frame.height())
+            let video_settings = VideoSettingsBuilder::new(width, height)
                 .sub_type(sub_type)
                 .frame_rate(self.fps)
                 .bitrate(self.bitrate);
@@ -250,7 +375,7 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
                 }
             };
             self.encoder = EncoderSlot::Active(encoder);
-            self.encoder_size = Some((frame.width(), frame.height()));
+            self.encoder_size = Some((width, height));
             let _ = self.first_frame.set(first_frame_at);
         }
 
@@ -382,7 +507,7 @@ impl RecordingLifecycle {
 #[derive(Default)]
 pub struct RecordingState {
     lifecycle: Mutex<RecordingLifecycle>,
-    hotkey_target: Mutex<Option<CaptureTarget>>,
+    hotkey_target: Mutex<HotkeyTarget>,
     hotkey_busy: AtomicBool,
 }
 
@@ -394,19 +519,19 @@ impl RecordingState {
         }
     }
 
-    fn hotkey_target(&self) -> Option<CaptureTarget> {
+    fn hotkey_target(&self) -> HotkeyTarget {
         match self.hotkey_target.lock() {
             Ok(target) => target.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
 
-    fn set_hotkey_target(&self, target: CaptureTarget) {
+    fn set_hotkey_target(&self, target: Option<CaptureTarget>) {
         let mut stored = match self.hotkey_target.lock() {
             Ok(target) => target,
             Err(poisoned) => poisoned.into_inner(),
         };
-        *stored = Some(target);
+        *stored = target.map_or(HotkeyTarget::Cleared, HotkeyTarget::Selected);
     }
 }
 
@@ -530,6 +655,7 @@ fn start_recording_internal(
             let monitor = find_monitor(monitor_index)?;
             launch_for_item(
                 monitor,
+                None,
                 cursor_capture,
                 settings,
                 output,
@@ -546,6 +672,37 @@ fn start_recording_internal(
             }
             launch_for_item(
                 window,
+                None,
+                cursor_capture,
+                settings,
+                output,
+                &mut lifecycle.session,
+            )
+        }
+        StartTarget::Selected(CaptureTarget::Region {
+            monitor_index,
+            x,
+            y,
+            width,
+            height,
+        }) => {
+            let region = CaptureRegion {
+                x,
+                y,
+                width,
+                height,
+            };
+            let monitor = find_monitor(monitor_index)?;
+            let monitor_width = monitor
+                .width()
+                .map_err(|error| format!("Could not get the monitor width: {error}"))?;
+            let monitor_height = monitor
+                .height()
+                .map_err(|error| format!("Could not get the monitor height: {error}"))?;
+            region.check_on_monitor(monitor_width, monitor_height)?;
+            launch_for_item(
+                monitor,
+                Some(region),
                 cursor_capture,
                 settings,
                 output,
@@ -557,6 +714,7 @@ fn start_recording_internal(
                 .map_err(|error| format!("Could not get the primary monitor: {error}"))?;
             launch_for_item(
                 monitor,
+                None,
                 cursor_capture,
                 settings,
                 output,
@@ -583,7 +741,7 @@ fn start_recording_internal(
     Ok(())
 }
 
-fn find_monitor(monitor_index: usize) -> Result<Monitor, String> {
+pub(crate) fn find_monitor(monitor_index: usize) -> Result<Monitor, String> {
     Monitor::enumerate()
         .map_err(|error| format!("Could not get the selected monitor: {error}"))?
         .into_iter()
@@ -594,8 +752,10 @@ fn find_monitor(monitor_index: usize) -> Result<Monitor, String> {
         })
 }
 
+// region is given only when recording a monitor.
 fn launch_for_item<T>(
     item: T,
+    region: Option<CaptureRegion>,
     cursor_capture: CursorCaptureSettings,
     recording_settings: &AppSettings,
     output: Option<&Path>,
@@ -623,6 +783,7 @@ where
                 ColorFormat::Bgra8,
                 RecordingFlags {
                     output_path: output_path.clone(),
+                    region,
                     first_frame: first_frame.clone(),
                     with_audio: recording_settings.with_audio,
                     codec: recording_settings.codec,
@@ -650,7 +811,7 @@ where
                 MinimumUpdateIntervalSettings::Default,
                 DirtyRegionSettings::Default,
                 ColorFormat::Bgra8,
-                shared.flags(),
+                shared.flags(region),
             );
             launch_lossless_session(
                 settings,
@@ -1106,6 +1267,7 @@ fn target_dimensions(target: Option<&CaptureTarget>) -> Option<(u32, u32)> {
     let monitor = match target {
         None => Monitor::primary().ok()?,
         Some(CaptureTarget::Monitor { monitor_index }) => find_monitor(*monitor_index).ok()?,
+        Some(CaptureTarget::Region { width, height, .. }) => return Some((*width, *height)),
         Some(CaptureTarget::Window { hwnd }) => {
             let window = Window::from_raw_hwnd(*hwnd as *mut std::ffi::c_void);
             let width = u32::try_from(window.width().ok()?).unwrap_or(0);
@@ -1116,8 +1278,9 @@ fn target_dimensions(target: Option<&CaptureTarget>) -> Option<(u32, u32)> {
     Some((monitor.width().ok()?, monitor.height().ok()?))
 }
 
+// null means "there is no target to record" and makes the hotkey refuse to start a recording.
 #[tauri::command]
-pub fn set_hotkey_target(target: CaptureTarget, state: State<'_, RecordingState>) {
+pub fn set_hotkey_target(target: Option<CaptureTarget>, state: State<'_, RecordingState>) {
     state.set_hotkey_target(target);
 }
 
@@ -1141,9 +1304,7 @@ pub fn toggle_from_hotkey(app: &AppHandle) -> Result<(), String> {
     }
     let _busy_guard = HotkeyBusyGuard(&state.hotkey_busy);
 
-    let target = state
-        .hotkey_target()
-        .map_or(StartTarget::PrimaryMonitor, StartTarget::Selected);
+    let target = state.hotkey_target().start_target();
     let settings = app.state::<SettingsState>().get();
     let mut lifecycle = state.lifecycle();
     if lifecycle
@@ -1159,14 +1320,24 @@ pub fn toggle_from_hotkey(app: &AppHandle) -> Result<(), String> {
         )
         .map(|_| ())
     } else {
-        start_recording_internal(
-            target,
-            &settings,
-            None,
-            StartWindow::Normal,
-            &mut lifecycle,
-            app,
-        )
+        match target {
+            Ok(target) => start_recording_internal(
+                target,
+                &settings,
+                None,
+                StartWindow::Normal,
+                &mut lifecycle,
+                app,
+            ),
+            Err(error) => {
+                // As with a start failure, keep it in the status so the main window shows it.
+                lifecycle.status = RecordingStatus {
+                    error: Some(error.clone()),
+                    ..RecordingStatus::default()
+                };
+                Err(error)
+            }
+        }
     }
 }
 
@@ -1914,5 +2085,167 @@ mod tests {
         assert!(time_limit_applies(true, 3, 3));
         assert!(!time_limit_applies(true, 4, 3));
         assert!(!time_limit_applies(false, 3, 3));
+    }
+
+    #[test]
+    fn bgra_packing_keeps_channels_and_skips_row_padding_in_both_orders() {
+        let packed: Vec<u8> = (1..=36).collect();
+        let reversed: Vec<u8> = packed.chunks_exact(12).rev().flatten().copied().collect();
+        for pitch in [12, 16] {
+            let mut source = Vec::new();
+            for row in packed.chunks_exact(12) {
+                source.extend_from_slice(row);
+                source.extend(std::iter::repeat_n(0xee, pitch - 12));
+            }
+            for (bottom_up, expected) in [(false, &packed), (true, &reversed)] {
+                let mut output = vec![0xff; 36];
+                pack_bgra_rows(&source, pitch, (3, 3), (3, 3), bottom_up, &mut output).unwrap();
+                assert_eq!(&output, expected, "pitch={pitch}, bottom_up={bottom_up}");
+            }
+        }
+    }
+
+    #[test]
+    fn bgra_packing_crops_at_top_left_and_clears_reused_padding() {
+        let source: Vec<u8> = (1..=36).collect();
+        let rows = [&source[0..8], &source[12..20], &source[24..32], &[0; 8]];
+        for bottom_up in [false, true] {
+            let mut expected: Vec<u8> = rows.concat();
+            if bottom_up {
+                expected = expected.chunks_exact(8).rev().flatten().copied().collect();
+            }
+            let mut output = vec![0xff; 32];
+            pack_bgra_rows(&source, 12, (3, 3), (2, 4), bottom_up, &mut output).unwrap();
+            assert_eq!(output, expected);
+
+            // In the same output buffer, pad the side with black and cut off the extra bottom rows.
+            let narrow: Vec<u8> = (1..=32).collect();
+            let mut expected = [&narrow[0..8], &[0; 4], &narrow[8..16], &[0; 4]].concat();
+            if bottom_up {
+                expected = expected.chunks_exact(12).rev().flatten().copied().collect();
+            }
+            output.resize(24, 0xff);
+            pack_bgra_rows(&narrow, 8, (2, 4), (3, 2), bottom_up, &mut output).unwrap();
+            assert_eq!(output, expected);
+        }
+    }
+
+    #[test]
+    fn bgra_packing_accepts_a_single_pixel_row_and_skips_padding() {
+        for bottom_up in [false, true] {
+            let mut output = Vec::new();
+            pack_bgra_rows(&[1, 2, 3, 4, 0xee, 0xee, 0xee, 0xee], 8,
+                (1, 1), (1, 1), bottom_up, &mut output).unwrap();
+            assert_eq!(output, [1, 2, 3, 4]);
+        }
+    }
+
+    #[test]
+    fn bgra_packing_rejects_invalid_extents_before_changing_output() {
+        let mut output = vec![7, 8, 9];
+        for (pixels, pitch, source, target) in [
+            (&[0_u8; 8][..], 4, (0, 1), (1, 1)),
+            (&[0_u8; 8][..], 4, (1, 1), (1, 0)),
+            (&[0_u8; 8][..], 3, (1, 2), (1, 2)),
+            (&[0_u8; 7][..], 4, (1, 2), (1, 2)),
+            (&[0_u8; 8][..], usize::MAX, (1, 2), (1, 2)),
+            (&[0_u8; 4][..], 4, (1, 1), (u32::MAX, u32::MAX)),
+        ] {
+            assert!(pack_bgra_rows(pixels, pitch, source, target, true, &mut output).is_err());
+            assert_eq!(output, [7, 8, 9]);
+        }
+    }
+
+    fn region(x: u32, y: u32, width: u32, height: u32) -> CaptureRegion {
+        CaptureRegion {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn region_start_accepts_an_even_rectangle_up_to_the_monitor_edge() {
+        assert_eq!(region(100, 50, 640, 360).check_on_monitor(1920, 1080), Ok(()));
+        assert_eq!(region(1280, 720, 640, 360).check_on_monitor(1920, 1080), Ok(()));
+        assert_eq!(region(0, 0, 1920, 1080).check_on_monitor(1920, 1080), Ok(()));
+        assert_eq!(region(7, 3, 2, 2).check_on_monitor(1920, 1080), Ok(()));
+    }
+
+    #[test]
+    fn region_start_rejects_a_rectangle_beyond_the_monitor_without_overflowing() {
+        let outside = Err("The selected region is outside the screen. Select the region again".to_string());
+        assert_eq!(region(1281, 720, 640, 360).check_on_monitor(1920, 1080), outside);
+        assert_eq!(region(1280, 721, 640, 360).check_on_monitor(1920, 1080), outside);
+        assert_eq!(region(u32::MAX, 0, 640, 360).check_on_monitor(1920, 1080), outside);
+        assert_eq!(region(0, u32::MAX - 1, 640, 360).check_on_monitor(1920, 1080), outside);
+    }
+
+    #[test]
+    fn region_start_rejects_an_odd_or_empty_size() {
+        let bad_size = Err("The region width and height must be even numbers of 2 or more".to_string());
+        for (width, height) in [(641, 360), (640, 359), (0, 360), (640, 0), (1, 1)] {
+            assert_eq!(
+                region(0, 0, width, height).check_on_monitor(1920, 1080),
+                bad_size,
+                "{width}x{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn region_is_read_back_only_while_the_whole_rectangle_fits_the_frame() {
+        let selected = Some(region(100, 50, 640, 360));
+        assert_eq!(readback_size(selected, 740, 410), Ok((640, 360)));
+        assert_eq!(readback_size(selected, 1920, 1080), Ok((640, 360)));
+        let no_longer_fits = Err(
+            "The screen resolution changed and the region no longer fits on the screen, so the recording ended"
+                .to_string(),
+        );
+        assert_eq!(readback_size(selected, 739, 410), no_longer_fits);
+        assert_eq!(readback_size(selected, 740, 409), no_longer_fits);
+        assert_eq!(readback_size(None, 1920, 1080), Ok((1920, 1080)));
+    }
+
+    #[test]
+    fn region_target_size_is_the_rectangle_without_looking_up_the_monitor() {
+        // Even for a monitor index that does not exist, return the region dimensions as they are.
+        let target = CaptureTarget::Region {
+            monitor_index: 99,
+            x: 100,
+            y: 50,
+            width: 640,
+            height: 360,
+        };
+        assert_eq!(target_dimensions(Some(&target)), Some((640, 360)));
+    }
+
+    #[test]
+    fn hotkey_records_the_primary_monitor_until_the_gui_chooses_a_target() {
+        let state = RecordingState::default();
+        assert!(matches!(
+            state.hotkey_target().start_target(),
+            Ok(StartTarget::PrimaryMonitor)
+        ));
+
+        let window = CaptureTarget::Window { hwnd: 42 };
+        state.set_hotkey_target(Some(window.clone()));
+        assert!(matches!(
+            state.hotkey_target().start_target(),
+            Ok(StartTarget::Selected(target)) if target == window
+        ));
+
+        state.set_hotkey_target(None);
+        assert_eq!(
+            state.hotkey_target().start_target().err().as_deref(),
+            Some("No region is selected. Select a region before recording")
+        );
+
+        state.set_hotkey_target(Some(window.clone()));
+        assert!(matches!(
+            state.hotkey_target().start_target(),
+            Ok(StartTarget::Selected(target)) if target == window
+        ));
     }
 }

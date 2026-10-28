@@ -1,14 +1,21 @@
 # pixelspool
 
-A screen and app recorder for Windows. Select a monitor or an app window,
+A screen and app recorder for Windows. Select a monitor, an app window, or a
+rectangular region of the screen,
 and it records with GPU hardware encoding (H.264 / HEVC → MP4) or lossless compression
 (Ut Video, RGB, no quality loss → MKV).
 Built with Tauri 2 + SvelteKit + Rust.
 
 ## Usage
 
-1. Launch the app and choose the recording target (Monitor / Window).
+1. Launch the app and choose the recording target (Monitor / Window / Region).
    The "Refresh window list" button gets the window list again.
+   - **Region**: choose a monitor and press "Select region", and the screen of that monitor
+     dims. Drag to draw a region, drag inside it to move it, and use the corner and edge
+     handles to resize it (arrow keys move it by 1px, with Shift by 10px, and
+     Ctrl+arrow keys extend or shrink the right and bottom edges). "Confirm" or Enter confirms,
+     Esc cancels. The region width and height are made even (in physical pixels).
+     The selected region is kept until the app exits.
 2. If needed, change settings in "Settings" (changes are saved immediately and kept after a restart):
    - **Codec**: H.264 (MP4) / HEVC (MP4) / Lossless (MKV)
    - **Quality preset** (H.264/HEVC only): Low / Standard / High
@@ -272,10 +279,14 @@ If Edge is not in its standard location, set `EDGE_PATH` to the path of its exec
   of a recording may have silent audio (the sync between video and audio itself is preserved).
 - **Resizing the recording target**: if the target window is resized during a lossless recording,
   the recording ends normally at that point and what was recorded until then is saved.
+- **Region recording**: the yellow border is shown around the whole monitor, not the region.
+  If the monitor resolution changes during recording, a lossless recording ends normally at that point.
+  H.264 / HEVC ends with an error when the region no longer fits on the screen. Select the region within one
+  monitor (a region spanning multiple monitors cannot be selected).
 - **Hotkey conflicts**: if Ctrl+Shift+F9 is used by another app,
   pxlspool launches without the hotkey (the record button still works).
-- Recovering recording files after a crash, pause/resume, rectangular region selection, and
-  microphone recording are not supported.
+- Recovering recording files after a crash, pause/resume, and microphone recording are
+  not supported.
 
 ## Distribution notes
 

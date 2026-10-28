@@ -29,6 +29,14 @@ pub enum Preset {
 pub enum CaptureTarget {
     Monitor { monitor_index: usize },
     Window { hwnd: usize },
+    // Physical-pixel rectangle, origin at the monitor's top-left. Width and height are even, 2 or more.
+    Region {
+        monitor_index: usize,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
 }
 
 // Each connection exchanges one line of this request (JSON) and one line of response (JSON).
@@ -143,5 +151,19 @@ mod tests {
         let monitor: CaptureTarget =
             serde_json::from_str(r#"{"kind":"monitor","monitor_index":1}"#).unwrap();
         assert_eq!(monitor, CaptureTarget::Monitor { monitor_index: 1 });
+
+        let line = r#"{"kind":"region","monitor_index":1,"x":100,"y":50,"width":640,"height":360}"#;
+        let region: CaptureTarget = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            region,
+            CaptureTarget::Region {
+                monitor_index: 1,
+                x: 100,
+                y: 50,
+                width: 640,
+                height: 360,
+            }
+        );
+        assert_eq!(serde_json::to_string(&region).unwrap(), line);
     }
 }

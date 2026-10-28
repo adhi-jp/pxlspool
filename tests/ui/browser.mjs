@@ -1,5 +1,6 @@
 import { mount, unmount, tick } from "svelte";
 import Page from "../../src/routes/+page.svelte";
+import RegionPage from "../../src/routes/region/+page.svelte";
 import { mock, reset, idle } from "./tauri.mjs";
 
 // Control the page's real interval callbacks without waiting for wall-clock polls.
@@ -26,14 +27,20 @@ const poll = async () => {
   timer.callback();
   await settle();
 };
+const argsOf = (command) => mock.invocations.filter((c) => c.command === command).map((c) => c.args);
+const same = (a, b) => JSON.stringify(a, Object.keys(a ?? {}).sort()) === JSON.stringify(b, Object.keys(b ?? {}).sort());
+const pixelRatio = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
 let component;
 const results = [];
-async function test(name, run) {
+async function test(name, run, {
+  view = Page, setup, ready = () => find(".record-button")?.disabled === false,
+} = {}) {
   try {
     reset();
-    component = mount(Page, { target: find("#app") });
+    setup?.();
+    component = mount(view, { target: find("#app") });
     await settle();
-    assert(find(".record-button")?.disabled === false, "Initialization did not finish");
+    assert(ready(), "Initialization did not finish");
     await run();
     results.push({ name, ok: true });
   } catch (error) {
@@ -44,6 +51,9 @@ async function test(name, run) {
     await settle();
     if (timers.size) results.push({ name: `${name}: timer cleanup`, ok: false, error: "Intervals survived unmount" });
     timers.clear();
+    if (pixelRatio) Object.defineProperty(window, "devicePixelRatio", pixelRatio);
+    else delete window.devicePixelRatio;
+    if (location.search) history.replaceState(null, "", location.pathname);
   }
 }
 
@@ -149,6 +159,394 @@ await test("failed settings save restores saved value and focus", async () => {
   assert(checkbox.checked && !find("fieldset.settings").disabled, "Failed save did not restore saved setting");
   assert(find('[role="alert"]')?.textContent === "Save failed", "Settings failure missing");
   assert(document.activeElement === checkbox, "Failed save lost control focus");
+});
+
+const modeRadio = (mode) => find(`input[name="capture-mode"][value="${mode}"]`);
+const regionButton = () => find(".region-button");
+const regionSummary = () => find("#region-summary")?.textContent.trim();
+const hotkeyTarget = () => argsOf("set_hotkey_target").at(-1)?.target;
+const firstRegion = { monitor_index: 1, x: 100, y: 200, width: 1280, height: 720 };
+const twoMonitors = () => mock.handlers.set("list_monitors", () => [
+  { index: 1, name: "Monitor 1", width: 1920, height: 1080 },
+  { index: 2, name: "Monitor 2", width: 2560, height: 1440 },
+]);
+
+await test("region mode records only the selected region", async () => {
+  await click(modeRadio("region"));
+  assert(regionButton()?.textContent.trim() === "Select region", "Region button missing");
+  assert(regionSummary() === "No region selected", "Summary shown without a region");
+  assert(find(".record-button").disabled, "Recording enabled without a region");
+  assert(hotkeyTarget() === null, "Hotkey kept a target without a region");
+  const first = deferred();
+  mock.handlers.set("select_region", () => first.promise);
+  await click(regionButton());
+  assert(same(argsOf("select_region")[0], { monitorIndex: 1 }), "Selection did not name the chosen display");
+  first.resolve(firstRegion);
+  await settle();
+  const target = { kind: "region", ...firstRegion };
+  assert(regionSummary() === "1280 × 720 · Position 100, 200", `Wrong summary: ${regionSummary()}`);
+  assert(regionButton().textContent.trim() === "Reselect", "Button did not offer reselection");
+  assert(!find(".record-button").disabled, "Recording disabled with a region");
+  assert(same(hotkeyTarget(), target), "Hotkey target is not the region");
+  assert(document.activeElement === regionButton(), "Focus did not return after selection");
+
+  const again = deferred();
+  mock.handlers.set("select_region", () => again.promise);
+  await click(regionButton());
+  assert(find(".record-button").disabled, "Recording enabled while selecting");
+  again.resolve(null);
+  await settle();
+  assert(regionSummary() === "1280 × 720 · Position 100, 200", "Cancelled selection dropped the region");
+  assert(!find(".record-button").disabled, "Recording disabled after cancelled selection");
+  assert(document.activeElement === regionButton(), "Focus did not return after cancel");
+  await click(find(".record-button"));
+  assert(same(argsOf("start_recording")[0]?.target, target), "Recording did not use the region");
+});
+
+await test("region selection failure shows the error and returns focus", async () => {
+  await click(modeRadio("region"));
+  mock.handlers.set("select_region", () => Promise.reject("Could not select the region"));
+  await click(regionButton());
+  assert(find('[role="alert"]')?.textContent === "Could not select the region", "Selection failure missing");
+  assert(regionButton().textContent.trim() === "Select region", "Failure produced a region");
+  assert(document.activeElement === regionButton(), "Focus did not return after failure");
+});
+
+await test("switching display hides the selected region", async () => {
+  await click(modeRadio("region"));
+  mock.handlers.set("select_region", () => firstRegion);
+  await click(regionButton());
+  assert(regionButton().textContent.trim() === "Reselect", "Region not selected");
+  const select = find("#monitor");
+  select.selectedIndex = 1;
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  assert(regionSummary() === "No region selected", "Region of another display still shown");
+  assert(regionButton().textContent.trim() === "Select region", "Button kept reselection label");
+  assert(find(".record-button").disabled, "Recording enabled with another display's region");
+  assert(hotkeyTarget() === null, "Hotkey kept another display's region");
+}, { setup: twoMonitors });
+
+await test("window mode without a window restores the hotkey target cleared by region mode", async () => {
+  const monitor = { kind: "monitor", monitor_index: 1 };
+  assert(same(hotkeyTarget(), monitor), "Monitor mode did not send its target");
+  await click(modeRadio("region"));
+  assert(hotkeyTarget() === null, "Region mode kept a hotkey target");
+  await click(modeRadio("window"));
+  assert(same(hotkeyTarget(), monitor), `Hotkey target not restored: ${JSON.stringify(hotkeyTarget())}`);
+}, { setup: () => mock.handlers.set("list_windows", () => []) });
+
+await test("empty window mode after clearing a region restores the preceding monitor target", async () => {
+  const monitor = { kind: "monitor", monitor_index: 1 };
+  assert(same(hotkeyTarget(), monitor), "Initial monitor target missing");
+  await click(modeRadio("region"));
+  mock.handlers.set("select_region", () => firstRegion);
+  await click(regionButton());
+  assert(same(hotkeyTarget(), { kind: "region", ...firstRegion }), "Selected region was not published");
+  const select = find("#monitor");
+  select.selectedIndex = 1;
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  assert(regionSummary() === "No region selected" && hotkeyTarget() === null, "Display switch did not clear the region target");
+  const afterClear = argsOf("set_hotkey_target").length;
+  await click(modeRadio("window"));
+  assert(find(".record-button").disabled, "Window mode unexpectedly has a selected window");
+  assert(same(hotkeyTarget(), monitor), "Empty window mode did not restore the preceding monitor");
+  assert(argsOf("set_hotkey_target").slice(afterClear).every(({ target }) => same(target, monitor)), "A hidden region was restored as the hotkey target");
+}, { setup: () => {
+  twoMonitors();
+  mock.handlers.set("list_windows", () => []);
+} });
+
+await test("monitor mode without a monitor sends no hotkey target", async () => {
+  assert(!mock.calls.includes("set_hotkey_target"), "Monitor mode sent a hotkey target without a monitor");
+  await click(modeRadio("region"));
+  assert(regionButton().disabled, "Region selection enabled without a display");
+  assert(hotkeyTarget() === null, "Region mode kept a hotkey target");
+}, {
+  setup: () => mock.handlers.set("list_monitors", () => []),
+  ready: () => find(".record-button")?.textContent.includes("Start recording"),
+});
+
+const surface = () => find(".overlay");
+const toolbarButton = (label) => [...document.querySelectorAll(".toolbar button")].find((b) => b.textContent.trim() === label);
+const finishes = () => argsOf("finish_region_select").map((args) => args.region);
+const pointer = (target, type, x, y) => target.dispatchEvent(new PointerEvent(type, {
+  bubbles: true, cancelable: true, composed: true, pointerId: 1, pointerType: "mouse", isPrimary: true,
+  button: type === "pointermove" ? -1 : 0, buttons: type === "pointerup" ? 0 : 1, clientX: x, clientY: y,
+}));
+// Press on whatever a real pointer would hit, then move and release on the capturing overlay.
+async function drag([x0, y0], [x1, y1]) {
+  const target = document.elementFromPoint(x0, y0);
+  pointer(target, "pointerdown", x0, y0);
+  await settle();
+  pointer(surface(), "pointermove", (x0 + x1) / 2, (y0 + y1) / 2);
+  pointer(surface(), "pointermove", x1, y1);
+  pointer(surface(), "pointerup", x1, y1);
+  await settle();
+  return target;
+}
+async function pressOn(target, key, modifiers = {}) {
+  target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...modifiers }));
+  await settle();
+}
+const press = (key, modifiers) => pressOn(document.activeElement, key, modifiers);
+// The drawn rectangle (converted back to physical pixels) and the badge must both match.
+function assertSelection(expected, label) {
+  const rect = find(".selection")?.getBoundingClientRect();
+  assert(rect, `${label}: no selection drawn`);
+  const drawn = [rect.left, rect.top, rect.width, rect.height].map((v) => v * window.devicePixelRatio);
+  const wanted = [expected.x, expected.y, expected.width, expected.height];
+  assert(drawn.every((v, i) => Math.abs(v - wanted[i]) < 0.1), `${label}: drawn ${drawn} expected ${wanted}`);
+  const badge = find(".badge")?.textContent.trim();
+  assert(badge === `${expected.width} × ${expected.height}`, `${label}: badge ${badge}`);
+}
+// query is the overlay URL's search string, which the app uses to pass the display's physical size.
+const overlayTest = (name, run, ratio = 1, query = () => "") => test(name, run, {
+  view: RegionPage,
+  setup: () => {
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, get: () => ratio });
+    const search = query();
+    if (search) history.replaceState(null, "", `${location.pathname}?${search}`);
+  },
+  ready: () => document.activeElement === surface() && innerWidth >= 600 && innerHeight >= 450,
+});
+// Confirm with Enter and return the single payload sent.
+async function confirmed() {
+  await press("Enter");
+  const sent = finishes();
+  assert(sent.length === 1 && sent[0], `Wrong confirmations: ${JSON.stringify(sent)}`);
+  return sent[0];
+}
+function assertEvenWithin(region, maxX, maxY, label) {
+  const { x, y, width, height } = region;
+  assert(width % 2 === 0 && height % 2 === 0, `${label}: odd size ${width} × ${height}`);
+  assert(width >= 2 && height >= 2, `${label}: empty size ${width} × ${height}`);
+  assert(x >= 0 && y >= 0 && x + width <= maxX && y + height <= maxY, `${label}: ${JSON.stringify(region)} outside ${maxX} × ${maxY}`);
+}
+
+await overlayTest("region drag selects even physical pixels at 150% scale", async () => {
+  const maxX = Math.round(innerWidth * 1.5);
+  const maxY = Math.round(innerHeight * 1.5);
+  // Dragging past the edge clamps to the display: (400, 300) is physical (600, 450).
+  await drag([400, 300], [innerWidth + 40, innerHeight + 40]);
+  const toEdge = { x: 600, y: 450, width: Math.floor((maxX - 600) / 2) * 2, height: Math.floor((maxY - 450) / 2) * 2 };
+  assertSelection(toEdge, "past edge");
+  // Start (101, 51) is physical (152, 77).
+  // End (300.9, 201.7) is physical (451, 303): odd 299 × 226 floors to 298 × 226.
+  await drag([101, 51], [300.9, 201.7]);
+  const expected = { x: 152, y: 77, width: 298, height: 226 };
+  assertSelection(expected, "drag");
+  await press("Enter");
+  assert(finishes().length === 1 && same(finishes()[0], expected), `Wrong payload: ${JSON.stringify(finishes())}`);
+}, 1.5);
+
+// The passed size is 3 and 5 physical pixels smaller than innerWidth/innerHeight × 1.5 would give.
+const passedWidth = () => Math.round(innerWidth * 1.5) - 3;
+const passedHeight = () => Math.round(innerHeight * 1.5) - 5;
+await overlayTest("region bounds use the passed physical display size at 150% scale", async () => {
+  // (400, 300) is physical (600, 450); the far corner clamps to the passed size, not the CSS size.
+  await drag([400, 300], [innerWidth + 40, innerHeight + 40]);
+  const region = await confirmed();
+  const [maxX, maxY] = [passedWidth(), passedHeight()];
+  assertEvenWithin(region, maxX, maxY, "edge");
+  const expected = { x: 600, y: 450, width: Math.floor((maxX - 600) / 2) * 2, height: Math.floor((maxY - 450) / 2) * 2 };
+  assert(same(region, expected), `Wrong payload: ${JSON.stringify(region)} expected ${JSON.stringify(expected)}`);
+}, 1.5, () => `width=${passedWidth()}&height=${passedHeight()}`);
+
+await overlayTest("region handle drag and keyboard growth stay even within the display at 150% scale", async () => {
+  const maxX = Math.round(innerWidth * 1.5);
+  const maxY = Math.round(innerHeight * 1.5);
+  // Physical (150, 150) to (450, 360): 300 × 210.
+  await drag([100, 100], [300, 240]);
+  assertSelection({ x: 150, y: 150, width: 300, height: 210 }, "drawn");
+  // Move the south-east handle by an odd physical delta (+31, +21): 331 × 231 floors to 330 × 230.
+  const se = find('[data-handle="se"]').getBoundingClientRect();
+  const [hx, hy] = [se.left + se.width / 2, se.top + se.height / 2];
+  const [px, py] = [Math.round(hx * 1.5), Math.round(hy * 1.5)];
+  await drag([hx, hy], [(px + 31) / 1.5, (py + 21) / 1.5]);
+  assertSelection({ x: 150, y: 150, width: 330, height: 230 }, "handle");
+  // Move against the bottom-right edge, then left to an odd x within 20 pixels of the edge.
+  const box = find(".selection").getBoundingClientRect();
+  await drag([box.left + box.width / 2, box.top + box.height / 2], [innerWidth + 500, innerHeight + 500]);
+  await press("ArrowLeft", { shiftKey: true });
+  let x = maxX - 330 - 10;
+  if (x % 2 === 0) {
+    await press("ArrowLeft");
+    x -= 1;
+  }
+  assert(x % 2 === 1, `Start x ${x} is not odd`);
+  await press("ArrowRight", { ctrlKey: true, shiftKey: true });
+  const region = await confirmed();
+  assertEvenWithin(region, maxX, maxY, "Ctrl+Shift+Arrow");
+  const expected = { x, y: maxY - 230, width: Math.floor((maxX - x) / 2) * 2, height: 230 };
+  assert(expected.width > 330, "Keyboard growth did not grow the box");
+  assert(same(region, expected), `Wrong payload: ${JSON.stringify(region)} expected ${JSON.stringify(expected)}`);
+}, 1.5);
+
+for (const handle of ["nw", "n", "ne", "e", "se", "s", "sw", "w"]) {
+  await overlayTest(`region handle ${handle} resizes only its edges`, async () => {
+    await drag([100, 100], [300, 240]);
+    const box = find(`[data-handle="${handle}"]`).getBoundingClientRect();
+    const [x, y] = [box.left + box.width / 2, box.top + box.height / 2];
+    const target = await drag([x, y], [x - 20, y + 30]);
+    assert(target.dataset.handle === handle, `Pointer hit ${target.className}, not the handle`);
+    const left = handle.includes("w") ? 80 : 100;
+    const right = handle.includes("e") ? 280 : 300;
+    const top = handle.includes("n") ? 130 : 100;
+    const bottom = handle.includes("s") ? 270 : 240;
+    assertSelection({ x: left, y: top, width: right - left, height: bottom - top }, handle);
+  });
+}
+
+await overlayTest("region drag inside moves and drag outside redraws, within the display", async () => {
+  await drag([100, 100], [300, 240]);
+  const target = await drag([200, 170], [250, 130]);
+  assert(target === find(".selection"), "Pointer did not hit the selection");
+  assertSelection({ x: 150, y: 60, width: 200, height: 140 }, "move");
+  await drag([250, 130], [-500, -500]);
+  assertSelection({ x: 0, y: 0, width: 200, height: 140 }, "move past top left");
+  await drag([100, 70], [innerWidth + 500, innerHeight + 500]);
+  assertSelection({ x: innerWidth - 200, y: innerHeight - 140, width: 200, height: 140 }, "move past bottom right");
+  const se = find('[data-handle="se"]').getBoundingClientRect();
+  await drag([se.left + 1, se.top + 1], [innerWidth + 50, innerHeight + 50]);
+  assertSelection({ x: innerWidth - 200, y: innerHeight - 140, width: 200, height: 140 }, "resize past edge");
+  await drag([100, 100], [300, 240]);
+  const outside = await drag([500, 400], [450, 350]);
+  assert(!outside.closest(".selection, .toolbar"), "Redraw started on the selection");
+  assertSelection({ x: 450, y: 350, width: 50, height: 50 }, "redraw");
+});
+
+await overlayTest("region keyboard moves, resizes and confirms once", async () => {
+  await drag([100, 100], [300, 240]);
+  await press("ArrowRight");
+  assertSelection({ x: 101, y: 100, width: 200, height: 140 }, "Arrow");
+  await press("ArrowDown", { shiftKey: true });
+  assertSelection({ x: 101, y: 110, width: 200, height: 140 }, "Shift+Arrow");
+  await press("ArrowRight", { ctrlKey: true });
+  assertSelection({ x: 101, y: 110, width: 202, height: 140 }, "Ctrl+Arrow");
+  await press("ArrowDown", { ctrlKey: true, shiftKey: true });
+  assertSelection({ x: 101, y: 110, width: 202, height: 160 }, "Shift+Ctrl+Arrow");
+  await press("ArrowLeft", { ctrlKey: true, shiftKey: true });
+  assertSelection({ x: 101, y: 110, width: 182, height: 160 }, "Shift+Ctrl+Arrow shrink");
+  await press("Enter");
+  await click(toolbarButton("Confirm"));
+  await press("Enter");
+  const expected = { x: 101, y: 110, width: 182, height: 160 };
+  assert(finishes().length === 1 && same(finishes()[0], expected), `Wrong confirmations: ${JSON.stringify(finishes())}`);
+});
+
+for (const modifiers of [{}, { shiftKey: true }, { ctrlKey: true }, { ctrlKey: true, shiftKey: true }]) {
+  const keys = [modifiers.ctrlKey && "Ctrl", modifiers.shiftKey && "Shift", "ArrowRight"].filter(Boolean).join("+");
+  await overlayTest(`region first ${keys} without a selection creates a centered half-size selection`, async () => {
+    const width = Math.max(2, Math.floor(innerWidth / 2 / 2) * 2);
+    const height = Math.max(2, Math.floor(innerHeight / 2 / 2) * 2);
+    const centered = { x: Math.floor((innerWidth - width) / 2), y: Math.floor((innerHeight - height) / 2), width, height };
+    await press("ArrowRight", modifiers);
+    assertSelection(centered, "created");
+    await press("ArrowRight", modifiers);
+    const moved = modifiers.ctrlKey
+      ? { ...centered, width: width + (modifiers.shiftKey ? 20 : 2) }
+      : { ...centered, x: centered.x + (modifiers.shiftKey ? 10 : 1) };
+    assertSelection(moved, "second press");
+    assert(finishes().length === 0, "Arrow keys sent a result");
+  });
+}
+
+await overlayTest("region keyboard edits expose physical position and size with instructions", async () => {
+  const status = find('.overlay [role="status"]');
+  assert(status?.getAttribute("aria-live") === "polite" && status.getAttribute("aria-atomic") === "true", "Selection status is not announced as a complete result");
+  assert(status.textContent.includes("No region selected"), "Initial status does not explain the missing selection");
+  const hint = find(`#${surface().getAttribute("aria-describedby")}`)?.textContent;
+  for (const instruction of ["arrow keys", "create", "Arrows to move", "Ctrl+arrows to resize", "Shift", "Enter", "Esc"]) {
+    assert(hint?.includes(instruction), `Missing keyboard instruction: ${instruction}`);
+  }
+  const maxX = Math.round(innerWidth * 1.5);
+  const maxY = Math.round(innerHeight * 1.5);
+  const width = Math.floor(maxX / 2 / 2) * 2;
+  const height = Math.floor(maxY / 2 / 2) * 2;
+  const expected = { x: Math.floor((maxX - width) / 2), y: Math.floor((maxY - height) / 2), width, height };
+  const assertFeedback = (label) => {
+    assertSelection(expected, label);
+    assert(status.textContent.includes(`X ${expected.x}, Y ${expected.y}`), `${label}: missing physical position`);
+    assert(status.textContent.includes(`Width ${expected.width}, height ${expected.height} physical pixels`), `${label}: missing physical size`);
+  };
+  await press("ArrowRight");
+  assertFeedback("created");
+  await press("ArrowRight");
+  expected.x += 1;
+  assertFeedback("moved");
+  await press("ArrowDown", { ctrlKey: true, shiftKey: true });
+  expected.height += 20;
+  assertFeedback("resized");
+  assert(same(await confirmed(), expected), "Accessible feedback changed the confirmed geometry");
+}, 1.5);
+
+await overlayTest("region pointer edits announce at drag end rather than on each move", async () => {
+  const status = find('.overlay [role="status"]');
+  const before = status.textContent;
+  pointer(document.elementFromPoint(100, 100), "pointerdown", 100, 100);
+  pointer(surface(), "pointermove", 200, 180);
+  await settle();
+  assertSelection({ x: 100, y: 100, width: 100, height: 80 }, "during drag");
+  assert(status.textContent === before, "Pointer movement announced an intermediate selection");
+  pointer(surface(), "pointermove", 300, 240);
+  await settle();
+  assert(status.textContent === before, "Further pointer movement announced an intermediate selection");
+  pointer(surface(), "pointerup", 300, 240);
+  await settle();
+  assert(status.textContent.includes("X 100, Y 100") && status.textContent.includes("Width 200, height 140 physical pixels"), "Drag completion did not announce the selection");
+  assert(same(await confirmed(), { x: 100, y: 100, width: 200, height: 140 }), "Drag-end feedback changed the confirmed geometry");
+});
+
+await overlayTest("region Enter on the confirm button is left to its click", async () => {
+  await drag([100, 100], [300, 240]);
+  toolbarButton("Confirm").focus();
+  await press("Enter");
+  assert(finishes().length === 0, `Enter keydown on the button sent: ${JSON.stringify(finishes())}`);
+  await click(toolbarButton("Confirm"));
+  const expected = { x: 100, y: 100, width: 200, height: 140 };
+  assert(finishes().length === 1 && same(finishes()[0], expected), `Wrong confirmations: ${JSON.stringify(finishes())}`);
+});
+
+await overlayTest("region Escape cancels", async () => {
+  await drag([100, 100], [300, 240]);
+  await press("Escape");
+  assert(finishes().length === 1 && finishes()[0] === null, "Escape did not cancel");
+});
+
+await overlayTest("region Escape on the page body cancels before the overlay has focus", async () => {
+  surface().blur();
+  assert(document.activeElement === document.body, "Overlay kept focus");
+  await pressOn(document.body, "Escape");
+  assert(finishes().length === 1 && finishes()[0] === null, `Escape did not cancel: ${JSON.stringify(finishes())}`);
+});
+
+await overlayTest("region Enter on the page body confirms the selection", async () => {
+  await drag([100, 100], [300, 240]);
+  surface().blur();
+  assert(document.activeElement === document.body, "Overlay kept focus");
+  await pressOn(document.body, "Enter");
+  const expected = { x: 100, y: 100, width: 200, height: 140 };
+  assert(finishes().length === 1 && same(finishes()[0], expected), `Wrong confirmations: ${JSON.stringify(finishes())}`);
+});
+
+await overlayTest("region cancel button cancels once", async () => {
+  await click(toolbarButton("Cancel"));
+  await press("Escape");
+  assert(finishes().length === 1 && finishes()[0] === null, "Cancel button did not cancel once");
+});
+
+await overlayTest("region confirm is disabled without a selection; controls are named", async () => {
+  assert(toolbarButton("Confirm")?.disabled, "Confirm enabled without a selection");
+  await press("Enter");
+  assert(finishes().length === 0, "Enter confirmed without a selection");
+  for (const button of document.querySelectorAll(".overlay button")) {
+    assert((button.getAttribute("aria-label") || button.textContent).trim(), "Button without a name");
+  }
+  assert(surface().getAttribute("aria-label"), "Overlay without a name");
+  await drag([100, 100], [300, 240]);
+  assert(!toolbarButton("Confirm").disabled, "Confirm disabled with a selection");
 });
 
 await fetch("/ui-result", { method: "POST", body: JSON.stringify(results) });
