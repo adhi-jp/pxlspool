@@ -236,13 +236,13 @@ struct RecordingFlags {
 // Video end time of an H.264/HEVC recording. Uses whichever of the stop operation and the target ending is latched first.
 type EndBoundary = Arc<OnceLock<Instant>>;
 
-// WGC delivers frames only when the screen changes. windows-capture sends video samples
-// with no length, and the Media Foundation conversion path treats each sample as lasting for the gap
-// since the previous sample and drops later samples that fall in that range (measured on an AMD encoder).
-// With a long still period, the motion that followed it and the still span before a stop were lost, and several GB queued for encoding.
-// So if nothing is sent for 250 ms (checked every 100 ms), re-send the previous frame, which limits this range
-// to about 0.25–0.35 s instead of the whole still period, keeping the still period and preventing the backlog. Remaining effects:
-// up to about 0.3 s of motion right after resuming is lost, and a video that ends while still can run about 0.3 s past the stop.
+// WGC delivers frames only when the screen changes. The fix in the vendored
+// windows-capture (src-tauri/vendor/windows-capture) gives each video sample a one-frame length,
+// so a later sample is never hidden inside the range of an earlier sample and dropped.
+// Even so, if no new sample arrives while the screen is still, Media Foundation, when the next sample
+// arrives, encodes the whole gap in one batch, memory grows temporarily in proportion to the still
+// period, and a stop made while still is delayed too (measured on an AMD encoder). So if nothing is
+// sent for 250 ms (checked every 100 ms), re-send the previous frame to keep the encoder from lagging.
 const KEEP_ALIVE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const KEEP_ALIVE_AFTER: Duration = Duration::from_millis(250);
 // Number of VideoEncoder time units (100 ns) per second.
@@ -302,7 +302,7 @@ impl RepeatState {
         Some(synthetic_timestamp(&timeline, now))
     }
 
-    // Time of the last copy placed in the end slot. Not sent if a sent frame is at or past that slot.
+    // Time of the last copy carrying the video to the end. Not sent if a sent frame is at or past that slot.
     fn final_timestamp(self, end: Instant, fps: u32) -> Option<i64> {
         let timeline = self.timeline()?;
         let candidate = final_frame_timestamp(&timeline, end, fps)?;
@@ -320,8 +320,7 @@ fn synthetic_timestamp(timeline: &LossyTimeline, now: Instant) -> i64 {
 }
 
 // Time of the last frame slot that starts before the end (end). Slot k is k/fps seconds from the first frame.
-// This copy carries the video to the end only when the last thing sent is not a keep-alive frame.
-// On the measured path, a copy inside the range the last keep-alive frame is taken to last does not extend the video.
+// Each sample lasts one frame, so a copy placed in this slot carries the video to the end.
 fn final_frame_timestamp(timeline: &LossyTimeline, end: Instant, fps: u32) -> Option<i64> {
     let fps = u128::from(fps);
     if fps == 0 {
@@ -631,7 +630,7 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
         self.closed = true;
-        // Latch the close time as the video end. The time of a later stop does not overwrite it.
+        // The video runs up to the time of the close. The time of a later stop does not overwrite it.
         let _ = self.end_boundary.set(Instant::now());
         Ok(())
     }
@@ -1870,7 +1869,7 @@ fn stop_lossy_session(
             .err()
             .map(|error| format!("Failed to stop the audio capture: {error}"))
     });
-    // Send the final copy to the end slot, then close the MP4.
+    // Send the last frame up to the end, then close the MP4.
     let outcome = callback_finalizer();
 
     let mut errors = Vec::new();

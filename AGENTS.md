@@ -91,6 +91,20 @@ to a different build. When packaging for distribution, bundle ffmpeg's
 LGPL license text and a pointer to its source (the BtbN release page
 links it).
 
+## Vendored dependency: windows-capture
+
+`windows-capture` 2.0.1 is vendored at `src-tauri/vendor/windows-capture`
+and routed by `[patch.crates-io]` in `src-tauri/Cargo.toml`. The only
+change is in `src/encoder.rs`, marked `// pixelspool patch:`: it gives every
+video `MediaStreamSample` a one-frame duration, because Media Foundation
+otherwise infers a sample's duration from the gap before it and drops later
+samples that fall inside that span. To update windows-capture, copy the new
+release's `Cargo.toml`, `LICENCE`, `README.md`, `src/` and `examples/` into
+the vendor directory, re-apply the marked patch, keep `LICENCE`, and
+re-verify MP4 recordings (pauses and steady motion). While the patch entry
+exists, do not run `cargo update -p windows-capture` expecting it to pick up
+a registry version.
+
 ## Repository conventions
 
 - `docs/` is intentionally untracked (kept out of git).
