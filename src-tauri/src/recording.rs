@@ -2090,10 +2090,10 @@ mod tests {
     #[test]
     fn bgra_packing_keeps_channels_and_skips_row_padding_in_both_orders() {
         let packed: Vec<u8> = (1..=36).collect();
-        let reversed: Vec<u8> = packed.chunks_exact(12).rev().flatten().copied().collect();
+        let reversed: Vec<u8> = packed.as_chunks::<12>().0.iter().rev().flatten().copied().collect();
         for pitch in [12, 16] {
             let mut source = Vec::new();
-            for row in packed.chunks_exact(12) {
+            for row in packed.as_chunks::<12>().0 {
                 source.extend_from_slice(row);
                 source.extend(std::iter::repeat_n(0xee, pitch - 12));
             }
@@ -2112,7 +2112,7 @@ mod tests {
         for bottom_up in [false, true] {
             let mut expected: Vec<u8> = rows.concat();
             if bottom_up {
-                expected = expected.chunks_exact(8).rev().flatten().copied().collect();
+                expected = expected.as_chunks::<8>().0.iter().rev().flatten().copied().collect();
             }
             let mut output = vec![0xff; 32];
             pack_bgra_rows(&source, 12, (3, 3), (2, 4), bottom_up, &mut output).unwrap();
@@ -2122,7 +2122,7 @@ mod tests {
             let narrow: Vec<u8> = (1..=32).collect();
             let mut expected = [&narrow[0..8], &[0; 4], &narrow[8..16], &[0; 4]].concat();
             if bottom_up {
-                expected = expected.chunks_exact(12).rev().flatten().copied().collect();
+                expected = expected.as_chunks::<12>().0.iter().rev().flatten().copied().collect();
             }
             output.resize(24, 0xff);
             pack_bgra_rows(&narrow, 8, (2, 4), (3, 2), bottom_up, &mut output).unwrap();
