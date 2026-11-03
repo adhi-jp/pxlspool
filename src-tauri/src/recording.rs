@@ -2,7 +2,9 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::audio::{
@@ -224,10 +226,169 @@ struct RecordingFlags {
     output_path: PathBuf,
     region: Option<CaptureRegion>,
     first_frame: FirstFrameSignal,
+    end_boundary: EndBoundary,
     with_audio: bool,
     codec: Codec,
     fps: u32,
     bitrate: u32,
+}
+
+// Video end time of an H.264/HEVC recording. Uses whichever of the stop operation and the target ending is latched first.
+type EndBoundary = Arc<OnceLock<Instant>>;
+
+// WGC delivers frames only when the screen changes. windows-capture sends video samples
+// with no length, and the Media Foundation conversion path treats each sample as lasting for the gap
+// since the previous sample and drops later samples that fall in that range (measured on an AMD encoder).
+// With a long still period, the motion that followed it and the still span before a stop were lost, and several GB queued for encoding.
+// So if nothing is sent for 250 ms (checked every 100 ms), re-send the previous frame, which limits this range
+// to about 0.25–0.35 s instead of the whole still period, keeping the still period and preventing the backlog. Remaining effects:
+// up to about 0.3 s of motion right after resuming is lost, and a video that ends while still can run about 0.3 s past the stop.
+const KEEP_ALIVE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const KEEP_ALIVE_AFTER: Duration = Duration::from_millis(250);
+// Number of VideoEncoder time units (100 ns) per second.
+const TICKS_PER_SECOND: u128 = 10_000_000;
+
+// Times of the sent video frames, created when the first real frame is sent. Times are in the
+// same 100 ns units as the frame capture time, and keep-alive frame times use the same base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LossyTimeline {
+    first_capture_ts: i64,
+    // Time the callback of the first frame was entered. Same as the audio base time.
+    first_callback_at: Instant,
+    last_submitted_ts: i64,
+    last_submitted_at: Instant,
+}
+
+impl LossyTimeline {
+    fn start(first_capture_ts: i64, first_callback_at: Instant, submitted_at: Instant) -> Self {
+        Self {
+            first_capture_ts,
+            first_callback_at,
+            last_submitted_ts: first_capture_ts,
+            last_submitted_at: submitted_at,
+        }
+    }
+
+    fn record_submission(&mut self, timestamp: i64, submitted_at: Instant) {
+        self.last_submitted_ts = timestamp;
+        self.last_submitted_at = submitted_at;
+    }
+}
+
+// A copy of the handler state that decides whether the retained frame may be re-sent.
+#[derive(Clone, Copy)]
+struct RepeatState {
+    encoder_active: bool,
+    encoder_failed: bool,
+    timeline: Option<LossyTimeline>,
+}
+
+impl RepeatState {
+    // When the encoder is running with no fatal failure and at least one real frame has been sent.
+    fn timeline(self) -> Option<LossyTimeline> {
+        if self.encoder_active && !self.encoder_failed {
+            self.timeline
+        } else {
+            None
+        }
+    }
+
+    // Candidate time of a keep-alive frame. Not sent after the end is latched or shortly after the last send.
+    fn keep_alive_timestamp(self, ended: bool, now: Instant) -> Option<i64> {
+        let timeline = self.timeline()?;
+        if ended || now.saturating_duration_since(timeline.last_submitted_at) < KEEP_ALIVE_AFTER {
+            return None;
+        }
+        Some(synthetic_timestamp(&timeline, now))
+    }
+
+    // Time of the last copy placed in the end slot. Not sent if a sent frame is at or past that slot.
+    fn final_timestamp(self, end: Instant, fps: u32) -> Option<i64> {
+        let timeline = self.timeline()?;
+        let candidate = final_frame_timestamp(&timeline, end, fps)?;
+        (candidate > timeline.last_submitted_ts).then_some(candidate)
+    }
+}
+
+// Add the time elapsed since the first frame to the first capture time. It is not accumulated onto
+// the times of sent keep-alive frames, so no error builds up however many times they are sent.
+fn synthetic_timestamp(timeline: &LossyTimeline, now: Instant) -> i64 {
+    let ticks = now.saturating_duration_since(timeline.first_callback_at).as_nanos() / 100;
+    timeline
+        .first_capture_ts
+        .saturating_add(i64::try_from(ticks).unwrap_or(i64::MAX))
+}
+
+// Time of the last frame slot that starts before the end (end). Slot k is k/fps seconds from the first frame.
+// This copy carries the video to the end only when the last thing sent is not a keep-alive frame.
+// On the measured path, a copy inside the range the last keep-alive frame is taken to last does not extend the video.
+fn final_frame_timestamp(timeline: &LossyTimeline, end: Instant, fps: u32) -> Option<i64> {
+    let fps = u128::from(fps);
+    if fps == 0 {
+        return None;
+    }
+    let elapsed_nanos = end
+        .saturating_duration_since(timeline.first_callback_at)
+        .as_nanos();
+    let slots = elapsed_nanos.checked_mul(fps)?.div_ceil(1_000_000_000);
+    let last_index = slots.saturating_sub(1);
+    let offset = i64::try_from(last_index.checked_mul(TICKS_PER_SECOND)? / fps).ok()?;
+    timeline.first_capture_ts.checked_add(offset)
+}
+
+// The timestamp to send is always made later than the one sent just before.
+fn next_submission_timestamp(candidate: i64, last_submitted: Option<i64>) -> i64 {
+    match last_submitted {
+        Some(last) => candidate.max(last.saturating_add(1)),
+        None => candidate,
+    }
+}
+
+// Keep-alive thread of an H.264/HEVC recording. It also latches the video end when the stop begins.
+struct KeepAlive {
+    end_boundary: EndBoundary,
+    stop: mpsc::Sender<()>,
+    worker: JoinHandle<()>,
+}
+
+impl KeepAlive {
+    fn spawn(
+        end_boundary: EndBoundary,
+        mut tick: impl FnMut() + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (stop, stop_signal) = mpsc::channel::<()>();
+        let worker = std::thread::Builder::new()
+            .name("pixelspool-lossy-keep-alive".to_string())
+            .spawn(move || {
+                // On a stop signal (or when the sender is dropped), stop waiting and exit at once.
+                while let Err(RecvTimeoutError::Timeout) =
+                    stop_signal.recv_timeout(KEEP_ALIVE_POLL_INTERVAL)
+                {
+                    tick();
+                }
+            })?;
+        Ok(Self {
+            end_boundary,
+            stop,
+            worker,
+        })
+    }
+
+    // Call first in the stop, before waiting on anything. If the target closed earlier, keep that time.
+    fn begin_stop(&self) {
+        let _ = self.end_boundary.set(Instant::now());
+        let _ = self.stop.send(());
+    }
+
+    // The keep-alive thread takes the handler lock, so call this without holding the lock.
+    fn join(self) -> Option<String> {
+        let Self { stop, worker, .. } = self;
+        drop(stop);
+        worker
+            .join()
+            .err()
+            .map(|_| "The video keep-alive thread terminated abnormally".to_string())
+    }
 }
 
 enum EncoderSlot {
@@ -250,12 +411,76 @@ struct RecordingHandler {
     pipeline_error: Option<String>,
     encoder_failed: bool,
     closed: bool,
+    end_boundary: EndBoundary,
+    timeline: Option<LossyTimeline>,
 }
 
 impl RecordingHandler {
     fn record_pipeline_error(&mut self, reason: String) {
         if self.pipeline_error.is_none() {
             self.pipeline_error = Some(reason);
+        }
+    }
+
+    fn repeat_state(&self) -> RepeatState {
+        RepeatState {
+            encoder_active: matches!(&self.encoder, EncoderSlot::Active(_)),
+            encoder_failed: self.encoder_failed,
+            timeline: self.timeline,
+        }
+    }
+
+    // Send send_buffer and record the time if it was sent. Used for real, keep-alive, and end frames alike.
+    fn submit_buffer(&mut self, candidate: i64) -> Result<(), String> {
+        let EncoderSlot::Active(encoder) = &mut self.encoder else {
+            return Err(
+                "Failed to encode the frame: The encoder is not running".to_string(),
+            );
+        };
+        let last_submitted = self.timeline.map(|timeline| timeline.last_submitted_ts);
+        let timestamp = next_submission_timestamp(candidate, last_submitted);
+        encoder
+            .send_frame_buffer(&self.send_buffer, timestamp)
+            .map_err(|error| format!("Failed to encode the frame: {error}"))?;
+        let submitted_at = Instant::now();
+        match &mut self.timeline {
+            Some(timeline) => timeline.record_submission(timestamp, submitted_at),
+            // The first frame is paired with the audio base time recorded before the encoder was created.
+            None => {
+                self.timeline = self.first_frame.get().map(|&first_callback_at| {
+                    LossyTimeline::start(timestamp, first_callback_at, submitted_at)
+                });
+            }
+        }
+        Ok(())
+    }
+
+    // Called from the keep-alive thread about every 100 ms. After a failure, neither keep-alive frames nor the end copy are sent.
+    // There is no way to stop the capture, so the failure is reported when the recording ends.
+    fn send_keep_alive(&mut self) {
+        // Take the current time before checking the end, so a keep-alive from before the end is latched does not go past the end.
+        let now = Instant::now();
+        let ended = self.end_boundary.get().is_some();
+        let Some(candidate) = self.repeat_state().keep_alive_timestamp(ended, now) else {
+            return;
+        };
+        if let Err(error) = self.submit_buffer(candidate) {
+            self.encoder_failed = true;
+            self.record_pipeline_error(error);
+        }
+    }
+
+    // Call at stop, after stopping the capture and the keep-alive thread and before taking the encoder out.
+    fn send_final_frame(&mut self) {
+        let Some(&end) = self.end_boundary.get() else {
+            return;
+        };
+        let Some(candidate) = self.repeat_state().final_timestamp(end, self.fps) else {
+            return;
+        };
+        if let Err(error) = self.submit_buffer(candidate) {
+            self.encoder_failed = true;
+            self.record_pipeline_error(error);
         }
     }
 
@@ -324,6 +549,8 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
             pipeline_error: None,
             encoder_failed: false,
             closed: false,
+            end_boundary: ctx.flags.end_boundary,
+            timeline: None,
         })
     }
 
@@ -393,14 +620,9 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
                 return Ok(());
             }
         };
-        let send_result = match &mut self.encoder {
-            EncoderSlot::Active(encoder) => encoder.send_frame_buffer(&self.send_buffer, timestamp),
-            EncoderSlot::Done | EncoderSlot::Pending => unreachable!(),
-        };
-
-        if let Err(error) = send_result {
+        if let Err(error) = self.submit_buffer(timestamp) {
             self.encoder_failed = true;
-            self.record_pipeline_error(format!("Failed to encode the frame: {error}"));
+            self.record_pipeline_error(error);
             capture_control.stop();
         }
 
@@ -409,6 +631,8 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
         self.closed = true;
+        // Latch the close time as the video end. The time of a later stop does not overwrite it.
+        let _ = self.end_boundary.set(Instant::now());
         Ok(())
     }
 }
@@ -424,6 +648,7 @@ type CallbackFinalizer = Box<dyn FnOnce() -> HandlerOutcome + Send>;
 enum ActiveCapture {
     Lossy {
         control: CaptureControl<RecordingHandler, String>,
+        keep_alive: KeepAlive,
         callback_finalizer: CallbackFinalizer,
     },
     Lossless {
@@ -771,6 +996,7 @@ where
     let first_frame = Arc::new(OnceLock::new());
     match recording_settings.codec {
         Codec::H264 | Codec::Hevc => {
+            let end_boundary: EndBoundary = Arc::new(OnceLock::new());
             let settings = CaptureSettings::new(
                 item,
                 cursor_capture,
@@ -785,6 +1011,7 @@ where
                     output_path: output_path.clone(),
                     region,
                     first_frame: first_frame.clone(),
+                    end_boundary: end_boundary.clone(),
                     with_audio: recording_settings.with_audio,
                     codec: recording_settings.codec,
                     fps: recording_settings.fps,
@@ -797,6 +1024,7 @@ where
                 settings,
                 output_path,
                 first_frame,
+                end_boundary,
                 recording_settings.with_audio,
                 session_slot,
             )
@@ -830,6 +1058,7 @@ fn launch_lossy_session<T>(
     settings: CaptureSettings<RecordingFlags, T>,
     output_path: PathBuf,
     first_frame: FirstFrameSignal,
+    end_boundary: EndBoundary,
     with_audio: bool,
     session_slot: &mut Option<ActiveSession>,
 ) -> Result<(), String>
@@ -846,22 +1075,24 @@ where
     let callback = control.callback();
     let finalizer_callback = callback.clone();
     let callback_finalizer = Box::new(move || {
-        let mut handler = finalizer_callback.lock();
-        let pipeline_error = handler.pipeline_error.take();
-        let (finish_error, never_started) = if matches!(&handler.encoder, EncoderSlot::Done) {
-            (None, false)
-        } else {
-            match std::mem::replace(&mut handler.encoder, EncoderSlot::Done) {
-                EncoderSlot::Active(encoder) => (
-                    encoder
-                        .finish()
-                        .err()
-                        .map(|error| format!("Failed to finalize the MP4: {error}")),
-                    false,
-                ),
-                EncoderSlot::Pending => (None, true),
-                EncoderSlot::Done => unreachable!(),
-            }
+        // Sending the last frame and taking the encoder out happen inside the lock;
+        // finish, which waits for the writing to complete, is called outside the lock.
+        let (pipeline_error, encoder) = {
+            let mut handler = finalizer_callback.lock();
+            handler.send_final_frame();
+            let encoder = std::mem::replace(&mut handler.encoder, EncoderSlot::Done);
+            (handler.pipeline_error.take(), encoder)
+        };
+        let (finish_error, never_started) = match encoder {
+            EncoderSlot::Active(encoder) => (
+                encoder
+                    .finish()
+                    .err()
+                    .map(|error| format!("Failed to finalize the MP4: {error}")),
+                false,
+            ),
+            EncoderSlot::Pending => (None, true),
+            EncoderSlot::Done => (None, false),
         };
 
         HandlerOutcome {
@@ -870,6 +1101,26 @@ where
             never_started,
         }
     });
+    let keep_alive_callback = callback.clone();
+    let keep_alive = match KeepAlive::spawn(end_boundary, move || {
+        keep_alive_callback.lock().send_keep_alive();
+    }) {
+        Ok(keep_alive) => keep_alive,
+        Err(error) => {
+            if control.is_finished() {
+                let _ = control.wait();
+            } else {
+                let _ = control.stop();
+            }
+            // Even if the capture thread remains, take out and close the encoder already created,
+            // then delete the file (the end is not latched, so no copy is sent).
+            let _ = callback_finalizer();
+            let _ = fs::remove_file(&output_path);
+            return Err(format!(
+                "Could not start recording: Could not start the video keep-alive thread: {error}"
+            ));
+        }
+    };
 
     let audio = if with_audio {
         let sink_callback = callback.clone();
@@ -908,6 +1159,7 @@ where
                 let failed_session = ActiveSession {
                     capture: ActiveCapture::Lossy {
                         control,
+                        keep_alive,
                         callback_finalizer,
                     },
                     audio: None,
@@ -930,6 +1182,7 @@ where
     *session_slot = Some(ActiveSession {
         capture: ActiveCapture::Lossy {
             control,
+            keep_alive,
             callback_finalizer,
         },
         audio,
@@ -1568,6 +1821,11 @@ fn stop_session(session: ActiveSession) -> Result<String, String> {
     } = session;
     let _recording_duration = started_at.elapsed();
 
+    // The H.264/HEVC video end is latched at this time, before waiting for the capture or audio,
+    // and the keep-alive thread is told to stop too (if the target closed first, that time stays).
+    if let ActiveCapture::Lossy { keep_alive, .. } = &capture {
+        keep_alive.begin_stop();
+    }
     // Set the audio stop flag first so that, in either format, the audio thread does not keep
     // supplying data during the capture join.
     if let Some(audio) = audio.as_ref() {
@@ -1576,8 +1834,9 @@ fn stop_session(session: ActiveSession) -> Result<String, String> {
     match capture {
         ActiveCapture::Lossy {
             control,
+            keep_alive,
             callback_finalizer,
-        } => stop_lossy_session(control, audio, callback_finalizer, output_path),
+        } => stop_lossy_session(control, keep_alive, audio, callback_finalizer, output_path),
         ActiveCapture::Lossless { control, tail } => {
             stop_lossless_session(control, audio, wav, tail)
         }
@@ -1586,6 +1845,7 @@ fn stop_session(session: ActiveSession) -> Result<String, String> {
 
 fn stop_lossy_session(
     control: CaptureControl<RecordingHandler, String>,
+    keep_alive: KeepAlive,
     audio: Option<AudioCapture>,
     callback_finalizer: CallbackFinalizer,
     output_path: PathBuf,
@@ -1602,12 +1862,15 @@ fn stop_lossy_session(
             .err()
             .map(|error| format!("Failed to stop the capture: {error}"))
     };
+    // Wait for the keep-alive thread after the real frames have stopped; from then on neither sends.
+    let keep_alive_error = keep_alive.join();
     let audio_error = audio.and_then(|audio| {
         audio
             .stop()
             .err()
             .map(|error| format!("Failed to stop the audio capture: {error}"))
     });
+    // Send the final copy to the end slot, then close the MP4.
     let outcome = callback_finalizer();
 
     let mut errors = Vec::new();
@@ -1615,6 +1878,9 @@ fn stop_lossy_session(
         errors.push(error);
     }
     if let Some(error) = stop_error {
+        errors.push(error);
+    }
+    if let Some(error) = keep_alive_error {
         errors.push(error);
     }
     if let Some(error) = audio_error {
@@ -2247,5 +2513,166 @@ mod tests {
             state.hotkey_target().start_target(),
             Ok(StartTarget::Selected(target)) if target == window
         ));
+    }
+
+    fn timeline_from(first_callback_at: Instant, first_capture_ts: i64) -> LossyTimeline {
+        LossyTimeline::start(first_capture_ts, first_callback_at, first_callback_at)
+    }
+
+    fn running(timeline: LossyTimeline) -> RepeatState {
+        RepeatState {
+            encoder_active: true,
+            encoder_failed: false,
+            timeline: Some(timeline),
+        }
+    }
+
+    #[test]
+    fn keep_alive_waits_for_a_real_frame_and_250_ms_without_submissions() {
+        let base = Instant::now();
+        let mut timeline = timeline_from(base, 7_000);
+        let due = base + KEEP_ALIVE_AFTER;
+        let no_frame_yet = RepeatState {
+            timeline: None,
+            ..running(timeline)
+        };
+        assert_eq!(no_frame_yet.keep_alive_timestamp(false, due), None);
+        assert_eq!(
+            running(timeline).keep_alive_timestamp(false, due - Duration::from_nanos(1)),
+            None
+        );
+        assert_eq!(running(timeline).keep_alive_timestamp(false, due), Some(2_507_000));
+        assert_eq!(running(timeline).keep_alive_timestamp(true, due), None);
+        for stopped in [
+            RepeatState { encoder_failed: true, ..running(timeline) },
+            RepeatState { encoder_active: false, ..running(timeline) },
+        ] {
+            assert_eq!(stopped.keep_alive_timestamp(false, due), None);
+        }
+
+        // Wait 250 ms again from the new send. Times are set by the time elapsed since the first frame.
+        timeline.record_submission(9_000_000, base + Duration::from_millis(900));
+        let state = running(timeline);
+        assert_eq!(state.keep_alive_timestamp(false, base + Duration::from_millis(1_149)), None);
+        assert_eq!(
+            state.keep_alive_timestamp(false, base + Duration::from_millis(1_150)),
+            Some(11_507_000)
+        );
+    }
+
+    #[test]
+    fn keep_alive_timestamps_do_not_drift_over_many_heartbeats() {
+        let base = Instant::now();
+        let mut timeline = timeline_from(base, 1_000_000);
+        let step = Duration::from_nanos(250_000_123);
+        for beat in 1..=10_000_u32 {
+            let now = base + step * beat;
+            let candidate = running(timeline).keep_alive_timestamp(false, now).unwrap();
+            let timestamp = next_submission_timestamp(candidate, Some(timeline.last_submitted_ts));
+            timeline.record_submission(timestamp, now);
+        }
+        // Dropping the part below 100 ns on each step and accumulating would be off by 2300 units.
+        assert_eq!(timeline.last_submitted_ts, 1_000_000 + 25_000_012_300);
+    }
+
+    #[test]
+    fn a_real_frame_behind_a_keep_alive_frame_is_placed_just_after_it() {
+        assert_eq!(next_submission_timestamp(4_999_000, Some(5_000_000)), 5_000_001);
+        assert_eq!(next_submission_timestamp(5_000_000, Some(5_000_000)), 5_000_001);
+        assert_eq!(next_submission_timestamp(5_200_000, Some(5_000_000)), 5_200_000);
+        assert_eq!(next_submission_timestamp(123, None), 123);
+    }
+
+    #[test]
+    fn final_frame_starts_in_the_last_frame_slot_before_the_end() {
+        let base = Instant::now();
+        let timeline = timeline_from(base, 1_000);
+        let at = |nanos: u64| base + Duration::from_nanos(nanos);
+        // A short recording that fits in the first slot lands at the position of the first frame.
+        assert_eq!(final_frame_timestamp(&timeline, base, 60), Some(1_000));
+        assert_eq!(final_frame_timestamp(&timeline, at(10_000_000), 60), Some(1_000));
+        // Exactly on a slot boundary: the slot before it. 1 ns past: the next slot. Fractions are truncated.
+        assert_eq!(final_frame_timestamp(&timeline, at(1_000_000_000), 60), Some(9_834_333));
+        assert_eq!(final_frame_timestamp(&timeline, at(1_000_000_001), 60), Some(10_001_000));
+        assert_eq!(final_frame_timestamp(&timeline, at(100_000_000), 30), Some(667_666));
+        // An end before the first frame rounds to the first slot.
+        assert_eq!(final_frame_timestamp(&timeline_from(at(5), 1_000), base, 60), Some(1_000));
+        assert_eq!(final_frame_timestamp(&timeline, at(1_000_000_000), 0), None);
+    }
+
+    #[test]
+    fn only_a_cleanly_running_recording_is_padded_to_its_end() {
+        let base = Instant::now();
+        let mut timeline = timeline_from(base, 0);
+        timeline.record_submission(5_000_000, base + Duration::from_millis(500));
+        let state = running(timeline);
+        let after = |millis: u64| base + Duration::from_millis(millis);
+        // Stop operation and time limit: up to the time the stop began. Target ending: up to the time it closed.
+        for (ending, end, expected) in [
+            ("stop", after(3_200), 31_833_333),
+            ("time limit", after(10_000), 99_833_333),
+            ("closed", after(1_000), 9_833_333),
+        ] {
+            assert_eq!(state.final_timestamp(end, 60), Some(expected), "{ending}");
+        }
+        // If the last real frame covers up to the end, nothing is sent.
+        assert_eq!(state.final_timestamp(after(510), 60), None);
+        // Failed recordings (including when the region no longer fits) and recordings that never started are not padded.
+        let failed = RepeatState { encoder_failed: true, ..state };
+        assert_eq!(failed.final_timestamp(after(3_200), 60), None);
+        let never_started = RepeatState {
+            encoder_active: false,
+            encoder_failed: false,
+            timeline: None,
+        };
+        assert_eq!(never_started.final_timestamp(after(3_200), 60), None);
+    }
+
+    fn idle_handler(end_boundary: EndBoundary) -> RecordingHandler {
+        RecordingHandler {
+            encoder: EncoderSlot::Pending,
+            encoder_size: None,
+            output_path: PathBuf::new(),
+            region: None,
+            first_frame: Arc::new(OnceLock::new()),
+            with_audio: false,
+            codec: Codec::H264,
+            fps: 60,
+            bitrate: 0,
+            send_buffer: Vec::new(),
+            pipeline_error: None,
+            encoder_failed: false,
+            closed: false,
+            end_boundary,
+            timeline: None,
+        }
+    }
+
+    #[test]
+    fn the_first_end_wins_and_stopping_ends_the_keep_alive_worker() {
+        // A stop after the target closed does not overwrite the closing time.
+        let end_boundary: EndBoundary = Arc::new(OnceLock::new());
+        let mut handler = idle_handler(end_boundary.clone());
+        let keep_alive = KeepAlive::spawn(end_boundary.clone(), || {}).unwrap();
+        handler.on_closed().unwrap();
+        let closed_at = *end_boundary.get().unwrap();
+        keep_alive.begin_stop();
+        assert_eq!(keep_alive.join(), None);
+        assert_eq!(end_boundary.get(), Some(&closed_at));
+        // A recording that never started gets no keep-alive or end frame and is not marked as failed.
+        handler.send_keep_alive();
+        handler.send_final_frame();
+        assert!(handler.pipeline_error.is_none() && !handler.encoder_failed);
+
+        // If the stop comes first, its time becomes the end.
+        let end_boundary: EndBoundary = Arc::new(OnceLock::new());
+        let keep_alive = KeepAlive::spawn(end_boundary.clone(), || {}).unwrap();
+        let before_stop = Instant::now();
+        keep_alive.begin_stop();
+        let stopped_at = *end_boundary.get().unwrap();
+        assert!(stopped_at >= before_stop);
+        idle_handler(end_boundary.clone()).on_closed().unwrap();
+        assert_eq!(end_boundary.get(), Some(&stopped_at));
+        assert_eq!(keep_alive.join(), None);
     }
 }
