@@ -6,11 +6,35 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 if (process.platform !== "win32") throw new Error("Run this test with Windows Node in the build mirror (AGENTS.md).");
-const profile = await mkdtemp(join(tmpdir(), "pxlspool-ui-"));
-let server, browser, deadline;
+let server;
+let receive;
+// Launch headless Edge once against the fixture and collect its single report: { forcedColors, tests }.
+async function runPass(url, extraArgs = []) {
+  const profile = await mkdtemp(join(tmpdir(), "pxlspool-ui-"));
+  let browser, deadline;
+  try {
+    const result = new Promise((ok) => { receive = ok; });
+    browser = spawn(process.env.EDGE_PATH || "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", [
+      "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+      "--disable-background-networking", ...extraArgs, `--user-data-dir=${profile}`, url,
+    ], { stdio: "ignore" });
+    const failure = new Promise((_, reject) => {
+      browser.once("error", reject);
+      browser.once("exit", (code) => reject(new Error(`Edge exited before results (${code})`)));
+      deadline = setTimeout(() => reject(new Error("UI fixture timed out after 45 seconds")), 45_000);
+    });
+    return await Promise.race([result, failure]);
+  } finally {
+    clearTimeout(deadline);
+    if (browser && browser.exitCode === null) {
+      const exited = new Promise((ok) => browser.once("exit", ok));
+      browser.kill();
+      await exited;
+    }
+    await rm(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+}
 try {
-  let receive;
-  const result = new Promise((ok) => { receive = ok; });
   server = await createServer({
     configFile: false,
     plugins: [svelte({ configFile: false }), {
@@ -35,28 +59,21 @@ try {
   });
   await server.listen();
   const url = `${server.resolvedUrls.local[0]}tests/ui/fixture.html`;
-  browser = spawn(process.env.EDGE_PATH || "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", [
-    "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-    "--disable-background-networking", `--user-data-dir=${profile}`, url,
-  ], { stdio: "ignore" });
-  const failure = new Promise((_, reject) => {
-    browser.once("error", reject);
-    browser.once("exit", (code) => reject(new Error(`Edge exited before results (${code})`)));
-    deadline = setTimeout(() => reject(new Error("UI fixture timed out after 45 seconds")), 45_000);
-  });
-  const results = await Promise.race([result, failure]);
-  console.log(JSON.stringify({ tests: results }, null, 2));
-  if (!results.length || results.some((test) => !test.ok)) process.exitCode = 1;
+  // The second pass forces Windows contrast themes; the fixture runs only its forced-colors tests there.
+  const normal = await runPass(url);
+  const forced = await runPass(url, ["--force-high-contrast"]);
+  const tests = [...normal.tests, ...forced.tests.map((test) => ({ ...test, name: `[forced-colors] ${test.name}` }))];
+  console.log(JSON.stringify({ tests }, null, 2));
+  for (const [label, report, expected] of [["normal", normal, false], ["forced-colors", forced, true]]) {
+    if (report.forcedColors !== expected) {
+      console.error(`The ${label} pass ran with forced colors ${report.forcedColors ? "active" : "inactive"}, expected ${expected ? "active" : "inactive"}.`);
+      process.exitCode = 1;
+    }
+    if (!report.tests.length || report.tests.some((test) => !test.ok)) process.exitCode = 1;
+  }
 } catch (error) {
   console.error(error);
   process.exitCode = 1;
 } finally {
-  clearTimeout(deadline);
-  if (browser && browser.exitCode === null) {
-    const exited = new Promise((ok) => browser.once("exit", ok));
-    browser.kill();
-    await exited;
-  }
   await server?.close();
-  await rm(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 }

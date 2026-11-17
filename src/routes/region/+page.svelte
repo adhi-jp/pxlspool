@@ -586,6 +586,13 @@
     }
   }
 
+  /* Forced colors drop box-shadow, so show the selection edge with outline */
+  @media (forced-colors: active) {
+    .selection {
+      outline: 2px solid Highlight;
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .hint,
     .toolbar,

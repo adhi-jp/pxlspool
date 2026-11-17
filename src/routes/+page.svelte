@@ -1956,6 +1956,15 @@
     }
   }
 
+  /* Forced colors remove shadows and color differences, so show the selected mode with system colors */
+  @media (forced-colors: active) {
+    .segment input:checked + .segment-face,
+    .segment input:checked:disabled + .segment-face {
+      color: SelectedItemText;
+      background: SelectedItem;
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     select,
     input,

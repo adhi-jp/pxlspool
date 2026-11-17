@@ -29,12 +29,16 @@ const poll = async () => {
 };
 const argsOf = (command) => mock.invocations.filter((c) => c.command === command).map((c) => c.args);
 const same = (a, b) => JSON.stringify(a, Object.keys(a ?? {}).sort()) === JSON.stringify(b, Object.keys(b ?? {}).sort());
+// The runner loads this page twice; the second pass forces Windows contrast themes.
+const forced = matchMedia("(forced-colors: active)").matches;
 const pixelRatio = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
 let component;
 const results = [];
 async function test(name, run, {
-  view = Page, setup, ready = () => find(".record-button")?.disabled === false,
+  view = Page, setup, ready = () => find(".record-button")?.disabled === false, forcedOnly = false,
 } = {}) {
+  // Existing tests run in the normal pass only; forced-colors tests run in the forced pass only.
+  if (forced !== forcedOnly) return;
   try {
     reset();
     setup?.();
@@ -483,8 +487,8 @@ function assertSelection(expected, label) {
   assert(badge === `${expected.width} × ${expected.height}`, `${label}: badge ${badge}`);
 }
 // query is the overlay URL's search string, which the app uses to pass the display's physical size.
-const overlayTest = (name, run, ratio = 1, query = () => "") => test(name, run, {
-  view: RegionPage,
+const overlayTest = (name, run, ratio = 1, query = () => "", forcedOnly = false) => test(name, run, {
+  view: RegionPage, forcedOnly,
   setup: () => {
     Object.defineProperty(window, "devicePixelRatio", { configurable: true, get: () => ratio });
     const search = query();
@@ -730,4 +734,47 @@ await overlayTest("region confirm is disabled without a selection; controls are 
   assert(!toolbarButton("Confirm").disabled, "Confirm disabled with a selection");
 });
 
-await fetch("/ui-result", { method: "POST", body: JSON.stringify(results) });
+const edge = (selector) => { const { outlineStyle, outlineWidth } = getComputedStyle(find(selector)); return { outlineStyle, outlineWidth }; };
+const probeBackground = (value) => {
+  const probe = document.createElement("div");
+  probe.style.background = value;
+  document.body.append(probe);
+  const color = getComputedStyle(probe).backgroundColor;
+  probe.remove();
+  return color;
+};
+
+await overlayTest("region selection edge has no outline in normal display", async () => {
+  await press("ArrowRight");
+  assert(find(".selection"), "Selection missing");
+  assert(edge(".selection").outlineStyle === "none", `Normal display gained an outline: ${JSON.stringify(edge(".selection"))}`);
+});
+
+function assertCheckedSegmentSelected() {
+  const faces = [...document.querySelectorAll(".segment input")].map((input) => ({
+    checked: input.checked, background: getComputedStyle(input.nextElementSibling).backgroundColor,
+  }));
+  const checked = faces.find((face) => face.checked);
+  const unchecked = faces.find((face) => !face.checked);
+  assert(checked && unchecked, "Segments missing");
+  assert(checked.background === probeBackground("SelectedItem"), `Checked segment is not SelectedItem: ${checked.background}`);
+  assert(checked.background !== unchecked.background, "Checked segment looks like an unchecked one");
+}
+
+await test("forced colors highlight the checked capture mode", async () => {
+  assertCheckedSegmentSelected();
+}, { forcedOnly: true });
+
+await test("forced colors keep the checked capture mode highlighted while recording", async () => {
+  await click(find(".record-button"));
+  assert(find("fieldset.target").disabled, "Recording did not disable the capture mode controls");
+  assertCheckedSegmentSelected();
+}, { forcedOnly: true });
+
+await overlayTest("forced colors draw an outline around the region selection", async () => {
+  await press("ArrowRight");
+  const { outlineStyle, outlineWidth } = edge(".selection");
+  assert(outlineStyle === "solid" && parseFloat(outlineWidth) > 0, `Selection edge not visible: ${outlineStyle} ${outlineWidth}`);
+}, 1, () => "", true);
+
+await fetch("/ui-result", { method: "POST", body: JSON.stringify({ forcedColors: forced, tests: results }) });
