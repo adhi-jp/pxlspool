@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "pixelspool",
+  "productName": "pxlspool",
   "version": "0.1.0",
-  "identifier": "jp.adhi.pixelspool",
+  "identifier": "jp.adhi.pxlspool",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "pixelspool",
+        "title": "pxlspool",
         "width": 640,
         "height": 336,
         "minWidth": 320,

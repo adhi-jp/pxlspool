@@ -1,4 +1,4 @@
-# pixelspool
+# pxlspool
 
 A screen and app recorder for Windows. Select a monitor, an app window, or a
 rectangular region of the screen,
@@ -21,12 +21,12 @@ Built with Tauri 2 + SvelteKit + Rust.
    - **Quality preset** (H.264/HEVC only): Low / Standard / High
      - H.264: 8 / 15 / 30 Mbps, HEVC: 5 / 10 / 20 Mbps
    - **Frame rate**: 30 / 60 fps
-   - **Save folder**: by default, `pixelspool` in the `Videos` folder (created automatically if missing)
+   - **Save folder**: by default, `pxlspool` in the `Videos` folder (created automatically if missing)
    - **Include cursor** / **Record system audio** (WASAPI loopback)
    - **Minimize when recording starts** / **Enable hotkey**
 3. "Start recording" or **Ctrl+Shift+F9** (the hotkey) starts and stops recording.
    After stopping, the saved path is shown, and "Open folder" opens File Explorer.
-4. File names are `pixelspool_YYYYMMDD_HHMMSS.mp4/.mkv`.
+4. File names are `pxlspool_YYYYMMDD_HHMMSS.mp4/.mkv`.
 
 Audio is 48kHz stereo, recorded as AAC in MP4 and as FLAC (lossless) in MKV,
 in the same file. In a lossless recording with audio ON, the audio mux runs after the
@@ -40,27 +40,27 @@ be stopped with the record button in the app or the hotkey.
 
 ## CLI (for AI agents and scripts)
 
-`pixelspool-cli.exe` is a console app that tells the running pixelspool to start and stop
-recording, among other things. The recording itself is always done by the pixelspool app, and
+`pxlspool-cli.exe` is a console app that tells the running pxlspool to start and stop
+recording, among other things. The recording itself is always done by the pxlspool app, and
 the CLI only returns the result as JSON. It works from bash in WSL and from PowerShell.
 
-`pixelspool-cli.exe` is built in the same folder as `pixelspool.exe` and is included in the
+`pxlspool-cli.exe` is built in the same folder as `pxlspool.exe` and is included in the
 installer together with the GUI. It is not added to PATH, so take its location in the install folder and
 call it by its full path.
 
 ### Commands
 
 ```
-pixelspool-cli start --max-duration <SECONDS>
+pxlspool-cli start --max-duration <SECONDS>
                      [--monitor <N> | --window <HWND> | --window-title <TEXT> [--process <NAME>] | --process <NAME>]
                      [--codec h264|hevc|lossless] [--preset low|standard|high]
                      [--fps 30|60] [--audio on|off] [--cursor on|off]
                      [--output <FILE>]
-pixelspool-cli stop
-pixelspool-cli status
-pixelspool-cli list monitors
-pixelspool-cli list windows
-pixelspool-cli --help
+pxlspool-cli stop
+pxlspool-cli status
+pxlspool-cli list monitors
+pxlspool-cli list windows
+pxlspool-cli --help
 ```
 
 - `start`: starts recording. `--max-duration` (an integer of 1 or more, in seconds) is required and
@@ -124,7 +124,7 @@ pixelspool-cli --help
       the window appears.
 - `stop`: stops recording, waits for the file to be finalized, and returns the saved path.
   ```
-  {"ok":true,"saved_path":"C:\\Users\\me\\Videos\\pixelspool\\pixelspool_20261017_103000.mp4","stopped_by_time_limit":false}
+  {"ok":true,"saved_path":"C:\\Users\\me\\Videos\\pxlspool\\pxlspool_20261017_103000.mp4","stopped_by_time_limit":false}
   ```
   For a recording stopped because `--max-duration` elapsed, `stopped_by_time_limit`
   is `true`. A failed `stop` (`ok:false`) does not include this field.
@@ -134,7 +134,7 @@ pixelspool-cli --help
   stopped because `--max-duration` elapsed, and `warning` is the size warning described below
   (`null` if none).
   ```
-  {"ok":true,"recording":false,"saved_path":"C:\\...\\pixelspool_20261017_103000.mp4","error":null,"saved_by_hotkey":false,"stopped_by_time_limit":false,"warning":null}
+  {"ok":true,"recording":false,"saved_path":"C:\\...\\pxlspool_20261017_103000.mp4","error":null,"saved_by_hotkey":false,"stopped_by_time_limit":false,"warning":null}
   ```
 - `list monitors` / `list windows`: the list of targets that can be passed to `start`.
   ```
@@ -171,7 +171,7 @@ the recording does not keep running).
 Example of calling the `.exe` through interop from bash in WSL:
 
 ```bash
-CLI="$(wslpath -u "$(cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')")/pixelspool-target/release/pixelspool-cli.exe"
+CLI="$(wslpath -u "$(cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')")/pxlspool-target/release/pxlspool-cli.exe"
 
 "$CLI" list windows | jq -r '.windows[] | "\(.hwnd)\t\(.title)"'
 
@@ -188,7 +188,7 @@ wslpath -u "$saved"                         # convert to a path that WSL can ope
 PowerShell example:
 
 ```powershell
-$cli = "$env:LOCALAPPDATA\pixelspool-target\release\pixelspool-cli.exe"
+$cli = "$env:LOCALAPPDATA\pxlspool-target\release\pxlspool-cli.exe"
 $r = & $cli start --max-duration 120 --window 1234567 | ConvertFrom-Json
 if (-not $r.ok) { throw $r.error }
 # ... the task you want to record ...
@@ -199,8 +199,8 @@ $r.saved_path
 
 ### Things to know
 
-- **Automatic app launch**: if pixelspool is not running, `start` and `list`
-  launch `pixelspool.exe` (from the same folder as the CLI) and wait up to about 10 seconds
+- **Automatic app launch**: if pxlspool is not running, `start` and `list`
+  launch `pxlspool.exe` (from the same folder as the CLI) and wait up to about 10 seconds
   before running the command. `stop` and `status` do not launch it; if the app is not running, they
   return `ok:false` with exit code 1.
 - **No focus stealing**: operating through the CLI does not move focus away from the window
@@ -239,7 +239,7 @@ $r.saved_path
   and the settings are not changed. With `--output`, the save folder can be specified
   per recording.
 - **Security**: the CLI and the app communicate over the local named pipe
-  `\\.\pipe\pixelspool`. Any process running as the same Windows user
+  `\\.\pipe\pxlspool`. Any process running as the same Windows user
   can start and stop recording through this pipe. It cannot be controlled by another user
   or from other machines.
 
@@ -252,7 +252,7 @@ Run the browser tests for recording controls and the settings page after followi
 Windows-side build mirror and install the dependencies:
 
 ```bash
-cmd.exe /c 'cd /d C:\Development\tools\pixelspool && pnpm test:ui'
+cmd.exe /c 'cd /d C:\Development\tools\pxlspool && pnpm test:ui'
 ```
 
 They use Node and Microsoft Edge on Windows, and mock the actual recording.
@@ -290,7 +290,7 @@ If Edge is not in its standard location, set `EDGE_PATH` to the path of its exec
 
 ## Distribution notes
 
-For a portable distribution, put `pixelspool.exe`, `pixelspool-cli.exe`, `ffmpeg.exe`, and the
+For a portable distribution, put `pxlspool.exe`, `pxlspool-cli.exe`, `ffmpeg.exe`, and the
 `licenses/` directory in the same folder. Lossless recording uses the
 `ffmpeg.exe` next to the GUI, and the CLI connects to the GUI to control recording.
 

@@ -357,7 +357,7 @@ impl KeepAlive {
     ) -> std::io::Result<Self> {
         let (stop, stop_signal) = mpsc::channel::<()>();
         let worker = std::thread::Builder::new()
-            .name("pixelspool-lossy-keep-alive".to_string())
+            .name("pxlspool-lossy-keep-alive".to_string())
             .spawn(move || {
                 // On a stop signal (or when the sender is dropped), stop waiting and exit at once.
                 while let Err(RecvTimeoutError::Timeout) =
@@ -1399,7 +1399,7 @@ pub(crate) fn start_for_cli(
 fn arm_time_limit(app: &AppHandle, serial: u64, max_duration_secs: u64) {
     let app = app.clone();
     if let Err(error) = std::thread::Builder::new()
-        .name("pixelspool-time-limit".to_string())
+        .name("pxlspool-time-limit".to_string())
         .spawn(move || {
             std::thread::sleep(Duration::from_secs(max_duration_secs));
             let state = app.state::<RecordingState>();
@@ -1621,9 +1621,9 @@ fn create_output_path(codec: Codec, save_dir: &str) -> Result<PathBuf, String> {
     let mut counter = 1;
     loop {
         let filename = if counter == 1 {
-            format!("pixelspool_{timestamp}.{extension}")
+            format!("pxlspool_{timestamp}.{extension}")
         } else {
-            format!("pixelspool_{timestamp}_{counter}.{extension}")
+            format!("pxlspool_{timestamp}_{counter}.{extension}")
         };
         let path = output_directory.join(filename);
         // Claim the file name atomically with create_new (so multiple instances do not overwrite each other).
@@ -2030,7 +2030,7 @@ mod tests {
             (StopCause::Hotkey, true),
             (StopCause::Manual, false),
         ] {
-            let saved = Ok("C:\\Recordings\\pixelspool.mkv".to_string());
+            let saved = Ok("C:\\Recordings\\pxlspool.mkv".to_string());
             lifecycle.retain_completion(&saved, cause);
             assert_eq!(lifecycle.completed_result(), saved);
             assert!(lifecycle.status.error.is_none());
@@ -2041,7 +2041,7 @@ mod tests {
     #[test]
     fn stop_cause_sets_only_its_own_flag() {
         let mut lifecycle = RecordingLifecycle::default();
-        let saved = Ok("C:\\Recordings\\pixelspool.mp4".to_string());
+        let saved = Ok("C:\\Recordings\\pxlspool.mp4".to_string());
         for (cause, by_hotkey, by_time_limit) in [
             (StopCause::TimeLimit, false, true),
             (StopCause::Hotkey, true, false),
@@ -2108,7 +2108,7 @@ mod tests {
             .expect("system clock should be after the Unix epoch")
             .as_nanos();
         std::env::temp_dir().join(format!(
-            "pixelspool-{label}-{}-{unique}",
+            "pxlspool-{label}-{}-{unique}",
             std::process::id()
         ))
     }
@@ -2194,12 +2194,12 @@ mod tests {
     fn automatic_hardware_output_rejects_unc_before_filesystem_access() {
         for codec in [Codec::H264, Codec::Hevc] {
             for (directory, expected) in [
-                (r"\\wsl.localhost\d\pixelspool-preflight", "WSL"),
-                (r"\\WSL$\d\pixelspool-preflight", "WSL"),
-                (r"\\?\UNC\Wsl.LocalHost\d\pixelspool-preflight", "WSL"),
-                (r"\\?\UNC\wsl$\d\pixelspool-preflight", "WSL"),
-                (r"\\pixelspool.invalid\share\pixelspool-preflight", "UNC"),
-                (r"\\?\UNC\pixelspool.invalid\share\pixelspool-preflight", "UNC"),
+                (r"\\wsl.localhost\d\pxlspool-preflight", "WSL"),
+                (r"\\WSL$\d\pxlspool-preflight", "WSL"),
+                (r"\\?\UNC\Wsl.LocalHost\d\pxlspool-preflight", "WSL"),
+                (r"\\?\UNC\wsl$\d\pxlspool-preflight", "WSL"),
+                (r"\\pxlspool.invalid\share\pxlspool-preflight", "UNC"),
+                (r"\\?\UNC\pxlspool.invalid\share\pxlspool-preflight", "UNC"),
             ] {
                 // The NUL makes even the unfixed filesystem path fail before a Win32
                 // call. Valid path acceptance is covered separately by pure preflight tests.
@@ -2217,12 +2217,12 @@ mod tests {
     fn explicit_hardware_output_rejects_unc_before_filesystem_access() {
         for codec in [Codec::H264, Codec::Hevc] {
             for (directory, expected) in [
-                (r"\\wsl.localhost\d\pixelspool-preflight", "WSL"),
-                (r"\\WSL$\d\pixelspool-preflight", "WSL"),
-                (r"\\?\UNC\Wsl.LocalHost\d\pixelspool-preflight", "WSL"),
-                (r"\\?\UNC\wsl$\d\pixelspool-preflight", "WSL"),
-                (r"\\pixelspool.invalid\share\pixelspool-preflight", "UNC"),
-                (r"\\?\UNC\pixelspool.invalid\share\pixelspool-preflight", "UNC"),
+                (r"\\wsl.localhost\d\pxlspool-preflight", "WSL"),
+                (r"\\WSL$\d\pxlspool-preflight", "WSL"),
+                (r"\\?\UNC\Wsl.LocalHost\d\pxlspool-preflight", "WSL"),
+                (r"\\?\UNC\wsl$\d\pxlspool-preflight", "WSL"),
+                (r"\\pxlspool.invalid\share\pxlspool-preflight", "UNC"),
+                (r"\\?\UNC\pxlspool.invalid\share\pxlspool-preflight", "UNC"),
             ] {
                 let output = PathBuf::from(format!("{directory}\\\0\\demo.mp4"));
                 let result = claim_output_file(codec, &output);

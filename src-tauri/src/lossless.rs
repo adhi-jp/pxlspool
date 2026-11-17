@@ -1110,7 +1110,7 @@ mod tests {
                 .expect("system clock should be after the Unix epoch")
                 .as_nanos();
             let path = env::temp_dir().join(format!(
-                "pixelspool-natural-stop-{}-{unique}",
+                "pxlspool-natural-stop-{}-{unique}",
                 std::process::id()
             ));
             fs::create_dir_all(&path).expect("test directory should be created");

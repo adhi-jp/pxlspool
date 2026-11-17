@@ -35,7 +35,7 @@ use crate::d3d11::SendDirectX;
 use crate::frame::Frame;
 use crate::settings::ColorFormat;
 
-// pixelspool patch: one video frame at the configured frame rate, in 100 ns ticks (0 if unset).
+// pxlspool patch: one video frame at the configured frame rate, in 100 ns ticks (0 if unset).
 fn video_frame_duration_ticks(properties: &VideoEncodingProperties) -> Result<i64, VideoEncoderError> {
     let frame_rate = properties.FrameRate()?;
     let (numerator, denominator) = (frame_rate.Numerator()?, frame_rate.Denominator()?);
@@ -846,7 +846,7 @@ impl VideoEncoder {
                                         MediaStreamSample::CreateFromBuffer(&buf, timestamp)?
                                     }
                                 };
-                                // pixelspool patch: give every video sample an explicit one-frame duration
+                                // pxlspool patch: give every video sample an explicit one-frame duration
                                 // so Media Foundation does not infer it from the gap to the previous sample.
                                 if video_frame_duration_ticks > 0 {
                                     sample.SetDuration(TimeSpan { Duration: video_frame_duration_ticks })?;

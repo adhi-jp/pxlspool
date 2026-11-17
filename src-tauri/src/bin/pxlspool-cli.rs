@@ -1,4 +1,4 @@
-// Console client that sends requests to the running pixelspool app over a named pipe.
+// Console client that sends requests to the running pxlspool app over a named pipe.
 // Prints exactly one JSON object (ASCII only) on stdout; exit codes are 0 success / 1 failure / 2 usage error.
 
 #[path = "../ipc_protocol.rs"]
@@ -26,14 +26,14 @@ use windows_sys::Win32::System::Threading::{CreateProcessW, PROCESS_INFORMATION,
 
 const USAGE: &str = "\
 Usage:
-  pixelspool-cli start --max-duration <SECONDS> [TARGET] [OPTIONS]
-  pixelspool-cli stop
-  pixelspool-cli status
-  pixelspool-cli list monitors
-  pixelspool-cli list windows
+  pxlspool-cli start --max-duration <SECONDS> [TARGET] [OPTIONS]
+  pxlspool-cli stop
+  pxlspool-cli status
+  pxlspool-cli list monitors
+  pxlspool-cli list windows
 
-Controls the running pixelspool app and prints one JSON object on stdout.
-start and list launch pixelspool.exe from this folder when it is not running.
+Controls the running pxlspool app and prints one JSON object on stdout.
+start and list launch pxlspool.exe from this folder when it is not running.
 
   start   Starts recording. --max-duration is required: the recording stops by
           itself after that many seconds. Options that are not given use the
@@ -354,7 +354,7 @@ fn start_matching_window(mut start: Request, filter: &WindowFilter) -> Result<Va
     }
     let windows = listed.get("windows").cloned().unwrap_or(Value::Null);
     let windows: Vec<WindowCandidate> = serde_json::from_value(windows)
-        .map_err(|error| format!("Received an invalid response from pixelspool: {error}"))?;
+        .map_err(|error| format!("Received an invalid response from pxlspool: {error}"))?;
     let hwnd = match select_window(&windows, filter) {
         Ok(hwnd) => hwnd,
         Err(failure) => return Ok(failure),
@@ -381,7 +381,7 @@ fn number_value<'a>(
 ) -> Result<usize, UsageError> {
     option_value(options, option)?
         .parse()
-        .map_err(|_| invalid(format!("{option} needs a number from `pixelspool-cli list {list}`")))
+        .map_err(|_| invalid(format!("{option} needs a number from `pxlspool-cli list {list}`")))
 }
 
 fn invalid(reason: impl Into<String>) -> UsageError {
@@ -406,11 +406,11 @@ fn send_request(request: &Request) -> Result<Value, String> {
         return Err(connection_lost("Could not receive the complete response"));
     }
     serde_json::from_str(&response)
-        .map_err(|error| format!("Received an invalid response from pixelspool: {error}"))
+        .map_err(|error| format!("Received an invalid response from pxlspool: {error}"))
 }
 
 fn connection_lost(detail: impl Display) -> String {
-    format!("Lost the connection to pixelspool. Check the recording status with status: {detail}")
+    format!("Lost the connection to pxlspool. Check the recording status with status: {detail}")
 }
 
 fn connect(may_launch: bool) -> Result<File, String> {
@@ -426,7 +426,7 @@ fn connect(may_launch: bool) -> Result<File, String> {
             Ok(pipe) => return Ok(pipe),
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 if !may_launch {
-                    return Err("pixelspool is not running".to_string());
+                    return Err("pxlspool is not running".to_string());
                 }
                 if !launched {
                     launch_app()?;
@@ -435,13 +435,13 @@ fn connect(may_launch: bool) -> Result<File, String> {
             }
             // Busy with another request. Wait until it is free.
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {}
-            Err(error) => return Err(format!("Could not connect to pixelspool: {error}")),
+            Err(error) => return Err(format!("Could not connect to pxlspool: {error}")),
         }
         if Instant::now() >= deadline {
             return Err(if launched {
-                "Launched pixelspool, but it did not respond within 10 seconds".to_string()
+                "Launched pxlspool, but it did not respond within 10 seconds".to_string()
             } else {
-                "Could not connect because pixelspool is handling another request. Try again later"
+                "Could not connect because pxlspool is handling another request. Try again later"
                     .to_string()
             });
         }
@@ -451,11 +451,11 @@ fn connect(may_launch: bool) -> Result<File, String> {
 
 fn launch_app() -> Result<(), String> {
     let executable = env::current_exe()
-        .map_err(|error| format!("Could not determine the location of pixelspool.exe: {error}"))?;
+        .map_err(|error| format!("Could not determine the location of pxlspool.exe: {error}"))?;
     let Some(directory) = executable.parent() else {
-        return Err("Could not determine the location of pixelspool.exe".to_string());
+        return Err("Could not determine the location of pxlspool.exe".to_string());
     };
-    let app = directory.join("pixelspool.exe");
+    let app = directory.join("pxlspool.exe");
     let application_name = wide_nul(app.as_os_str());
     let mut command_line = wide_nul(&launch_command_line(&app));
     let current_directory = wide_nul(directory.as_os_str());
@@ -678,11 +678,11 @@ mod tests {
                 }),
             ),
             (
-                &["start", "--window-title", "pixelspool-cli-test", "--max-duration", "5"],
+                &["start", "--window-title", "pxlspool-cli-test", "--max-duration", "5"],
                 Invocation::StartMatchingWindow {
                     start: start(None, 5),
                     filter: WindowFilter {
-                        title: Some("pixelspool-cli-test".to_string()),
+                        title: Some("pxlspool-cli-test".to_string()),
                         process: None,
                     },
                 },
@@ -779,9 +779,9 @@ mod tests {
     #[test]
     fn window_filter_matches_title_part_and_process_name_ignoring_case() {
         let windows = [
-            window(1, "pixelspool-cli-test A", Some("powershell.exe")),
+            window(1, "pxlspool-cli-test A", Some("powershell.exe")),
             window(2, "Untitled - Notepad", Some("Notepad.exe")),
-            window(3, "Administrator: PIXELSPOOL-CLI-TEST B", None),
+            window(3, "Administrator: PXLSPOOL-CLI-TEST B", None),
             window(4, "Windows PowerShell", Some("PowerShell.EXE")),
         ];
         for (title, process, hwnd) in [
@@ -818,9 +818,9 @@ mod tests {
     #[test]
     fn no_match_lists_every_window_and_several_matches_list_only_the_matches() {
         let windows = [
-            window(1, "pixelspool-cli-test A", Some("powershell.exe")),
+            window(1, "pxlspool-cli-test A", Some("powershell.exe")),
             window(2, "Untitled - Notepad", Some("Notepad.exe")),
-            window(3, "pixelspool-cli-test B", None),
+            window(3, "pxlspool-cli-test B", None),
         ];
 
         assert_eq!(
@@ -829,9 +829,9 @@ mod tests {
                 "ok": false,
                 "error": "No window matches the filter",
                 "candidates": [
-                    { "hwnd": 1, "title": "pixelspool-cli-test A", "process": "powershell.exe" },
+                    { "hwnd": 1, "title": "pxlspool-cli-test A", "process": "powershell.exe" },
                     { "hwnd": 2, "title": "Untitled - Notepad", "process": "Notepad.exe" },
-                    { "hwnd": 3, "title": "pixelspool-cli-test B", "process": null },
+                    { "hwnd": 3, "title": "pxlspool-cli-test B", "process": null },
                 ],
             }))
         );
@@ -841,8 +841,8 @@ mod tests {
                 "ok": false,
                 "error": "More than one window matches the filter. Specify the hwnd with --window",
                 "candidates": [
-                    { "hwnd": 1, "title": "pixelspool-cli-test A", "process": "powershell.exe" },
-                    { "hwnd": 3, "title": "pixelspool-cli-test B", "process": null },
+                    { "hwnd": 1, "title": "pxlspool-cli-test A", "process": "powershell.exe" },
+                    { "hwnd": 3, "title": "pxlspool-cli-test B", "process": null },
                 ],
             }))
         );
@@ -859,10 +859,10 @@ mod tests {
 
     #[test]
     fn launch_command_line_quotes_the_app_path_and_asks_for_a_background_start() {
-        let app = Path::new("C:\\Program Files\\pixelspool\\pixelspool.exe");
+        let app = Path::new("C:\\Program Files\\pxlspool\\pxlspool.exe");
         assert_eq!(
             launch_command_line(app),
-            OsString::from("\"C:\\Program Files\\pixelspool\\pixelspool.exe\" --background")
+            OsString::from("\"C:\\Program Files\\pxlspool\\pxlspool.exe\" --background")
         );
     }
 

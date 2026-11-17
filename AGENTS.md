@@ -1,6 +1,6 @@
-# pixelspool — development notes
+# pxlspool — development notes
 
-pixelspool is a Windows screen/app recorder (Tauri 2 + SvelteKit + Rust).
+pxlspool is a Windows screen/app recorder (Tauri 2 + SvelteKit + Rust).
 The repository lives in WSL, but all
 builds and the app itself run on **Windows** through WSL interop. Do not use
 Linux cargo/node for this project.
@@ -13,11 +13,11 @@ fails to create `node_modules/.bin` shims (verified on pnpm 10.30.1 and
 11.11.0), and pnpm 11's store project registry breaks on junctions to UNC.
 Builds therefore run in a **Windows-side build mirror**:
 
-- Mirror: `C:\Development\tools\pixelspool` (same layout as the WSL repo).
+- Mirror: `C:\Development\tools\pxlspool` (same layout as the WSL repo).
 - The WSL repo is the single source of truth. Never edit the mirror; it is
   overwritten by sync (`rsync -a --delete`, excluding `node_modules`, `.git`,
   `.claude`, `.agents`, `build`, `.svelte-kit`, `src-tauri/target`, `docs`).
-- `CARGO_TARGET_DIR=%LOCALAPPDATA%\pixelspool-target` keeps Rust build output
+- `CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target` keeps Rust build output
   out of the mirror (and preserves the build cache across mirror re-syncs).
   `CARGO_INCREMENTAL=0` is no longer needed — that was a 9P-share limitation.
 
@@ -34,29 +34,29 @@ quit the app and re-run `./dev.sh`.
 Build gates (run before every commit; run against the mirror after a sync):
 
 ```
-rsync -a --delete --exclude node_modules --exclude .git --exclude .claude --exclude .agents --exclude build --exclude .svelte-kit --exclude src-tauri/target --exclude docs "${REPO_ROOT:?Set REPO_ROOT to the WSL checkout}"/ /mnt/c/Development/tools/pixelspool/
-cmd.exe /c 'cd /d C:\Development\tools\pixelspool\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pixelspool-target&& cargo.exe check'
-cmd.exe /c 'cd /d C:\Development\tools\pixelspool\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pixelspool-target&& cargo.exe clippy -- -D warnings'
-cmd.exe /c 'cd /d C:\Development\tools\pixelspool && pnpm check'
+rsync -a --delete --exclude node_modules --exclude .git --exclude .claude --exclude .agents --exclude build --exclude .svelte-kit --exclude src-tauri/target --exclude docs "${REPO_ROOT:?Set REPO_ROOT to the WSL checkout}"/ /mnt/c/Development/tools/pxlspool/
+cmd.exe /c 'cd /d C:\Development\tools\pxlspool\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe check'
+cmd.exe /c 'cd /d C:\Development\tools\pxlspool\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe clippy -- -D warnings'
+cmd.exe /c 'cd /d C:\Development\tools\pxlspool && pnpm check'
 ```
 
 Release build:
 
 ```
-cmd.exe /c 'cd /d C:\Development\tools\pixelspool && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pixelspool-target&& pnpm tauri build'
+cmd.exe /c 'cd /d C:\Development\tools\pxlspool && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& pnpm tauri build'
 ```
 
 The build produces two binaries next to each other in the cargo target dir:
-the GUI `pixelspool.exe` and the console `pixelspool-cli.exe` (built from
-`src-tauri/src/bin/pixelspool-cli.rs`). `src-tauri/Cargo.toml` sets
-`default-run = "pixelspool"` so `cargo run` still starts the GUI.
+the GUI `pxlspool.exe` and the console `pxlspool-cli.exe` (built from
+`src-tauri/src/bin/pxlspool-cli.rs`). `src-tauri/Cargo.toml` sets
+`default-run = "pxlspool"` so `cargo run` still starts the GUI.
 
 If cargo changes `src-tauri/Cargo.lock` in the mirror, copy it back to the
 WSL repo (the repo is the source of truth, and the next sync would overwrite
 the mirror's copy):
 
 ```
-rsync -a /mnt/c/Development/tools/pixelspool/src-tauri/Cargo.lock "${REPO_ROOT:?Set REPO_ROOT to the WSL checkout}"/src-tauri/Cargo.lock
+rsync -a /mnt/c/Development/tools/pxlspool/src-tauri/Cargo.lock "${REPO_ROOT:?Set REPO_ROOT to the WSL checkout}"/src-tauri/Cargo.lock
 ```
 
 ## Known interop constraints
@@ -83,7 +83,7 @@ lossless recording but is not committed (~100MB). Use an **LGPL** build so
 the app can be distributed without GPL obligations: download
 `ffmpeg-master-latest-win64-lgpl.zip` from
 https://github.com/BtbN/FFmpeg-Builds/releases and place `bin/ffmpeg.exe`
-from the archive at that path. pixelspool only needs ffmpeg-native
+from the archive at that path. pxlspool only needs ffmpeg-native
 components (Ut Video, FLAC, rawvideo, MKV mux); the BtbN LGPL build was
 verified to include them (`ffmpeg -encoders` shows `utvideo` and `flac`,
 `ffmpeg -L` reports LGPL v3). Re-verify those two commands if switching
@@ -95,7 +95,7 @@ links it).
 
 `windows-capture` 2.0.1 is vendored at `src-tauri/vendor/windows-capture`
 and routed by `[patch.crates-io]` in `src-tauri/Cargo.toml`. The only
-change is in `src/encoder.rs`, marked `// pixelspool patch:`: it gives every
+change is in `src/encoder.rs`, marked `// pxlspool patch:`: it gives every
 video `MediaStreamSample` a one-frame duration, because Media Foundation
 otherwise infers a sample's duration from the gap before it and drops later
 samples that fall inside that span. To update windows-capture, copy the new

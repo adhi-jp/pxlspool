@@ -1,4 +1,4 @@
-// Named pipe server that accepts operations from pixelspool-cli.
+// Named pipe server that accepts operations from pxlspool-cli.
 // Only this app records; the CLI only sends requests and receives the results.
 
 use std::future::Future;

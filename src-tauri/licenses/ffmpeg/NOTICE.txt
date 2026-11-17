@@ -1,6 +1,6 @@
 FFmpeg bundled executable
 
-pixelspool includes ffmpeg.exe for lossless recording and finalization.
+pxlspool includes ffmpeg.exe for lossless recording and finalization.
 
 Executable inspected on 2026-10-24:
   Version: N-126168-gb16b5f2a01-20260815
@@ -21,7 +21,7 @@ Upstream license files:
   https://raw.githubusercontent.com/FFmpeg/FFmpeg/b16b5f2a01f3c4f8c9a7769d7a35e8b193946d3e/COPYING.LGPLv3
   https://raw.githubusercontent.com/FFmpeg/FFmpeg/b16b5f2a01f3c4f8c9a7769d7a35e8b193946d3e/COPYING.GPLv3
 
-The pixelspool repository's AGENTS.md documents BtbN FFmpeg-Builds and the
+The pxlspool repository's AGENTS.md documents BtbN FFmpeg-Builds and the
 ffmpeg-master-latest-win64-lgpl.zip package as the sidecar's build origin:
   https://github.com/BtbN/FFmpeg-Builds/releases
 Build recipes and dependency package scripts:

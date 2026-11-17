@@ -1,11 +1,11 @@
-// The wire format shared by the app (pipe server) and pixelspool-cli.
+// The wire format shared by the app (pipe server) and pxlspool-cli.
 // Both binaries compile this one file, so the format cannot drift apart.
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const PIPE_NAME: &str = r"\\.\pipe\pixelspool";
+pub const PIPE_NAME: &str = r"\\.\pipe\pxlspool";
 
 // settings.json and the start overrides use the same (lowercase) names.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]

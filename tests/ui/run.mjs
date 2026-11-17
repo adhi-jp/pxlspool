@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 if (process.platform !== "win32") throw new Error("Run this test with Windows Node in the build mirror (AGENTS.md).");
-const profile = await mkdtemp(join(tmpdir(), "pixelspool-ui-"));
+const profile = await mkdtemp(join(tmpdir(), "pxlspool-ui-"));
 let server, browser, deadline;
 try {
   let receive;

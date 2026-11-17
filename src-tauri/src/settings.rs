@@ -223,7 +223,7 @@ fn default_save_dir() -> String {
         .map(PathBuf::from)
         .unwrap_or_default()
         .join("Videos")
-        .join("pixelspool")
+        .join("pxlspool")
         .to_string_lossy()
         .into_owned()
 }
@@ -243,7 +243,7 @@ mod tests {
             .expect("system clock should be after the Unix epoch")
             .as_nanos();
         env::temp_dir().join(format!(
-            "pixelspool-{label}-{}-{unique}.json",
+            "pxlspool-{label}-{}-{unique}.json",
             std::process::id()
         ))
     }

@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    pixelspool_lib::run()
+    pxlspool_lib::run()
 }

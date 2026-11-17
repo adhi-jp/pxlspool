@@ -14,7 +14,7 @@ use tauri::Manager;
 use tauri_plugin_global_shortcut::{Shortcut, ShortcutEvent, ShortcutState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWMINNOACTIVE};
 
-// The argument pixelspool-cli adds when it launches the app.
+// The argument pxlspool-cli adds when it launches the app.
 const BACKGROUND_ARG: &str = "--background";
 
 // Whether the CLI launched the app. In that case, so as not to take focus, the window is
@@ -94,7 +94,7 @@ fn hotkey_handler(app: &tauri::AppHandle, shortcut: &Shortcut, event: ShortcutEv
 
     let app = app.clone();
     if let Err(error) = std::thread::Builder::new()
-        .name("pixelspool-hotkey-toggle".to_string())
+        .name("pxlspool-hotkey-toggle".to_string())
         .spawn(move || {
             if let Err(error) = recording::toggle_from_hotkey(&app) {
                 eprintln!("Failed to run the hotkey action: {error}");
@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn background_launch_is_detected_only_with_the_background_argument() {
-        let app = "C:\\pixelspool\\pixelspool.exe";
+        let app = "C:\\pxlspool\\pxlspool.exe";
         assert!(launched_in_background([app, "--background"]));
         assert!(!launched_in_background([app]));
     }

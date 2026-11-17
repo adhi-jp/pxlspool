@@ -84,7 +84,7 @@
       <rect x="2" y="2" width="12" height="12" rx="3" stroke="currentColor" />
       <circle cx="8" cy="8" r="3" fill="currentColor" />
     </svg>
-    <span>pixelspool</span>
+    <span>pxlspool</span>
   </div>
   <div class="caption-buttons">
     {#if onsettings}
