@@ -214,6 +214,23 @@ await test("announcer repeats the visible saved message after stopping", async (
   assert(!find(".saved-row").hasAttribute("aria-live"), "Saved row is still a live region");
 });
 
+await test("stopping clears the warning so the completed status does not change the announcement", async () => {
+  mock.status = { ...idle, recording: true, warning: "Disk space is low" };
+  await poll();
+  assert(announced() === "Recording Disk space is low", `Warning while recording not announced: ${announced()}`);
+  mock.handlers.set("stop_recording", () => savedFile);
+  await click(find(".record-button"));
+  const visible = squash(find(".saved").textContent);
+  assert(visible.includes(savedFile), `Saved message missing: ${visible}`);
+  assert(!find(".warning"), "A stale warning is still shown after stopping");
+  assert(announced() === visible, `Announcer kept the stale warning: ${announced()}`);
+  const node = announcer();
+  mock.status = { ...idle, saved_path: savedFile };
+  await poll();
+  assert(announcer() === node && announced() === visible, `Completed status changed the announcement: ${announced()}`);
+  assert(!find(".warning"), "Completed status showed a warning");
+});
+
 await test("announcer appends a warning to the saved message and ignores repeated status", async () => {
   mock.status = { ...idle, warning: "Cannot record audio" };
   await poll();

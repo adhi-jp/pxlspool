@@ -409,6 +409,8 @@
       errorMessage = formatError(error);
     } finally {
       recording = false;
+      // The backend also clears the warning when recording completes; match it so it does not change at the next poll.
+      warningMessage = "";
       busy = false;
     }
     await restoreFocus(() => recordButton, returnFocus);
