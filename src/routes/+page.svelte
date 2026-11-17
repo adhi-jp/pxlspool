@@ -163,6 +163,23 @@
     "MEDIATRACKPREVIOUS",
   ]);
   let hotkeyDisplay = $derived(formatHotkey(settings.hotkey));
+  let savedPrefix = $derived(
+    savedByTimeLimit
+      ? "Stopped at the time limit. Saved to:"
+      : savedByHotkey
+        ? "Stopped by the hotkey. Saved to:"
+        : "Saved to:",
+  );
+  // Announce only the recording outcome, in one region that the page switch does not recreate.
+  // The elapsed time is not included. Errors are handled by role="alert".
+  let announcement = $derived(
+    [
+      recording ? "Recording" : savedPath ? `${savedPrefix} ${savedPath}` : "",
+      warningMessage,
+    ]
+      .filter(Boolean)
+      .join(" "),
+  );
 
   const codecLabels: Record<Codec, string> = {
     h264: "H.264",
@@ -927,20 +944,16 @@
           {/if}
 
           {#if recording && !busy}
-            <p class="recording" aria-live="polite">
+            <p class="recording">
               <span class="dot" aria-hidden="true"></span>
               Recording {formatElapsed(elapsedSeconds)}
             </p>
           {/if}
 
           {#if savedPath}
-            <div class="saved-row" aria-live="polite">
+            <div class="saved-row">
               <p class="saved" title={savedPath}>
-                {savedByTimeLimit
-                  ? "Stopped at the time limit. Saved to:"
-                  : savedByHotkey
-                    ? "Stopped by the hotkey. Saved to:"
-                    : "Saved to:"}
+                {savedPrefix}
                 {savedPath}
               </p>
               <button
@@ -957,7 +970,7 @@
           {/if}
 
           {#if warningMessage}
-            <p class="warning" role="status">{warningMessage}</p>
+            <p class="warning">{warningMessage}</p>
           {/if}
 
           {#if errorMessage}
@@ -1148,6 +1161,7 @@
       </section>
     {/if}
   </main>
+  <p class="visually-hidden" role="status">{announcement}</p>
 </div>
 
 <style>

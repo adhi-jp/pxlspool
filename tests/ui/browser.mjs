@@ -166,6 +166,79 @@ await test("record button leaves focus alone when the user moved it during start
   assert(document.activeElement === caption, "Start stole deliberately moved focus");
 });
 
+const announcers = () => [...document.querySelectorAll('[role="status"]')];
+const announcer = () => announcers()[0];
+const announced = () => announcer()?.textContent.trim();
+const squash = (text) => text.replace(/\s+/g, " ").trim();
+const savedFile = "C:\\Videos\\out.mp4";
+
+await test("a single persistent status announcer exists outside the main view and starts empty", async () => {
+  assert(announcers().length === 1, `Expected one status region, found ${announcers().length}`);
+  assert(!announcer().closest("main"), "Announcer lives inside the switched content");
+  assert(find(".app").contains(announcer()), "Announcer is outside the app");
+  assert(announced() === "", `Announcer not empty: ${announced()}`);
+});
+
+await test("announcer says recording without the elapsed time and the timer is not a live region", async () => {
+  const realNow = Date.now;
+  try {
+    await click(find(".record-button"));
+    assert(announced() === "Recording", `Wrong announcement while recording: ${announced()}`);
+    const node = announcer();
+    Date.now = () => realNow() + 3000;
+    const elapsed = [...timers.values()].filter((t) => t.delay === 250);
+    assert(elapsed.length > 0, "Elapsed timer not installed");
+    for (let i = 0; i < 3; i++) {
+      elapsed.forEach((t) => t.callback());
+      await settle();
+    }
+    assert(find(".recording")?.textContent.includes("00:03"), "Elapsed timer did not advance");
+    assert(announcer() === node && announced() === "Recording", `Timer changed the announcement: ${announced()}`);
+    assert(!find(".recording").hasAttribute("aria-live"), "Elapsed timer is still a live region");
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+await test("announcer repeats the visible saved message after stopping", async () => {
+  mock.handlers.set("stop_recording", () => savedFile);
+  await click(find(".record-button"));
+  await click(find(".record-button"));
+  const visible = squash(find(".saved").textContent);
+  assert(visible.includes(savedFile), `Saved message missing: ${visible}`);
+  assert(announced() === visible, `Announcer differs from the saved message: ${announced()} / ${visible}`);
+  assert(!find(".saved-row").hasAttribute("aria-live"), "Saved row is still a live region");
+});
+
+await test("announcer appends a warning to the saved message and ignores repeated status", async () => {
+  mock.status = { ...idle, warning: "Cannot record audio" };
+  await poll();
+  assert(announced() === "Cannot record audio", `Warning alone not announced: ${announced()}`);
+  assert(!find(".warning").hasAttribute("role"), "Warning keeps its own status role");
+  mock.status = { ...idle, saved_path: savedFile, warning: "Cannot record audio" };
+  await poll();
+  const saved = squash(find(".saved").textContent);
+  assert(announced() === `${saved} Cannot record audio`, `Warning not appended: ${announced()}`);
+  const node = announcer();
+  await poll();
+  await poll();
+  assert(announcer() === node && announced() === `${saved} Cannot record audio`, `Repeated status changed the announcement: ${announced()}`);
+});
+
+await test("announcer survives opening and closing settings unchanged", async () => {
+  mock.status = { ...idle, saved_path: savedFile, saved_by_hotkey: true };
+  await poll();
+  const node = announcer();
+  const text = announced();
+  assert(text.includes("Stopped by the hotkey") && text.includes(savedFile), `Unexpected announcement: ${text}`);
+  await click(gear());
+  assert(find(".settings-page"), "Settings did not open");
+  assert(announcers().length === 1 && announcer() === node && announced() === text, "Announcer changed while settings were open");
+  await click(gear());
+  assert(find(".main-view"), "Main page did not return");
+  assert(announcers().length === 1 && announcer() === node && announced() === text, "Announcer was recreated or changed on return");
+});
+
 await test("hotkey cancellation queues restoration after pending capture", async () => {
   await click(gear());
   const begin = deferred();
