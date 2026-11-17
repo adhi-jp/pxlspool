@@ -280,6 +280,39 @@ await test("ordinary settings save preserves control focus", async () => {
   assert(document.activeElement === checkbox, "Ordinary save lost keyboard focus");
 });
 
+const saveDirApplied = () => argsOf("update_settings").map((args) => args.settings.save_dir);
+
+for (const via of ["form submission", "apply button click"]) {
+  await test(`save folder applies once through ${via} and keeps focus`, async () => {
+    await click(gear());
+    const input = find("#save-dir");
+    assert(input?.form, "Save folder input is not inside a form");
+    const button = input.form.querySelector("button");
+    assert(button?.textContent.trim() === "Apply" && button.type === "submit", "Apply is not the form's submit button");
+    const before = saveDirApplied().length;
+    const save = deferred();
+    mock.handlers.set("update_settings", (args) => { mock.settings = { ...args.settings }; return save.promise; });
+    input.focus();
+    input.value = "D:\\Clips";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    assert(saveDirApplied().length === before, "Typing applied the draft");
+    if (via === "form submission") {
+      input.form.requestSubmit();
+      await settle();
+    } else {
+      await click(button);
+    }
+    assert(find("fieldset.settings").disabled, "Save did not disable settings");
+    await frame();
+    save.resolve();
+    await settle();
+    const applied = saveDirApplied().slice(before);
+    assert(applied.length === 1 && applied[0] === "D:\\Clips", `Wrong saves: ${JSON.stringify(applied)}`);
+    assert(document.activeElement === (via === "form submission" ? input : button), "Save lost keyboard focus");
+  });
+}
+
 for (const destination of ["main", "caption"]) {
   await test(`settings save preserves navigation to ${destination}`, async () => {
     await click(gear());

@@ -483,6 +483,11 @@
     await persistSettings();
   }
 
+  function submitSaveDir(event: SubmitEvent) {
+    event.preventDefault();
+    void applySaveDir();
+  }
+
   async function applySaveDir() {
     settings = { ...settings, save_dir: saveDirDraft };
     await persistSettings();
@@ -1064,10 +1069,10 @@
 
           <div class="field field-wide">
             <label for="save-dir">Save folder</label>
-            <div class="inline">
+            <form class="inline" onsubmit={submitSaveDir}>
               <input id="save-dir" type="text" bind:value={saveDirDraft} />
-              <button type="button" class="secondary" onclick={applySaveDir}>Apply</button>
-            </div>
+              <button type="submit" class="secondary">Apply</button>
+            </form>
           </div>
 
           <div class="checkbox-grid">
