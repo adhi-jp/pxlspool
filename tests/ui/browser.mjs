@@ -91,6 +91,81 @@ await test("pre-start status response cannot undo successful start", async () =>
   assert(find(".record-button").textContent.includes("Stop recording"), "Stale poll undid start");
 });
 
+// Focus fixup for a control that became disabled runs when a frame is rendered.
+const frame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+const revealButton = () => [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Open folder");
+
+await test("starting a recording returns focus to the record button", async () => {
+  const start = deferred();
+  mock.handlers.set("start_recording", () => start.promise);
+  await click(find(".record-button"));
+  assert(find(".record-button").disabled, "Record button stayed enabled during start");
+  await frame();
+  assert(document.activeElement !== find(".record-button"), "Focus was not lost during start");
+  start.resolve();
+  await settle();
+  assert(find(".record-button").textContent.includes("Stop recording"), "Start did not reach recording");
+  assert(document.activeElement === find(".record-button"), "Start lost keyboard focus");
+});
+
+await test("stopping a recording returns focus to the record button", async () => {
+  await click(find(".record-button"));
+  assert(find(".record-button").textContent.includes("Stop recording"), "Start did not reach recording");
+  const stop = deferred();
+  mock.handlers.set("stop_recording", () => stop.promise);
+  await click(find(".record-button"));
+  assert(find(".record-button").disabled, "Record button stayed enabled during stop");
+  await frame();
+  assert(document.activeElement !== find(".record-button"), "Focus was not lost during stop");
+  stop.resolve("C:\\Videos\\out.mp4");
+  await settle();
+  assert(find(".record-button").textContent.includes("Start recording"), "Stop did not leave recording");
+  assert(document.activeElement === find(".record-button"), "Stop lost keyboard focus");
+});
+
+await test("window list refresh returns focus to the refresh button", async () => {
+  await click(find('input[name="capture-mode"][value="window"]'));
+  const refresh = deferred();
+  mock.handlers.set("list_windows", () => refresh.promise);
+  const button = find('button[aria-label="Refresh window list"]');
+  await click(button);
+  assert(find("fieldset.target").disabled, "Refresh did not disable the target controls");
+  await frame();
+  assert(document.activeElement !== button, "Focus was not lost during refresh");
+  refresh.resolve([{ hwnd: 42, title: "Window" }]);
+  await settle();
+  assert(!find("fieldset.target").disabled, "Refresh did not finish");
+  assert(document.activeElement === find('button[aria-label="Refresh window list"]'), "Refresh lost keyboard focus");
+});
+
+await test("revealing the saved file returns focus to the reveal button", async () => {
+  mock.handlers.set("stop_recording", () => "C:\\Videos\\out.mp4");
+  await click(find(".record-button"));
+  await click(find(".record-button"));
+  assert(revealButton(), "Saved file row missing");
+  const reveal = deferred();
+  mock.handlers.set("reveal_in_folder", () => reveal.promise);
+  await click(revealButton());
+  assert(revealButton().disabled, "Reveal button stayed enabled during reveal");
+  await frame();
+  assert(document.activeElement !== revealButton(), "Focus was not lost during reveal");
+  reveal.resolve();
+  await settle();
+  assert(document.activeElement === revealButton(), "Reveal lost keyboard focus");
+});
+
+await test("record button leaves focus alone when the user moved it during start", async () => {
+  const start = deferred();
+  mock.handlers.set("start_recording", () => start.promise);
+  await click(find(".record-button"));
+  const caption = find('button[aria-label="Minimize"]');
+  caption.focus();
+  start.resolve();
+  await settle();
+  assert(find(".record-button").textContent.includes("Stop recording"), "Start did not reach recording");
+  assert(document.activeElement === caption, "Start stole deliberately moved focus");
+});
+
 await test("hotkey cancellation queues restoration after pending capture", async () => {
   await click(gear());
   const begin = deferred();

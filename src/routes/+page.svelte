@@ -93,6 +93,9 @@
   // The page being shown. The app always starts on the main page at launch.
   let page = $state<"main" | "settings">("main");
   let settingsButton = $state<HTMLButtonElement>();
+  let recordButton = $state<HTMLButtonElement>();
+  let refreshButton = $state<HTMLButtonElement>();
+  let revealButton = $state<HTMLButtonElement>();
   let settingsHeading = $state<HTMLHeadingElement>();
   let settingsPage = $state<HTMLElement>();
   let contentArea = $state<HTMLElement>();
@@ -319,6 +322,23 @@
     }
   }
 
+  // Return focus that was lost to disabling during processing to the button that was used.
+  // Return it only if that button had focus when used and focus is still lost now.
+  function focusedOrNull(button: HTMLElement | undefined) {
+    return button && document.activeElement === button ? button : null;
+  }
+
+  async function restoreFocus(
+    target: () => HTMLElement | undefined,
+    returnFocus: Element | null,
+  ) {
+    if (!returnFocus) return;
+    await tick();
+    const active = document.activeElement;
+    const focusLost = !active || active === document.body || active === returnFocus;
+    if (focusLost) target()?.focus();
+  }
+
   async function startRecording() {
     recordingOperation++;
     const target = selectedTarget();
@@ -332,6 +352,7 @@
       return;
     }
 
+    let returnFocus = focusedOrNull(recordButton);
     busy = true;
     errorMessage = "";
     savedPath = "";
@@ -345,16 +366,20 @@
     } catch (error) {
       errorMessage = formatError(error);
       if (page === "settings") {
+        // If the user moved to the settings page, showMainPage decides the focus.
+        returnFocus = null;
         const focusInside = settingsPage?.contains(document.activeElement) ?? false;
         void showMainPage(focusInside);
       }
     } finally {
       busy = false;
     }
+    await restoreFocus(() => recordButton, returnFocus);
   }
 
   async function stopRecording() {
     recordingOperation++;
+    const returnFocus = focusedOrNull(recordButton);
     busy = true;
     errorMessage = "";
     stopElapsedTimer();
@@ -369,9 +394,11 @@
       recording = false;
       busy = false;
     }
+    await restoreFocus(() => recordButton, returnFocus);
   }
 
   async function refreshWindows() {
+    const returnFocus = focusedOrNull(refreshButton);
     busy = true;
     errorMessage = "";
 
@@ -382,6 +409,7 @@
     } finally {
       busy = false;
     }
+    await restoreFocus(() => refreshButton, returnFocus);
   }
 
   async function loadWindows() {
@@ -471,6 +499,7 @@
 
   async function revealSavedFile() {
     if (!savedPath) return;
+    const returnFocus = focusedOrNull(revealButton);
     busy = true;
     errorMessage = "";
     try {
@@ -480,6 +509,7 @@
     } finally {
       busy = false;
     }
+    await restoreFocus(() => revealButton, returnFocus);
   }
 
   function startElapsedTimer() {
@@ -868,6 +898,7 @@
                 <button
                   type="button"
                   class="ghost refresh"
+                  bind:this={refreshButton}
                   aria-label="Refresh window list"
                   title="Refresh window list"
                   onclick={refreshWindows}
@@ -882,6 +913,7 @@
         <button
           class="record-button"
           class:stop={recording}
+          bind:this={recordButton}
           disabled={busy || selectingRegion || (!recording && !targetIsSelected())}
           onclick={toggleRecording}
         >
@@ -914,6 +946,7 @@
               <button
                 type="button"
                 class="secondary"
+                bind:this={revealButton}
                 disabled={busy || recording}
                 onclick={revealSavedFile}
               >
