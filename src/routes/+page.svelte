@@ -213,9 +213,9 @@
   let statusTimer: ReturnType<typeof setInterval> | undefined;
   let polling = false;
   let recordingOperation = 0;
-  // The monitor or window target last sent to the hotkey, and whether the last value sent was null.
+  // The previous monitor or window to restore when leaving region mode.
   let lastNonRegionHotkeyTarget: CaptureTarget | undefined;
-  let hotkeyTargetCleared = false;
+  let wasRegionMode = false;
 
   onMount(() => {
     startStatusPolling();
@@ -226,16 +226,12 @@
   $effect(() => {
     if (!initialized) return;
     const target = selectedTarget();
-    let next: CaptureTarget | null | undefined = target;
-    if (target === undefined) {
-      // In region mode with no region selected, send no target so the hotkey does not record the previous target.
-      // With nothing selected in other modes, keep the previous target. If region mode cleared the target, return to the previous monitor or window.
-      if (captureMode === "region") next = null;
-      else if (hotkeyTargetCleared) next = lastNonRegionHotkeyTarget;
-    }
+    const inRegionMode = captureMode === "region";
+    const fallback = wasRegionMode ? lastNonRegionHotkeyTarget ?? null : undefined;
+    wasRegionMode = inRegionMode;
+    if (target && target.kind !== "region") lastNonRegionHotkeyTarget = target;
+    const next = target ?? (inRegionMode ? null : fallback);
     if (next === undefined) return;
-    hotkeyTargetCleared = next === null;
-    if (next && next.kind !== "region") lastNonRegionHotkeyTarget = next;
     void invoke("set_hotkey_target", { target: next }).catch((error) => {
       errorMessage = formatError(error);
     });

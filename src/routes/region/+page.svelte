@@ -5,7 +5,7 @@
   // The selection is in physical pixels from this screen (= monitor) top-left. Width and height are even.
   type Rect = { x: number; y: number; width: number; height: number };
   type Point = { x: number; y: number };
-  type Drag = { mode: string; start: Point; origin: Rect | null };
+  type Drag = { pointerId: number; mode: string; start: Point; origin: Rect | null };
 
   // 8 handles. Each moves the edges for the directions (n/s/e/w) in its name.
   const handles = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
@@ -91,8 +91,8 @@
 
   function pointOf(event: PointerEvent): Point {
     return {
-      x: clamp(Math.round(event.clientX * dpr), 0, maxX),
-      y: clamp(Math.round(event.clientY * dpr), 0, maxY),
+      x: Math.round(event.clientX * dpr),
+      y: Math.round(event.clientY * dpr),
     };
   }
 
@@ -131,22 +131,27 @@
 
   function handlePointerDown(event: PointerEvent) {
     const target = event.target as Element;
-    if (event.button !== 0 || target.closest(".toolbar")) return;
+    if (drag || event.button !== 0 || target.closest(".toolbar")) return;
     const handle = target.closest<HTMLElement>("[data-handle]")?.dataset.handle;
     const inside = selection !== null && target.closest(".selection") !== null;
-    drag = { mode: handle ?? (inside ? "move" : "draw"), start: pointOf(event), origin: selection };
+    drag = {
+      pointerId: event.pointerId,
+      mode: handle ?? (inside ? "move" : "draw"),
+      start: pointOf(event),
+      origin: selection,
+    };
     surface?.setPointerCapture(event.pointerId);
   }
 
   function handlePointerMove(event: PointerEvent) {
-    if (!drag) return;
+    if (drag?.pointerId !== event.pointerId) return;
     const { mode, start, origin } = drag;
     const point = pointOf(event);
     const dx = point.x - start.x;
     const dy = point.y - start.y;
     if (mode === "draw") {
-      const [x, width] = span(start.x, point.x);
-      const [y, height] = span(start.y, point.y);
+      const [x, width] = span(clamp(start.x, 0, maxX), clamp(point.x, 0, maxX));
+      const [y, height] = span(clamp(start.y, 0, maxY), clamp(point.y, 0, maxY));
       selection = width >= 2 && height >= 2 ? { x, y, width, height } : null;
     } else if (origin && mode === "move") {
       selection = {
@@ -166,8 +171,9 @@
       : "No region selected for recording";
   }
 
-  function endDrag() {
-    if (drag) announceSelection();
+  function endDrag(event: PointerEvent) {
+    if (drag?.pointerId !== event.pointerId) return;
+    announceSelection();
     drag = null;
   }
 
@@ -247,6 +253,7 @@
   onpointermove={handlePointerMove}
   onpointerup={endDrag}
   onpointercancel={endDrag}
+  onlostpointercapture={endDrag}
 >
   {#if box}
     <div

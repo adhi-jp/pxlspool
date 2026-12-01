@@ -438,6 +438,16 @@ await test("window mode without a window restores the hotkey target cleared by r
   assert(same(hotkeyTarget(), monitor), `Hotkey target not restored: ${JSON.stringify(hotkeyTarget())}`);
 }, { setup: () => mock.handlers.set("list_windows", () => []) });
 
+await test("leaving a selected region for an empty window list restores the monitor hotkey", async () => {
+  await click(modeRadio("region"));
+  mock.handlers.set("select_region", () => firstRegion);
+  await click(regionButton());
+  assert(same(hotkeyTarget(), { kind: "region", ...firstRegion }), "Region was not published");
+  await click(modeRadio("window"));
+  assert(find(".record-button").disabled, "Empty window list enabled recording");
+  assert(same(hotkeyTarget(), { kind: "monitor", monitor_index: 1 }), "Hidden region is still active");
+}, { setup: () => mock.handlers.set("list_windows", () => []) });
+
 await test("empty window mode after clearing a region restores the preceding monitor target", async () => {
   const monitor = { kind: "monitor", monitor_index: 1 };
   assert(same(hotkeyTarget(), monitor), "Initial monitor target missing");
@@ -473,9 +483,9 @@ await test("monitor mode without a monitor sends no hotkey target", async () => 
 const surface = () => find(".overlay");
 const toolbarButton = (label) => [...document.querySelectorAll(".toolbar button")].find((b) => b.textContent.trim() === label);
 const finishes = () => argsOf("finish_region_select").map((args) => args.region);
-const pointer = (target, type, x, y) => target.dispatchEvent(new PointerEvent(type, {
+const pointer = (target, type, x, y, options = {}) => target.dispatchEvent(new PointerEvent(type, {
   bubbles: true, cancelable: true, composed: true, pointerId: 1, pointerType: "mouse", isPrimary: true,
-  button: type === "pointermove" ? -1 : 0, buttons: type === "pointerup" ? 0 : 1, clientX: x, clientY: y,
+  button: type === "pointermove" ? -1 : 0, buttons: type === "pointerup" ? 0 : 1, clientX: x, clientY: y, ...options,
 }));
 // Press on whatever a real pointer would hit, then move and release on the capturing overlay.
 async function drag([x0, y0], [x1, y1]) {
@@ -617,6 +627,29 @@ await overlayTest("region drag inside moves and drag outside redraws, within the
   const outside = await drag([500, 400], [450, 350]);
   assert(!outside.closest(".selection, .toolbar"), "Redraw started on the selection");
   assertSelection({ x: 450, y: 350, width: 50, height: 50 }, "redraw");
+});
+
+await overlayTest("a second contact cannot replace or end a region drag", async () => {
+  const first = { pointerType: "touch", pointerId: 11 };
+  const second = { pointerType: "touch", pointerId: 12, isPrimary: false };
+  // Synthetic touch contacts are not registered with the browser's pointer capture implementation.
+  surface().setPointerCapture = () => {};
+  pointer(surface(), "pointerdown", 100, 100, first);
+  pointer(surface(), "pointermove", 180, 140, first);
+  pointer(surface(), "pointerdown", 300, 250, second);
+  pointer(surface(), "pointermove", 400, 350, second);
+  pointer(surface(), "pointercancel", 400, 350, second);
+  pointer(surface(), "pointermove", 300, 240, first);
+  pointer(surface(), "pointerup", 300, 240, first);
+  await settle();
+  assertSelection({ x: 100, y: 100, width: 200, height: 140 }, "original contact");
+});
+
+await overlayTest("an off-center handle drag can extend to the display edge", async () => {
+  await drag([100, 100], [300, 240]);
+  const target = await drag([303, 170], [innerWidth + 20, 170]);
+  assert(target.dataset.handle === "e", "Drag missed the east handle");
+  assertSelection({ x: 100, y: 100, width: Math.floor((innerWidth - 100) / 2) * 2, height: 140 }, "edge");
 });
 
 await overlayTest("region keyboard moves, resizes and confirms once", async () => {
