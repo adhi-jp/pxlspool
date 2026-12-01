@@ -94,14 +94,14 @@ links it).
 ## Vendored dependency: windows-capture
 
 `windows-capture` 2.0.1 is vendored at `src-tauri/vendor/windows-capture`
-and routed by `[patch.crates-io]` in `src-tauri/Cargo.toml`. The only
-change is in `src/encoder.rs`, marked `// pxlspool patch:`: it gives every
-video `MediaStreamSample` a one-frame duration, because Media Foundation
-otherwise infers a sample's duration from the gap before it and drops later
-samples that fall inside that span. To update windows-capture, copy the new
+and routed by `[patch.crates-io]` in `src-tauri/Cargo.toml`. The local
+changes in `src/encoder.rs` are marked `// pxlspool patch:`. They give
+each video sample a one-frame duration, limit keep-alive copies when the
+video consumer stalls, and surface transcoder exits during recording.
+To update windows-capture, copy the new
 release's `Cargo.toml`, `LICENCE`, `README.md`, `src/` and `examples/` into
 the vendor directory, re-apply the marked patch, keep `LICENCE`, and
-re-verify MP4 recordings (pauses and steady motion). While the patch entry
+re-verify MP4 recordings (pauses, steady motion, and encoder failure). While the patch entry
 exists, do not run `cargo update -p windows-capture` expecting it to pick up
 a registry version.
 

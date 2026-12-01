@@ -698,7 +698,8 @@ pub struct VideoEncoder {
 
     // Transcode worker
     transcode_thread: Option<JoinHandle<Result<(), VideoEncoderError>>>,
-    error_notify: Arc<AtomicBool>,
+    // pxlspool patch: one repeat may follow progress by the video consumer.
+    video_progress: Arc<AtomicBool>,
 
     // Feature toggles
     is_video_disabled: bool,
@@ -772,6 +773,7 @@ impl VideoEncoder {
         audio_block_align: u32,
         audio_sample_rate: u32,
         video_frame_duration_ticks: i64,
+        video_progress: Arc<AtomicBool>,
     ) -> Result<i64, VideoEncoderError> {
         let token = media_stream_source.SampleRequested(&TypedEventHandler::<
             MediaStreamSource,
@@ -832,6 +834,7 @@ impl VideoEncoder {
             } else {
                 let request_clone = request;
                 let frame_receiver = frame_receiver.clone();
+                let video_progress = video_progress.clone();
                 ThreadPool::RunWithPriorityAndOptionsAsync(
                     &WorkItemHandler::new(move |_| {
                         let value = frame_receiver.lock().recv();
@@ -852,6 +855,7 @@ impl VideoEncoder {
                                     sample.SetDuration(TimeSpan { Duration: video_frame_duration_ticks })?;
                                 }
                                 request_clone.SetSample(&sample)?;
+                                video_progress.store(true, atomic::Ordering::Relaxed);
                             }
                             Ok(None) | Err(_) => {
                                 request_clone.SetSample(None)?;
@@ -934,6 +938,7 @@ impl VideoEncoder {
         let frame_receiver = Arc::new(Mutex::new(frame_receiver_raw));
         let audio_receiver = Arc::new(Mutex::new(audio_receiver_raw));
 
+        let video_progress = Arc::new(AtomicBool::new(true));
         let sample_requested = Self::attach_sample_requested_handlers(
             &media_stream_source,
             is_video_disabled,
@@ -943,6 +948,7 @@ impl VideoEncoder {
             audio_block_align,
             audio_sr,
             video_frame_duration_ticks(&video_encoding_properties_cfg)?,
+            video_progress.clone(),
         )?;
 
         let media_transcoder = MediaTranscoder::new()?;
@@ -964,18 +970,10 @@ impl VideoEncoder {
             )?
             .join()?;
 
-        let error_notify = Arc::new(AtomicBool::new(false));
-        let transcode_thread = thread::spawn({
-            let error_notify = error_notify.clone();
-            move || -> Result<(), VideoEncoderError> {
-                let result = transcode.TranscodeAsync();
-                if result.is_err() {
-                    error_notify.store(true, atomic::Ordering::Relaxed);
-                }
-                result?.join()?;
-                drop(media_transcoder);
-                Ok(())
-            }
+        let transcode_thread = thread::spawn(move || {
+            transcode.TranscodeAsync()?.join()?;
+            drop(media_transcoder);
+            Ok(())
         });
 
         Ok(Self {
@@ -986,7 +984,7 @@ impl VideoEncoder {
             media_stream_source,
             starting,
             transcode_thread: Some(transcode_thread),
-            error_notify,
+            video_progress,
             is_video_disabled,
             is_audio_disabled,
             audio_sample_rate: audio_sr,
@@ -1084,6 +1082,7 @@ impl VideoEncoder {
         let frame_receiver = Arc::new(Mutex::new(frame_receiver_raw));
         let audio_receiver = Arc::new(Mutex::new(audio_receiver_raw));
 
+        let video_progress = Arc::new(AtomicBool::new(true));
         let sample_requested = Self::attach_sample_requested_handlers(
             &media_stream_source,
             is_video_disabled,
@@ -1093,6 +1092,7 @@ impl VideoEncoder {
             audio_block_align,
             audio_sr,
             video_frame_duration_ticks(&video_encoding_properties_cfg)?,
+            video_progress.clone(),
         )?;
 
         let media_transcoder = MediaTranscoder::new()?;
@@ -1102,18 +1102,10 @@ impl VideoEncoder {
             .PrepareMediaStreamSourceTranscodeAsync(&media_stream_source, &stream, &media_encoding_profile)?
             .join()?;
 
-        let error_notify = Arc::new(AtomicBool::new(false));
-        let transcode_thread = thread::spawn({
-            let error_notify = error_notify.clone();
-            move || -> Result<(), VideoEncoderError> {
-                let result = transcode.TranscodeAsync();
-                if result.is_err() {
-                    error_notify.store(true, atomic::Ordering::Relaxed);
-                }
-                result?.join()?;
-                drop(media_transcoder);
-                Ok(())
-            }
+        let transcode_thread = thread::spawn(move || {
+            transcode.TranscodeAsync()?.join()?;
+            drop(media_transcoder);
+            Ok(())
         });
 
         Ok(Self {
@@ -1124,7 +1116,7 @@ impl VideoEncoder {
             media_stream_source,
             starting,
             transcode_thread: Some(transcode_thread),
-            error_notify,
+            video_progress,
             is_video_disabled,
             is_audio_disabled,
             audio_sample_rate: audio_sr,
@@ -1186,9 +1178,29 @@ impl VideoEncoder {
         Ok(SendDirectX::new(cache.surface.0.clone()))
     }
 
+    // pxlspool patch: check the worker itself so asynchronous errors are also observed.
+    /// Reports a transcoder that exited before the producer signaled end of stream.
+    pub fn check_transcode(&mut self) -> Result<(), VideoEncoderError> {
+        if self.transcode_thread.as_ref().is_some_and(|worker| !worker.is_finished()) {
+            return Ok(());
+        }
+        if let Some(worker) = self.transcode_thread.take() {
+            worker.join().map_err(|_| std::io::Error::other("Transcode thread panicked"))??;
+        }
+        Err(std::io::Error::other("Transcoder stopped before end of stream").into())
+    }
+
+    // pxlspool patch: take the credit before copying the frame, so a concurrently
+    // completed sample can grant the next credit. Real and final frames bypass it.
+    /// Allows one keep-alive frame initially and after video samples are consumed.
+    pub fn take_video_progress(&self) -> bool {
+        self.video_progress.swap(false, atomic::Ordering::Relaxed)
+    }
+
     /// Sends a video frame (DirectX). Returns immediately.
     #[inline]
     pub fn send_frame(&mut self, frame: &Frame) -> Result<(), VideoEncoderError> {
+        self.check_transcode()?;
         if self.is_video_disabled {
             return Err(VideoEncoderError::VideoDisabled);
         }
@@ -1210,12 +1222,6 @@ impl VideoEncoder {
 
         self.frame_sender.send(Some((VideoEncoderSource::DirectX(surface), timestamp)))?;
 
-        if self.error_notify.load(atomic::Ordering::Relaxed)
-            && let Some(t) = self.transcode_thread.take()
-        {
-            t.join().expect("Failed to join transcode thread")?;
-        }
-
         Ok(())
     }
 
@@ -1223,6 +1229,7 @@ impl VideoEncoder {
     /// Audio timestamp is derived from total samples sent so far (monotonic).
     #[inline]
     pub fn send_frame_with_audio(&mut self, frame: &mut Frame, audio_buffer: &[u8]) -> Result<(), VideoEncoderError> {
+        self.check_transcode()?;
         if self.is_video_disabled {
             return Err(VideoEncoderError::VideoDisabled);
         }
@@ -1258,12 +1265,6 @@ impl VideoEncoder {
         // Advance counter after stamping
         self.audio_samples_sent = self.audio_samples_sent.saturating_add(frames_in_buf as u64);
 
-        if self.error_notify.load(atomic::Ordering::Relaxed)
-            && let Some(t) = self.transcode_thread.take()
-        {
-            t.join().expect("Failed to join transcode thread")?;
-        }
-
         Ok(())
     }
 
@@ -1271,6 +1272,7 @@ impl VideoEncoder {
     /// Windows expects BGRA and bottom-to-top layout for this path.
     #[inline]
     pub fn send_frame_buffer(&mut self, buffer: &[u8], timestamp: i64) -> Result<(), VideoEncoderError> {
+        self.check_transcode()?;
         if self.is_video_disabled {
             return Err(VideoEncoderError::VideoDisabled);
         }
@@ -1286,12 +1288,6 @@ impl VideoEncoder {
 
         self.frame_sender.send(Some((VideoEncoderSource::Buffer(buffer.to_vec()), timestamp)))?;
 
-        if self.error_notify.load(atomic::Ordering::Relaxed)
-            && let Some(t) = self.transcode_thread.take()
-        {
-            t.join().expect("Failed to join transcode thread")?;
-        }
-
         Ok(())
     }
 
@@ -1303,6 +1299,7 @@ impl VideoEncoder {
         buffer: &[u8],
         _timestamp: i64, // ignored to guarantee monotonic audio timing
     ) -> Result<(), VideoEncoderError> {
+        self.check_transcode()?;
         if self.is_audio_disabled {
             return Err(VideoEncoderError::AudioDisabled);
         }
@@ -1314,12 +1311,6 @@ impl VideoEncoder {
         self.audio_sender.send(Some((AudioEncoderSource::Buffer(buffer.to_vec()), timestamp)))?;
 
         self.audio_samples_sent = self.audio_samples_sent.saturating_add(frames_in_buf as u64);
-
-        if self.error_notify.load(atomic::Ordering::Relaxed)
-            && let Some(t) = self.transcode_thread.take()
-        {
-            t.join().expect("Failed to join transcode thread")?;
-        }
 
         Ok(())
     }

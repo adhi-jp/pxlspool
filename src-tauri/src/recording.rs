@@ -353,7 +353,7 @@ struct KeepAlive {
 impl KeepAlive {
     fn spawn(
         end_boundary: EndBoundary,
-        mut tick: impl FnMut() + Send + 'static,
+        mut tick: impl FnMut() -> bool + Send + 'static,
     ) -> std::io::Result<Self> {
         let (stop, stop_signal) = mpsc::channel::<()>();
         let worker = std::thread::Builder::new()
@@ -363,7 +363,9 @@ impl KeepAlive {
                 while let Err(RecvTimeoutError::Timeout) =
                     stop_signal.recv_timeout(KEEP_ALIVE_POLL_INTERVAL)
                 {
-                    tick();
+                    if !tick() {
+                        break;
+                    }
                 }
             })?;
         Ok(Self {
@@ -454,15 +456,30 @@ impl RecordingHandler {
         Ok(())
     }
 
-    // Called from the keep-alive thread about every 100 ms. After a failure, neither keep-alive frames nor the end copy are sent.
-    // There is no way to stop the capture, so the failure is reported when the recording ends.
+    // If the encoder ends while the screen is still, detect the failure without awaiting the next real frame.
     fn send_keep_alive(&mut self) {
-        // Take the current time before checking the end, so a keep-alive from before the end is latched does not go past the end.
-        let now = Instant::now();
-        let ended = self.end_boundary.get().is_some();
-        let Some(candidate) = self.repeat_state().keep_alive_timestamp(ended, now) else {
+        let repeat = self.repeat_state();
+        let EncoderSlot::Active(encoder) = &mut self.encoder else {
             return;
         };
+        // Take the current time first so a keep-alive running alongside the stop does not go past the end.
+        let now = Instant::now();
+        let ended = self.end_boundary.get().is_some();
+        if self.encoder_failed || ended {
+            return;
+        }
+        if let Err(error) = encoder.check_transcode() {
+            self.encoder_failed = true;
+            self.record_pipeline_error(format!("Failed to encode the video: {error}"));
+            return;
+        }
+        let Some(candidate) = repeat.keep_alive_timestamp(ended, now) else {
+            return;
+        };
+        // While consumption is stalled, do not copy the whole BGRA buffer and pile it up.
+        if !encoder.take_video_progress() {
+            return;
+        }
         if let Err(error) = self.submit_buffer(candidate) {
             self.encoder_failed = true;
             self.record_pipeline_error(error);
@@ -558,6 +575,10 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
         frame: &mut Frame,
         capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
+        if self.encoder_failed || matches!(&self.encoder, EncoderSlot::Done) {
+            capture_control.stop();
+            return Ok(());
+        }
         if matches!(&self.encoder, EncoderSlot::Pending) {
             // The video timeline is zero-based at the capture time of this frame, so take
             // the audio base time before creating the encoder (which takes a few hundred ms) as well.
@@ -605,11 +626,6 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
             let _ = self.first_frame.set(first_frame_at);
         }
 
-        if matches!(&self.encoder, EncoderSlot::Done) {
-            capture_control.stop();
-            return Ok(());
-        }
-
         let timestamp = match self.prepare_frame_bytes(frame) {
             Ok(timestamp) => timestamp,
             Err(error) => {
@@ -637,6 +653,7 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
 }
 
 struct HandlerOutcome {
+    mp4_id: Option<FileIdentity>,
     pipeline_error: Option<String>,
     finish_error: Option<String>,
     never_started: bool,
@@ -659,7 +676,9 @@ enum ActiveCapture {
 impl ActiveCapture {
     fn is_finished(&self) -> bool {
         match self {
-            Self::Lossy { control, .. } => control.is_finished(),
+            Self::Lossy { control, keep_alive, .. } => {
+                control.is_finished() || keep_alive.worker.is_finished()
+            }
             Self::Lossless { control, tail } => control.is_finished() || tail.writer_finished(),
         }
     }
@@ -988,7 +1007,7 @@ fn launch_for_item<T>(
 where
     T: TryInto<GraphicsCaptureItemType> + Send + 'static,
 {
-    let output_path = match output {
+    let claim = match output {
         Some(output) => claim_output_file(recording_settings.codec, output)?,
         None => create_output_path(recording_settings.codec, &recording_settings.save_dir)?,
     };
@@ -1007,7 +1026,7 @@ where
                 DirtyRegionSettings::Default,
                 ColorFormat::Bgra8,
                 RecordingFlags {
-                    output_path: output_path.clone(),
+                    output_path: claim.path.clone(),
                     region,
                     first_frame: first_frame.clone(),
                     end_boundary: end_boundary.clone(),
@@ -1021,7 +1040,7 @@ where
             );
             launch_lossy_session(
                 settings,
-                output_path,
+                claim,
                 first_frame,
                 end_boundary,
                 recording_settings.with_audio,
@@ -1042,7 +1061,7 @@ where
             );
             launch_lossless_session(
                 settings,
-                output_path,
+                claim.path,
                 first_frame,
                 shared,
                 recording_settings.with_audio,
@@ -1055,7 +1074,7 @@ where
 
 fn launch_lossy_session<T>(
     settings: CaptureSettings<RecordingFlags, T>,
-    output_path: PathBuf,
+    claim: OutputClaim,
     first_frame: FirstFrameSignal,
     end_boundary: EndBoundary,
     with_audio: bool,
@@ -1064,6 +1083,7 @@ fn launch_lossy_session<T>(
 where
     T: TryInto<GraphicsCaptureItemType> + Send + 'static,
 {
+    let OutputClaim { path: output_path, mp4_id } = claim;
     let control = match RecordingHandler::start_free_threaded(settings) {
         Ok(control) => control,
         Err(error) => {
@@ -1090,11 +1110,11 @@ where
                     .map(|error| format!("Failed to finalize the MP4: {error}")),
                 false,
             ),
-            EncoderSlot::Pending => (None, true),
-            EncoderSlot::Done => (None, false),
+            EncoderSlot::Pending | EncoderSlot::Done => (None, true),
         };
 
         HandlerOutcome {
+            mp4_id,
             pipeline_error,
             finish_error,
             never_started,
@@ -1102,7 +1122,9 @@ where
     });
     let keep_alive_callback = callback.clone();
     let keep_alive = match KeepAlive::spawn(end_boundary, move || {
-        keep_alive_callback.lock().send_keep_alive();
+        let mut handler = keep_alive_callback.lock();
+        handler.send_keep_alive();
+        !handler.encoder_failed
     }) {
         Ok(keep_alive) => keep_alive,
         Err(error) => {
@@ -1606,7 +1628,52 @@ pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
     }
 }
 
-fn create_output_path(codec: Codec, save_dir: &str) -> Result<PathBuf, String> {
+#[derive(Debug, PartialEq)]
+struct OutputClaim {
+    path: PathBuf,
+    mp4_id: Option<FileIdentity>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FileIdentity {
+    volume: u64,
+    file: [u8; 16],
+}
+
+impl FileIdentity {
+    fn read(file: &fs::File) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+        };
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: file is valid, and the type and size of the output buffer match FileIdInfo.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        };
+        (ok != 0 && info.FileId.Identifier != [0; 16]).then_some(Self {
+            volume: info.VolumeSerialNumber,
+            file: info.FileId.Identifier,
+        })
+    }
+}
+
+impl OutputClaim {
+    fn new(path: PathBuf, file: fs::File, codec: Codec) -> Self {
+        let mp4_id = match codec {
+            Codec::Lossless => None,
+            Codec::H264 | Codec::Hevc => FileIdentity::read(&file),
+        };
+        Self { path, mp4_id }
+    }
+}
+
+fn create_output_path(codec: Codec, save_dir: &str) -> Result<OutputClaim, String> {
     let output_directory = PathBuf::from(save_dir);
     if !output_directory.is_absolute() {
         return Err(
@@ -1633,7 +1700,7 @@ fn create_output_path(codec: Codec, save_dir: &str) -> Result<PathBuf, String> {
             .create_new(true)
             .open(&path)
         {
-            Ok(_) => return Ok(path),
+            Ok(file) => return Ok(OutputClaim::new(path, file, codec)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => counter += 1,
             Err(error) => {
                 return Err(format!("Could not create the output file: {error}"));
@@ -1714,7 +1781,7 @@ fn check_output_location(codec: Codec, output: &Path) -> Result<(), String> {
 }
 
 // Claim the given output file with create_new. An existing file is never opened (never overwritten).
-fn claim_output_file(codec: Codec, output: &Path) -> Result<PathBuf, String> {
+fn claim_output_file(codec: Codec, output: &Path) -> Result<OutputClaim, String> {
     check_output_extension(codec, output)?;
     check_output_location(codec, output)?;
     if codec == Codec::Lossless {
@@ -1738,7 +1805,7 @@ fn claim_output_file(codec: Codec, output: &Path) -> Result<PathBuf, String> {
         .create_new(true)
         .open(output)
     {
-        Ok(_) => Ok(output.to_path_buf()),
+        Ok(file) => Ok(OutputClaim::new(output.to_path_buf(), file, codec)),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             Err(output_exists_error(output))
         }
@@ -1871,32 +1938,65 @@ fn stop_lossy_session(
     });
     // Send the last frame up to the end, then close the MP4.
     let outcome = callback_finalizer();
+    lossy_output_result(&output_path, outcome, [stop_error, keep_alive_error, audio_error])
+}
 
-    let mut errors = Vec::new();
-    if let Some(error) = outcome.pipeline_error {
-        errors.push(error);
-    }
-    if let Some(error) = stop_error {
-        errors.push(error);
-    }
-    if let Some(error) = keep_alive_error {
-        errors.push(error);
-    }
-    if let Some(error) = audio_error {
-        errors.push(error);
-    }
-    if let Some(error) = outcome.finish_error {
-        errors.push(error);
-    }
+fn lossy_output_result(
+    output_path: &Path,
+    outcome: HandlerOutcome,
+    worker_errors: [Option<String>; 3],
+) -> Result<String, String> {
+    let errors: Vec<_> = outcome
+        .pipeline_error
+        .into_iter()
+        .chain(worker_errors.into_iter().flatten())
+        .chain(outcome.finish_error)
+        .collect();
 
-    if outcome.never_started && errors.is_empty() {
-        let _ = fs::remove_file(&output_path);
-        return Err("Failed to record: Could not receive any frames".to_string());
+    if outcome.never_started {
+        if let Some(id) = outcome.mp4_id {
+            remove_empty_mp4_claim(output_path, id);
+        }
+        if errors.is_empty() {
+            return Err("Failed to record: Could not receive any frames".to_string());
+        }
     }
     if errors.is_empty() {
         Ok(output_path.to_string_lossy().into_owned())
     } else {
         Err(format!("Recording failed: {}", errors.join(" / ")))
+    }
+}
+
+fn remove_empty_mp4_claim(path: &Path, id: FileIdentity) {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+
+    // Delete only the verified file. Output that another writer has started using is left in place.
+    let Ok(file) = fs::OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    else {
+        return;
+    };
+    if file.metadata().is_ok_and(|info| info.is_file() && info.len() == 0)
+        && FileIdentity::read(&file) == Some(id)
+    {
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: file and disposition are valid during the call, and the struct type and size match.
+        unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                std::ptr::from_ref(&disposition).cast(),
+                std::mem::size_of_val(&disposition) as u32,
+            );
+        }
     }
 }
 
@@ -2114,11 +2214,41 @@ mod tests {
     }
 
     #[test]
+    fn mp4_start_failure_releases_an_empty_claim_and_keeps_partial_output() {
+        let directory = temporary_directory("failed-mp4");
+        let output = directory.join("region.mp4");
+        let fail = |claim: &OutputClaim| {
+            let outcome = HandlerOutcome {
+                mp4_id: claim.mp4_id,
+                pipeline_error: Some("The region is off screen".into()),
+                finish_error: None,
+                never_started: true,
+            };
+            lossy_output_result(&output, outcome, [None, None, None])
+        };
+        let claim = claim_output_file(Codec::H264, &output).unwrap();
+        assert_eq!(fail(&claim), Err("Recording failed: The region is off screen".into()));
+        let claim = claim_output_file(Codec::H264, &output).expect("same-path retry should work");
+        fs::rename(&output, directory.join("original.mp4")).unwrap();
+        let replacement = claim_output_file(Codec::H264, &output).unwrap();
+        assert!(fail(&claim).is_err());
+        assert!(output.exists(), "the output reservation of another recording was deleted");
+        let mut writer = fs::OpenOptions::new().write(true).open(&output).unwrap();
+        assert!(fail(&replacement).is_err());
+        assert!(output.exists(), "a file that another writer has open was deleted");
+        std::io::Write::write_all(&mut writer, b"partial MP4").unwrap();
+        drop(writer);
+        assert!(fail(&replacement).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"partial MP4");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn claiming_an_output_creates_missing_folders_and_never_reuses_an_existing_file() {
         let directory = temporary_directory("claim-output");
         let output = directory.join("nested").join("demo.mp4");
 
-        assert_eq!(claim_output_file(Codec::H264, &output), Ok(output.clone()));
+        assert_eq!(claim_output_file(Codec::H264, &output).unwrap().path, output);
         assert!(output.is_file());
 
         fs::write(&output, b"earlier recording").expect("test output should be written");
@@ -2275,9 +2405,9 @@ mod tests {
         let directory = temporary_directory("automatic-output");
         let save_dir = directory.to_str().unwrap();
         for codec in [Codec::H264, Codec::Hevc, Codec::Lossless] {
-            let first = create_output_path(codec, save_dir).unwrap();
+            let first = create_output_path(codec, save_dir).unwrap().path;
             fs::write(&first, b"earlier recording").unwrap();
-            let second = create_output_path(codec, save_dir).unwrap();
+            let second = create_output_path(codec, save_dir).unwrap().path;
             assert_ne!(first, second);
             assert_eq!(fs::read(&first).unwrap(), b"earlier recording");
             assert_eq!(fs::metadata(&second).unwrap().len(), 0);
@@ -2648,11 +2778,80 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Windows H.264/HEVC encoders and the FFmpeg sidecar"]
+    fn mp4_keep_alive_waits_for_consumer_progress_then_resumes() {
+        wasapi::initialize_mta().ok().unwrap();
+        for codec in [VideoSettingsSubType::H264, VideoSettingsSubType::HEVC] {
+            let output = temporary_directory("keep-alive").with_extension("mp4");
+            let mut encoder = VideoEncoder::new(
+                VideoSettingsBuilder::new(320, 240).sub_type(codec).frame_rate(60),
+                AudioSettingsBuilder::new().disabled(true),
+                ContainerSettingsBuilder::new(),
+                &output,
+            )
+            .unwrap();
+            // With no video delivered, polling cannot grant any more repeat frames.
+            assert!(encoder.take_video_progress());
+            assert!(!encoder.take_video_progress());
+            encoder.check_transcode().unwrap();
+
+            let boundary = Arc::new(OnceLock::new());
+            let mut handler = idle_handler(boundary.clone());
+            handler.encoder = EncoderSlot::Active(encoder);
+            handler.send_buffer = vec![0; 320 * 240 * 4];
+            let start = Instant::now();
+            handler.first_frame.set(start).unwrap();
+            handler.submit_buffer(0).unwrap();
+            let deadline = start + Duration::from_secs(10);
+            loop {
+                let EncoderSlot::Active(encoder) = &mut handler.encoder else {
+                    unreachable!()
+                };
+                encoder.check_transcode().unwrap();
+                if encoder.take_video_progress() {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "first sample was not consumed");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            std::thread::sleep(KEEP_ALIVE_AFTER);
+            handler.send_keep_alive();
+            assert_eq!(handler.timeline.unwrap().last_submitted_ts, 0, "duplicated without progress");
+            handler.send_buffer.fill(255);
+            let motion = synthetic_timestamp(&handler.timeline.unwrap(), Instant::now());
+            handler.submit_buffer(motion).unwrap();
+            while handler.timeline.unwrap().last_submitted_ts == motion {
+                handler.send_keep_alive();
+                assert!(!handler.encoder_failed && Instant::now() < deadline, "repeat did not resume");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            boundary.set(Instant::now()).unwrap();
+            handler.send_final_frame();
+            assert!(handler.pipeline_error.is_none());
+            let EncoderSlot::Active(encoder) = std::mem::replace(&mut handler.encoder, EncoderSlot::Done) else {
+                unreachable!()
+            };
+            encoder.finish().unwrap();
+            let ffmpeg = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("binaries/ffmpeg-x86_64-pc-windows-msvc.exe");
+            let decoded = std::process::Command::new(ffmpeg)
+                .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+                .arg(&output)
+                .args(["-map", "0:v:0", "-f", "null", "-"])
+                .output()
+                .unwrap();
+            fs::remove_file(output).unwrap();
+            assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+        }
+    }
+
+    #[test]
     fn the_first_end_wins_and_stopping_ends_the_keep_alive_worker() {
         // A stop after the target closed does not overwrite the closing time.
         let end_boundary: EndBoundary = Arc::new(OnceLock::new());
         let mut handler = idle_handler(end_boundary.clone());
-        let keep_alive = KeepAlive::spawn(end_boundary.clone(), || {}).unwrap();
+        let keep_alive = KeepAlive::spawn(end_boundary.clone(), || true).unwrap();
         handler.on_closed().unwrap();
         let closed_at = *end_boundary.get().unwrap();
         keep_alive.begin_stop();
@@ -2665,7 +2864,7 @@ mod tests {
 
         // If the stop comes first, its time becomes the end.
         let end_boundary: EndBoundary = Arc::new(OnceLock::new());
-        let keep_alive = KeepAlive::spawn(end_boundary.clone(), || {}).unwrap();
+        let keep_alive = KeepAlive::spawn(end_boundary.clone(), || true).unwrap();
         let before_stop = Instant::now();
         keep_alive.begin_stop();
         let stopped_at = *end_boundary.get().unwrap();
