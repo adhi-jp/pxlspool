@@ -2643,6 +2643,61 @@ mod tests {
     }
 
     #[test]
+    fn audio_error_keeps_a_wav_whose_header_was_not_finalized() {
+        let wav_error = "Could not finalize the WAV header size: Device I/O error";
+        for with_payload in [true, false] {
+            let directory = temporary_directory("unfinalized-wav");
+            let output = directory.join("demo.mkv");
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(&output, []).unwrap();
+            let [video_path, wav_path, _] = lossless::temp_paths_for(&output).unwrap();
+            let mut tail = LosslessTail::start(
+                LosslessShared::new(Arc::new(OnceLock::new())),
+                Arc::new(AtomicBool::new(false)),
+                output.clone(),
+                true,
+                30,
+            )
+            .unwrap();
+            tail.stop_writer();
+            let video = b"finished video".to_vec();
+            fs::write(&video_path, &video).unwrap();
+            // A WAV whose header size fields could not be rewritten. The data length stays 0, and the PCM follows.
+            let (wav, sink) = PcmWavFile::create(&wav_path, Arc::new(|_: String| {})).unwrap();
+            if with_payload {
+                assert!(sink(&[1_u8; 4 * 480][..]) == AudioSinkResult::Sent);
+            }
+            drop(sink);
+            drop(wav);
+
+            let message = lossless_output_result(
+                vec![wav_error.to_string()],
+                tail.finalize_after_audio_error(),
+            )
+            .unwrap_err();
+            assert_eq!(fs::read(&output).unwrap(), video);
+            assert!(
+                message.contains(&format!("Video saved: {}", output.display())),
+                "{message}"
+            );
+            if with_payload {
+                assert!(wav_path.exists(), "the WAV that still holds PCM was deleted");
+                assert!(
+                    message.ends_with(&format!(
+                        "Audio left as WAV: {}",
+                        wav_path.display()
+                    )),
+                    "{message}"
+                );
+            } else {
+                assert!(!wav_path.exists(), "the header-only WAV remains");
+                assert!(!message.contains("left as WAV"), "{message}");
+            }
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
     fn lossless_result_names_the_saved_video_only_when_it_was_saved() {
         let path = r"C:\Recordings\demo.mkv";
         let saved = || Ok(SavedOutput { path: path.to_string(), unmuxed_audio: None });

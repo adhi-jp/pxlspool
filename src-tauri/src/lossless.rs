@@ -608,9 +608,22 @@ impl LosslessTail {
 
         replace_claimed_file(&self.paths.video_path, &self.paths.final_path)
             .map_err(|error| self.kept_all_temps(error))?;
-        remove_temp_nonfatal(&self.paths.audio_path);
         remove_temp_nonfatal(&self.paths.finalizing_path);
+        // Even a WAV whose header could not be finalized may still hold the recorded PCM.
+        // If data follows the header, keep the file instead of deleting it, and report where it is.
+        if self.audio_has_payload() {
+            return Ok(self.saved(Some(UnmuxedAudio {
+                error: "Could not finalize the audio WAV, so the audio was not muxed".to_string(),
+                wav_path: self.paths.audio_path.display().to_string(),
+            })));
+        }
+        remove_temp_nonfatal(&self.paths.audio_path);
         Ok(self.saved(None))
+    }
+
+    // Whether there is data after the WAV header (44 bytes).
+    fn audio_has_payload(&self) -> bool {
+        fs::metadata(&self.paths.audio_path).is_ok_and(|metadata| metadata.len() > 44)
     }
 
     // If the audio could not be muxed (e.g. free space ran out while writing the muxed copy),
