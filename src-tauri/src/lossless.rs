@@ -690,9 +690,12 @@ impl LosslessTail {
         let ffmpeg = ffmpeg_path()?;
         let mut command = Command::new(ffmpeg);
         command
-            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            // Fix the input formats so that a temporary file is never read as another format
+            // guessed from its content. Even if the temporary files are swapped out because the
+            // output path is on a shared folder or the like, only Matroska and WAV are parsed.
+            .args(["-hide_banner", "-loglevel", "error", "-f", "matroska", "-i"])
             .arg(&self.paths.video_path)
-            .arg("-i")
+            .args(["-f", "wav", "-i"])
             .arg(&self.paths.audio_path)
             .args([
                 "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "flac", "-y",
@@ -1033,18 +1036,25 @@ fn ffmpeg_path() -> Result<PathBuf, String> {
         }
     }
 
-    let development = PathBuf::from(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/binaries/ffmpeg-x86_64-pc-windows-msvc.exe"
-    ));
-    if development.is_file() {
-        Ok(development)
-    } else {
-        Err(
-            "ffmpeg.exe not found. Place it in the same folder as the app or src-tauri/binaries/"
-                .to_string(),
-        )
+    // Only debug builds (development and tests) use the ffmpeg in the dev machine repository.
+    // A release build that kept this path could launch another executable placed at that path on
+    // the machines it ships to (standard users can also create folders directly under C:\).
+    #[cfg(debug_assertions)]
+    {
+        let development = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/binaries/ffmpeg-x86_64-pc-windows-msvc.exe"
+        ));
+        if development.is_file() {
+            return Ok(development);
+        }
     }
+    let place = if cfg!(debug_assertions) {
+        "the same folder as the app or src-tauri/binaries/"
+    } else {
+        "the same folder as the app"
+    };
+    Err(format!("ffmpeg.exe not found. Place it in {place}"))
 }
 
 fn wait_for_child_timeout(
