@@ -758,8 +758,7 @@
     }
     if (hotkeyCapture !== "capturing") return;
     if (event.isComposing || event.key === "Process") return;
-    const modified = event.ctrlKey || event.altKey || event.shiftKey || event.metaKey;
-    if (event.key === "Tab" && !modified) {
+    if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) {
       void cancelHotkeyCapture();
       return;
     }

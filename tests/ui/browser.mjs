@@ -276,6 +276,21 @@ await test("hotkey cancellation queues restoration after pending capture", async
   assert(button.textContent.includes("Ctrl+Shift+F9"), "Stale begin result revived capture");
 });
 
+await test("Shift+Tab during hotkey capture cancels without registering", async () => {
+  await click(gear());
+  const button = find(".hotkey-capture");
+  const initialEnds = mock.calls.filter((c) => c === "end_hotkey_capture").length;
+  await click(button);
+  await settle();
+  const before = mock.calls.length;
+  const event = new KeyboardEvent("keydown", { key: "Tab", code: "Tab", shiftKey: true, bubbles: true, cancelable: true });
+  button.dispatchEvent(event);
+  await settle();
+  assert(!mock.calls.slice(before).includes("apply_hotkey"), "Shift+Tab was registered as a hotkey");
+  assert(!event.defaultPrevented, "Shift+Tab default action was prevented");
+  assert(mock.calls.filter((c) => c === "end_hotkey_capture").length === initialEnds + 1, "Shift+Tab did not end capture");
+});
+
 await test("unmount restores hotkey after pending capture", async () => {
   await click(gear());
   const begin = deferred();
