@@ -17,6 +17,8 @@ use windows_capture::graphics_capture_api::InternalCaptureControl;
 const FFMPEG_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_STOP_CATCH_UP_FRAMES: u32 = 300;
+// If the writer lag at stop reaches this, the recording is still completed and the user is told.
+const WRITER_LAG_NOTE_THRESHOLD: Duration = Duration::from_secs(2);
 const STDERR_LIMIT: usize = 500;
 
 #[derive(Clone)]
@@ -30,6 +32,8 @@ struct LosslessSharedInner {
     latest: Mutex<LatestFrame>,
     pipeline_error: Mutex<Option<String>>,
     audio_error: Mutex<Option<String>>,
+    // A writer problem that does not stop the recording. Unlike pipeline_error, the video is saved.
+    writer_note: Mutex<Option<String>>,
     stop_capture: AtomicBool,
     writer_stop: AtomicBool,
     writer_stop_at: Mutex<Option<Instant>>,
@@ -64,6 +68,25 @@ pub struct LosslessTail {
     writer: Option<JoinHandle<()>>,
     paths: LosslessPaths,
     with_audio: bool,
+}
+
+// A recording placed at the output path.
+pub struct SavedOutput {
+    pub path: String,
+    // Set when the audio could not be muxed and only the video was moved to the output path.
+    pub unmuxed_audio: Option<UnmuxedAudio>,
+}
+
+// Audio that could not be muxed. The recorded audio remains as a WAV.
+pub struct UnmuxedAudio {
+    pub error: String,
+    pub wav_path: String,
+}
+
+// When the recording could not be placed at the output path and temporary files were kept. paths lists them.
+pub struct KeptTemps {
+    pub error: String,
+    pub paths: String,
 }
 
 #[derive(Clone)]
@@ -214,6 +237,7 @@ impl LosslessShared {
                 latest: Mutex::new(LatestFrame::default()),
                 pipeline_error: Mutex::new(None),
                 audio_error: Mutex::new(None),
+                writer_note: Mutex::new(None),
                 stop_capture: AtomicBool::new(false),
                 writer_stop: AtomicBool::new(false),
                 writer_stop_at: Mutex::new(None),
@@ -263,6 +287,21 @@ impl LosslessShared {
     fn take_audio_error(&self) -> Option<String> {
         match self.inner.audio_error.lock() {
             Ok(mut error) => error.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        }
+    }
+
+    fn record_writer_note(&self, note: String) {
+        let mut writer_note = match self.inner.writer_note.lock() {
+            Ok(note) => note,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *writer_note = Some(note);
+    }
+
+    fn take_writer_note(&self) -> Option<String> {
+        match self.inner.writer_note.lock() {
+            Ok(mut note) => note.take(),
             Err(poisoned) => poisoned.into_inner().take(),
         }
     }
@@ -523,21 +562,25 @@ impl LosslessTail {
         self.shared.take_audio_error()
     }
 
+    // The note for when writing did not keep up with the recording. Read it after stop_writer.
+    pub fn take_writer_note(&self) -> Option<String> {
+        self.shared.take_writer_note()
+    }
+
     pub fn never_received(&self) -> bool {
         self.shared.never_received()
     }
 
-    pub fn finalize_output(&self) -> Result<String, String> {
+    pub fn finalize_output(&self) -> Result<SavedOutput, KeptTemps> {
         if self.with_audio {
             if let Err(error) = self.mux_audio() {
-                self.discard_claim();
-                return Err(error);
+                return self.save_video_keeping_wav(error);
             }
             if let Err(error) =
                 replace_claimed_file(&self.paths.finalizing_path, &self.paths.final_path)
             {
                 self.discard_claim();
-                return Err(error);
+                return Err(self.kept_all_temps(error));
             }
             remove_temp_nonfatal(&self.paths.video_path);
             remove_temp_nonfatal(&self.paths.audio_path);
@@ -545,37 +588,65 @@ impl LosslessTail {
             replace_claimed_file(&self.paths.video_path, &self.paths.final_path)
         {
             self.discard_claim();
-            return Err(error);
+            return Err(self.kept_all_temps(error));
         }
 
-        Ok(self.paths.final_path.to_string_lossy().into_owned())
+        Ok(self.saved(None))
     }
 
-    pub fn finalize_after_audio_error(&self) -> Result<(String, Option<String>), String> {
-        let mux_error = if self.has_usable_audio() {
-            match self.mux_audio() {
-                Ok(()) => {
-                    replace_claimed_file(&self.paths.finalizing_path, &self.paths.final_path)?;
-                    remove_temp_nonfatal(&self.paths.video_path);
-                    remove_temp_nonfatal(&self.paths.audio_path);
-                    return Ok((
-                        self.paths.final_path.to_string_lossy().into_owned(),
-                        None,
-                    ));
-                }
-                Err(error) => Some(error),
+    pub fn finalize_after_audio_error(&self) -> Result<SavedOutput, KeptTemps> {
+        if self.has_usable_audio() {
+            if let Err(error) = self.mux_audio() {
+                return self.save_video_keeping_wav(error);
             }
-        } else {
-            None
-        };
+            replace_claimed_file(&self.paths.finalizing_path, &self.paths.final_path)
+                .map_err(|error| self.kept_all_temps(error))?;
+            remove_temp_nonfatal(&self.paths.video_path);
+            remove_temp_nonfatal(&self.paths.audio_path);
+            return Ok(self.saved(None));
+        }
 
-        replace_claimed_file(&self.paths.video_path, &self.paths.final_path)?;
+        replace_claimed_file(&self.paths.video_path, &self.paths.final_path)
+            .map_err(|error| self.kept_all_temps(error))?;
         remove_temp_nonfatal(&self.paths.audio_path);
         remove_temp_nonfatal(&self.paths.finalizing_path);
-        Ok((
-            self.paths.final_path.to_string_lossy().into_owned(),
-            mux_error,
-        ))
+        Ok(self.saved(None))
+    }
+
+    // If the audio could not be muxed (e.g. free space ran out while writing the muxed copy),
+    // delete the partially muxed file, move the finished video to the output path, keep the recorded WAV.
+    // If the video cannot be moved either, delete the output reservation and keep the video and WAV temporary files.
+    fn save_video_keeping_wav(&self, mux_error: String) -> Result<SavedOutput, KeptTemps> {
+        remove_temp_nonfatal(&self.paths.finalizing_path);
+        if let Err(error) = replace_claimed_file(&self.paths.video_path, &self.paths.final_path) {
+            self.discard_claim();
+            return Err(KeptTemps {
+                error: format!("{mux_error} / {error}"),
+                paths: format!(
+                    "{} / {}",
+                    self.paths.video_path.display(),
+                    self.paths.audio_path.display()
+                ),
+            });
+        }
+        Ok(self.saved(Some(UnmuxedAudio {
+            error: mux_error,
+            wav_path: self.paths.audio_path.display().to_string(),
+        })))
+    }
+
+    fn saved(&self, unmuxed_audio: Option<UnmuxedAudio>) -> SavedOutput {
+        SavedOutput {
+            path: self.paths.final_path.to_string_lossy().into_owned(),
+            unmuxed_audio,
+        }
+    }
+
+    fn kept_all_temps(&self, error: String) -> KeptTemps {
+        KeptTemps {
+            error,
+            paths: self.temp_paths(),
+        }
     }
 
     pub fn discard_claim(&self) {
@@ -751,6 +822,11 @@ fn run_writer(
     let mut frame_index = 0_u64;
     let mut stop_at = None;
     let mut stop_catch_up_frames = 0_u32;
+    // How far the next frame to write was behind the stop time when the stop was first seen.
+    // Lag that was made up along the way, such as while waiting for ffmpeg to start, is not included.
+    let mut backlog_at_stop = None;
+    // The length of the tail that could not be written when catching up at stop was cut off.
+    let mut uncovered_tail = None;
     let mut write_error = None;
     loop {
         if stop_at.is_none() && shared.inner.writer_stop.load(Ordering::Acquire) {
@@ -766,11 +842,11 @@ fn run_writer(
         if stop_at.is_some_and(|stop_at| deadline > stop_at) {
             break;
         }
-        if stop_at.is_some() && stop_catch_up_frames >= MAX_STOP_CATCH_UP_FRAMES {
-            eprintln!(
-                "Late frames at stop exceeded {MAX_STOP_CATCH_UP_FRAMES}, so the video ends early"
-            );
-            break;
+        if let Some(stop_at) = stop_at {
+            if stop_catch_up_frames >= MAX_STOP_CATCH_UP_FRAMES {
+                uncovered_tail = Some(stop_at.saturating_duration_since(deadline));
+                break;
+            }
         }
         if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             thread::sleep(remaining);
@@ -780,6 +856,9 @@ fn run_writer(
             if stop_at.is_some_and(|stop_at| deadline > stop_at) {
                 break;
             }
+        }
+        if let Some(stop_at) = stop_at {
+            backlog_at_stop.get_or_insert_with(|| stop_at.saturating_duration_since(deadline));
         }
 
         let _ = shared.copy_latest(&mut sequence, &mut frame);
@@ -795,6 +874,9 @@ fn run_writer(
         if stop_at.is_some() {
             stop_catch_up_frames = stop_catch_up_frames.saturating_add(1);
         }
+    }
+    if let Some(note) = writer_lag_note(backlog_at_stop.unwrap_or_default(), uncovered_tail) {
+        shared.record_writer_note(note);
     }
 
     drop(stdin);
@@ -818,6 +900,22 @@ fn run_writer(
     if let Some(error) = error {
         report_writer_error(&shared, &halt_handle, error);
     }
+}
+
+// If the stop comes while ffmpeg is behind, late frames carry later screen content, and the tail
+// not caught up at stop is not saved. Either way, finish the recording and report it as video/audio misalignment.
+fn writer_lag_note(backlog_at_stop: Duration, uncovered_tail: Option<Duration>) -> Option<String> {
+    if uncovered_tail.is_none() && backlog_at_stop < WRITER_LAG_NOTE_THRESHOLD {
+        return None;
+    }
+    let tail = match uncovered_tail {
+        Some(tail) => format!(", and the last {:.1} seconds were not saved", tail.as_secs_f64()),
+        None => String::new(),
+    };
+    Some(format!(
+        "Lossless encoding could not keep up with the recording ({:.1} seconds behind at stop{tail}). Video and audio may be out of sync",
+        backlog_at_stop.as_secs_f64()
+    ))
 }
 
 struct WriterFinishedGuard {
@@ -1349,6 +1447,59 @@ mod tests {
         assert!(shared.inner.writer_stop.load(Ordering::Acquire));
         assert!(shared.audio_stop_handle().load(Ordering::Acquire));
         assert!(shared.take_capture_stop_request());
+    }
+
+    #[test]
+    fn stop_catch_up_cap_is_reported_as_a_writer_note() {
+        const FPS: u32 = 30;
+        let directory = TestDirectory::new();
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        // 20 s of frames are due at stop; only MAX_STOP_CATCH_UP_FRAMES (10 s) may be written.
+        let started_at = Instant::now() - Duration::from_secs(20);
+        publish_test_frame(&shared, started_at);
+        handler(shared.clone()).on_closed().unwrap();
+        let stop_at = shared.writer_stop_instant().unwrap();
+        // Frame 0 is due at started_at; frame 300 is the first one the cap leaves out.
+        let backlog = stop_at - started_at;
+        let uncovered = stop_at - (started_at + Duration::from_secs(10));
+        let mut tail = LosslessTail::start(
+            shared,
+            Arc::new(AtomicBool::new(false)),
+            directory.output(),
+            false,
+            FPS,
+        )
+        .unwrap();
+        let finished = wait_for_writer(&tail);
+        tail.stop_writer();
+        assert!(finished, "the writer did not stop at the catch-up cap");
+        assert!(tail.take_error().is_none());
+        assert!(backlog >= Duration::from_secs(20) && uncovered >= Duration::from_secs(10));
+        assert_eq!(
+            tail.take_writer_note(),
+            Some(format!(
+                "Lossless encoding could not keep up with the recording ({:.1} seconds behind at stop, and the last {:.1} seconds were not saved). Video and audio may be out of sync",
+                backlog.as_secs_f64(),
+                uncovered.as_secs_f64()
+            ))
+        );
+        let (_, timestamps) = decode_rgb_and_timestamps(&tail.paths.video_path);
+        assert_eq!(timestamps.len(), MAX_STOP_CATCH_UP_FRAMES as usize);
+    }
+
+    #[test]
+    fn writer_lag_note_reports_a_cut_tail_or_a_long_backlog_at_stop_only() {
+        assert_eq!(
+            writer_lag_note(Duration::from_millis(500), Some(Duration::from_millis(3_500))).as_deref(),
+            Some("Lossless encoding could not keep up with the recording (0.5 seconds behind at stop, and the last 3.5 seconds were not saved). Video and audio may be out of sync")
+        );
+        assert_eq!(
+            writer_lag_note(WRITER_LAG_NOTE_THRESHOLD, None).as_deref(),
+            Some("Lossless encoding could not keep up with the recording (2.0 seconds behind at stop). Video and audio may be out of sync")
+        );
+        let just_under = WRITER_LAG_NOTE_THRESHOLD - Duration::from_millis(1);
+        assert_eq!(writer_lag_note(just_under, None), None);
+        assert_eq!(writer_lag_note(Duration::ZERO, None), None);
     }
 
     #[test]

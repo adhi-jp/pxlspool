@@ -11,7 +11,10 @@ use crate::audio::{
     AudioCapture, AudioErrorSink, AudioSink, AudioSinkResult, FirstFrameSignal, PcmWavFile,
 };
 use crate::ipc_protocol::CaptureTarget;
-use crate::lossless::{self, LosslessFlags, LosslessHandler, LosslessShared, LosslessTail};
+use crate::lossless::{
+    self, KeptTemps, LosslessFlags, LosslessHandler, LosslessShared, LosslessTail, SavedOutput,
+    UnmuxedAudio,
+};
 use crate::settings::{Codec, RecordingOverrides, Settings as AppSettings, SettingsState};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -410,6 +413,8 @@ struct RecordingHandler {
     bitrate: u32,
     send_buffer: Vec<u8>,
     pipeline_error: Option<String>,
+    // Failure to capture system audio. Missing audio is filled with silence, and video writing continues.
+    audio_error: Option<String>,
     encoder_failed: bool,
     closed: bool,
     end_boundary: EndBoundary,
@@ -420,6 +425,12 @@ impl RecordingHandler {
     fn record_pipeline_error(&mut self, reason: String) {
         if self.pipeline_error.is_none() {
             self.pipeline_error = Some(reason);
+        }
+    }
+
+    fn record_audio_error(&mut self, reason: String) {
+        if self.audio_error.is_none() {
+            self.audio_error = Some(reason);
         }
     }
 
@@ -563,6 +574,7 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
             bitrate: ctx.flags.bitrate,
             send_buffer: Vec::new(),
             pipeline_error: None,
+            audio_error: None,
             encoder_failed: false,
             closed: false,
             end_boundary: ctx.flags.end_boundary,
@@ -655,6 +667,7 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
 struct HandlerOutcome {
     mp4_id: Option<FileIdentity>,
     pipeline_error: Option<String>,
+    audio_error: Option<String>,
     finish_error: Option<String>,
     never_started: bool,
 }
@@ -1096,11 +1109,11 @@ where
     let callback_finalizer = Box::new(move || {
         // Sending the last frame and taking the encoder out happen inside the lock;
         // finish, which waits for the writing to complete, is called outside the lock.
-        let (pipeline_error, encoder) = {
+        let (pipeline_error, audio_error, encoder) = {
             let mut handler = finalizer_callback.lock();
             handler.send_final_frame();
             let encoder = std::mem::replace(&mut handler.encoder, EncoderSlot::Done);
-            (handler.pipeline_error.take(), encoder)
+            (handler.pipeline_error.take(), handler.audio_error.take(), encoder)
         };
         let (finish_error, never_started) = match encoder {
             EncoderSlot::Active(encoder) => (
@@ -1116,6 +1129,7 @@ where
         HandlerOutcome {
             mp4_id,
             pipeline_error,
+            audio_error,
             finish_error,
             never_started,
         }
@@ -1171,7 +1185,7 @@ where
         });
         let error_callback = callback;
         let error_sink: AudioErrorSink = Arc::new(move |error| {
-            error_callback.lock().record_pipeline_error(error);
+            error_callback.lock().record_audio_error(error);
         });
         let audio_stop = Arc::new(AtomicBool::new(false));
         match AudioCapture::start(sink, error_sink, first_frame, audio_stop) {
@@ -1930,7 +1944,7 @@ fn stop_lossy_session(
     };
     // Wait for the keep-alive thread after the real frames have stopped; from then on neither sends.
     let keep_alive_error = keep_alive.join();
-    let audio_error = audio.and_then(|audio| {
+    let audio_stop_error = audio.and_then(|audio| {
         audio
             .stop()
             .err()
@@ -1938,13 +1952,21 @@ fn stop_lossy_session(
     });
     // Send the last frame up to the end, then close the MP4.
     let outcome = callback_finalizer();
-    lossy_output_result(&output_path, outcome, [stop_error, keep_alive_error, audio_error])
+    lossy_output_result(
+        &output_path,
+        outcome,
+        [stop_error, keep_alive_error],
+        audio_stop_error,
+    )
 }
 
+// When only the audio capture or the audio thread failed, the video has been written to the end and
+// the MP4 is complete. In that case, report the saved path along with the failure.
 fn lossy_output_result(
     output_path: &Path,
     outcome: HandlerOutcome,
-    worker_errors: [Option<String>; 3],
+    worker_errors: [Option<String>; 2],
+    audio_stop_error: Option<String>,
 ) -> Result<String, String> {
     let errors: Vec<_> = outcome
         .pipeline_error
@@ -1952,20 +1974,32 @@ fn lossy_output_result(
         .chain(worker_errors.into_iter().flatten())
         .chain(outcome.finish_error)
         .collect();
+    let audio_errors: Vec<_> = outcome
+        .audio_error
+        .into_iter()
+        .chain(audio_stop_error)
+        .collect();
 
     if outcome.never_started {
         if let Some(id) = outcome.mp4_id {
             remove_empty_mp4_claim(output_path, id);
         }
-        if errors.is_empty() {
+        if errors.is_empty() && audio_errors.is_empty() {
             return Err("Failed to record: Could not receive any frames".to_string());
         }
+    } else if errors.is_empty() {
+        let saved_path = output_path.to_string_lossy().into_owned();
+        return if audio_errors.is_empty() {
+            Ok(saved_path)
+        } else {
+            Err(format!(
+                "Recording failed: {} / Video saved: {saved_path}",
+                audio_errors.join(" / ")
+            ))
+        };
     }
-    if errors.is_empty() {
-        Ok(output_path.to_string_lossy().into_owned())
-    } else {
-        Err(format!("Recording failed: {}", errors.join(" / ")))
-    }
+    let errors: Vec<_> = errors.into_iter().chain(audio_errors).collect();
+    Err(format!("Recording failed: {}", errors.join(" / ")))
 }
 
 fn remove_empty_mp4_claim(path: &Path, id: FileIdentity) {
@@ -2066,31 +2100,49 @@ fn stop_lossless_session(
             tail.temp_paths()
         ));
     }
-    if !audio_errors.is_empty() {
-        return match tail.finalize_after_audio_error() {
-            Ok((saved_path, mux_error)) => {
-                if let Some(error) = mux_error {
-                    push_unique_error(&mut audio_errors, error);
+    let finalized = if audio_errors.is_empty() {
+        tail.finalize_output()
+    } else {
+        tail.finalize_after_audio_error()
+    };
+    let notes = tail.take_writer_note().into_iter().chain(audio_errors).collect();
+    lossless_output_result(notes, finalized)
+}
+
+// notes are problems that did not stop the recording. A recording placed at its output path has that path reported even with problems.
+fn lossless_output_result(
+    mut notes: Vec<String>,
+    finalized: Result<SavedOutput, KeptTemps>,
+) -> Result<String, String> {
+    match finalized {
+        Ok(SavedOutput {
+            path,
+            unmuxed_audio,
+        }) => {
+            let wav_note = match unmuxed_audio {
+                Some(UnmuxedAudio { error, wav_path }) => {
+                    push_unique_error(&mut notes, error);
+                    format!(" / Audio left as WAV: {wav_path}")
                 }
+                None => String::new(),
+            };
+            if notes.is_empty() {
+                Ok(path)
+            } else {
                 Err(format!(
-                    "Recording failed: {} / Video saved: {saved_path}",
-                    audio_errors.join(" / ")
+                    "Recording failed: {} / Video saved: {path}{wav_note}",
+                    notes.join(" / ")
                 ))
             }
-            Err(error) => Err(format!(
-                "Recording failed: {} / {error} / Temporary files kept: {}",
-                audio_errors.join(" / "),
-                tail.temp_paths()
-            )),
-        };
+        }
+        Err(KeptTemps { error, paths }) => {
+            push_unique_error(&mut notes, error);
+            Err(format!(
+                "Recording failed: {} / Temporary files kept: {paths}",
+                notes.join(" / ")
+            ))
+        }
     }
-
-    tail.finalize_output().map_err(|error| {
-        format!(
-            "Recording failed: {error} / Temporary files kept: {}",
-            tail.temp_paths()
-        )
-    })
 }
 
 fn push_unique_error(errors: &mut Vec<String>, error: String) {
@@ -2221,10 +2273,11 @@ mod tests {
             let outcome = HandlerOutcome {
                 mp4_id: claim.mp4_id,
                 pipeline_error: Some("The region is off screen".into()),
+                audio_error: None,
                 finish_error: None,
                 never_started: true,
             };
-            lossy_output_result(&output, outcome, [None, None, None])
+            lossy_output_result(&output, outcome, [None, None], None)
         };
         let claim = claim_output_file(Codec::H264, &output).unwrap();
         assert_eq!(fail(&claim), Err("Recording failed: The region is off screen".into()));
@@ -2241,6 +2294,123 @@ mod tests {
         assert!(fail(&replacement).is_err());
         assert_eq!(fs::read(&output).unwrap(), b"partial MP4");
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn mp4_audio_only_failure_reports_the_saved_video_but_video_failure_does_not() {
+        let output = Path::new(r"C:\Recordings\pxlspool.mp4");
+        let wasapi_error = "Failed to capture system audio: The device was removed";
+        let audio_stop_error = "Failed to stop the audio capture: Terminated abnormally";
+        let outcome = |pipeline_error: Option<&str>, finish_error: Option<&str>| HandlerOutcome {
+            mp4_id: None,
+            pipeline_error: pipeline_error.map(str::to_string),
+            audio_error: Some(wasapi_error.to_string()),
+            finish_error: finish_error.map(str::to_string),
+            never_started: false,
+        };
+
+        let audio_only =
+            lossy_output_result(output, outcome(None, None), [None, None], Some(audio_stop_error.into()));
+        assert_eq!(
+            audio_only,
+            Err(format!(
+                "Recording failed: {wasapi_error} / {audio_stop_error} / Video saved: {}",
+                output.display()
+            ))
+        );
+
+        let video_error = "Failed to encode the video: Stopped";
+        for (outcome, worker_errors) in [
+            (outcome(Some(video_error), None), [None, None]),
+            (outcome(None, Some(video_error)), [None, None]),
+            (outcome(None, None), [Some(video_error.to_string()), None]),
+            (outcome(None, None), [None, Some(video_error.to_string())]),
+        ] {
+            let message = lossy_output_result(output, outcome, worker_errors, None).unwrap_err();
+            assert_eq!(message, format!("Recording failed: {video_error} / {wasapi_error}"));
+            assert!(!message.contains("Video saved"), "{message}");
+        }
+
+        let clean = HandlerOutcome { audio_error: None, ..outcome(None, None) };
+        assert_eq!(
+            lossy_output_result(output, clean, [None, None], None),
+            Ok(output.to_string_lossy().into_owned())
+        );
+    }
+
+    #[test]
+    fn failed_audio_mux_saves_the_video_and_keeps_the_wav() {
+        type Finalize = fn(&LosslessTail) -> Result<SavedOutput, KeptTemps>;
+        let wasapi_error = "Failed to capture system audio: The device was removed";
+        for (finalize, notes) in [
+            (LosslessTail::finalize_output as Finalize, Vec::new()),
+            (LosslessTail::finalize_after_audio_error, vec![wasapi_error.to_string()]),
+        ] {
+            let directory = temporary_directory("failed-mux");
+            let output = directory.join("demo.mkv");
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(&output, []).unwrap();
+            let [video_path, wav_path, finalizing_path] = lossless::temp_paths_for(&output).unwrap();
+            let mut tail = LosslessTail::start(
+                LosslessShared::new(Arc::new(OnceLock::new())),
+                Arc::new(AtomicBool::new(false)),
+                output.clone(),
+                true,
+                30,
+            )
+            .unwrap();
+            tail.stop_writer();
+            // ffmpeg cannot read this video, so the mux fails without modifying ffmpeg itself.
+            let video = b"finished video that ffmpeg cannot read".to_vec();
+            fs::write(&video_path, &video).unwrap();
+            let (wav, sink) = PcmWavFile::create(&wav_path, Arc::new(|_: String| {})).unwrap();
+            assert!(sink(&[1_u8; 4 * 480][..]) == AudioSinkResult::Sent);
+            wav.finalize().unwrap();
+            let wav_bytes = fs::read(&wav_path).unwrap();
+            // A mux destination written only partway, for example because free space ran out.
+            fs::write(&finalizing_path, b"partial mux output").unwrap();
+
+            let message = lossless_output_result(notes, finalize(&tail)).unwrap_err();
+            assert_eq!(fs::read(&output).unwrap(), video);
+            assert_eq!(fs::read(&wav_path).unwrap(), wav_bytes);
+            assert!(!video_path.exists(), "video temporary file not moved to the output path");
+            assert!(!finalizing_path.exists(), "the partially muxed file remains");
+            assert!(message.contains("The audio FLAC mux failed"), "{message}");
+            assert!(
+                message.contains(&format!("Video saved: {}", output.display())),
+                "{message}"
+            );
+            assert!(
+                message.ends_with(&format!("Audio left as WAV: {}", wav_path.display())),
+                "{message}"
+            );
+            assert!(!message.contains("Temporary files kept"), "{message}");
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn lossless_result_names_the_saved_video_only_when_it_was_saved() {
+        let path = r"C:\Recordings\demo.mkv";
+        let saved = || Ok(SavedOutput { path: path.to_string(), unmuxed_audio: None });
+        let lag = "Lossless encoding could not keep up with the recording (2.5 seconds behind at stop). Video and audio may be out of sync";
+        let wasapi_error = "Failed to capture system audio: The device was removed";
+
+        assert_eq!(lossless_output_result(Vec::new(), saved()), Ok(path.to_string()));
+        assert_eq!(
+            lossless_output_result(vec![lag.into(), wasapi_error.into()], saved()),
+            Err(format!("Recording failed: {lag} / {wasapi_error} / Video saved: {path}"))
+        );
+        let kept = KeptTemps {
+            error: "Could not move the finished recording to the output path: Denied".into(),
+            paths: r"C:\Recordings\demo.mkv.video.tmp.mkv".into(),
+        };
+        assert_eq!(
+            lossless_output_result(vec![lag.into()], Err(kept)),
+            Err(format!(
+                "Recording failed: {lag} / Could not move the finished recording to the output path: Denied / Temporary files kept: C:\\Recordings\\demo.mkv.video.tmp.mkv"
+            ))
+        );
     }
 
     #[test]
@@ -2770,6 +2940,7 @@ mod tests {
             bitrate: 0,
             send_buffer: Vec::new(),
             pipeline_error: None,
+            audio_error: None,
             encoder_failed: false,
             closed: false,
             end_boundary,
