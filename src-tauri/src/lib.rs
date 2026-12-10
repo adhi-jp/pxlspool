@@ -10,9 +10,12 @@ mod settings;
 use std::ffi::OsStr;
 
 use recording::RecordingState;
-use tauri::Manager;
+use tauri::{Manager, RunEvent};
 use tauri_plugin_global_shortcut::{Shortcut, ShortcutEvent, ShortcutState};
-use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWMINNOACTIVE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, ShowWindow, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+    SW_SHOWMINNOACTIVE,
+};
 
 // The argument pxlspool-cli adds when it launches the app.
 const BACKGROUND_ARG: &str = "--background";
@@ -85,6 +88,53 @@ fn show_minimized_without_activation(window: &tauri::WebviewWindow) {
     }
 }
 
+// Closing the main window finalizes the recording, then exits the app. Finalizing
+// can take minutes, so hide the windows and wait on another thread without blocking the UI thread.
+fn close_app(app: &tauri::AppHandle) {
+    for (label, window) in app.webview_windows() {
+        if let Err(error) = window.hide() {
+            eprintln!("Could not hide the window ({label}): {error}");
+        }
+    }
+    let handle = app.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("pxlspool-exit-finalize".to_string())
+        .spawn(move || finalize_and_exit(&handle))
+    {
+        eprintln!("Could not start the recording finalization thread: {error}");
+        // Even without the thread, wait on the UI thread to finalize the recording, then exit.
+        finalize_and_exit(app);
+    }
+}
+
+fn finalize_and_exit(app: &tauri::AppHandle) {
+    // finalize_on_exit releases the lock before it returns. Even if the end of the session arrives while the
+    // message is shown, the finalization in RunEvent::Exit does not wait for this message.
+    let state = app.state::<RecordingState>();
+    if let Err(error) = recording::finalize_on_exit(state.inner()) {
+        eprintln!("Failed to finalize the recording: {error}");
+        show_error_message(&format!("Failed to finalize the recording.\n{error}"));
+    }
+    app.exit(0);
+}
+
+// Every window is hidden, so show an ownerless message box topmost
+// and wait until it is closed.
+fn show_error_message(text: &str) {
+    let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let caption: Vec<u16> = "pxlspool".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: text and caption are NUL-terminated UTF-16 and live for the duration of the call.
+    // NULL is passed for the owner window.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST,
+        )
+    };
+}
+
 fn hotkey_handler(app: &tauri::AppHandle, shortcut: &Shortcut, event: ShortcutEvent) {
     if event.state != ShortcutState::Pressed
         || !app.state::<hotkey::HotkeyState>().accepts(shortcut)
@@ -107,7 +157,7 @@ fn hotkey_handler(app: &tauri::AppHandle, shortcut: &Shortcut, event: ShortcutEv
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(RecordingState::default())
         .manage(hotkey::HotkeyState::default())
@@ -159,13 +209,16 @@ pub fn run() {
         .on_window_event(|window, event| match event {
             // Only closing the main window finalizes the recording and then exits.
             // Closing the region selection window does not touch the recording.
-            tauri::WindowEvent::CloseRequested { .. } if window.label() == MAIN_WINDOW_LABEL => {
-                let state = window.state::<RecordingState>();
-                if let Err(error) = recording::finalize_on_exit(state.inner()) {
-                    eprintln!("Failed to finalize the recording: {error}");
-                }
+            tauri::WindowEvent::CloseRequested { api, .. }
+                if window.label() == MAIN_WINDOW_LABEL =>
+            {
+                // Do not close while waiting for finalization; exit the app from another thread afterward.
                 // Even if the region selection window is open, closing the main window exits the app.
-                window.app_handle().exit(0);
+                api.prevent_close();
+                // Only the first close starts the exit. A close during finalization does nothing.
+                if window.state::<RecordingState>().begin_closing().is_some() {
+                    close_app(window.app_handle());
+                }
             }
             tauri::WindowEvent::Destroyed => {
                 window
@@ -174,8 +227,22 @@ pub fn run() {
             }
             _ => {}
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+    app.run(|handle, event| {
+        // On sign-out, restart, or shutdown, the event loop ends without a close action, and
+        // once this handler returns, Windows ends the process. So for every way of ending,
+        // finalize the recording here. If a close is already finalizing, wait for it on the same lock.
+        if let RunEvent::Exit = event {
+            let state = handle.state::<RecordingState>();
+            // Even for an exit that starts here, refuse any later recording start.
+            state.begin_closing();
+            // The UI cannot be shown while the session is ending, so failures are only logged.
+            if let Err(error) = recording::finalize_on_exit(state.inner()) {
+                eprintln!("Failed to finalize the recording: {error}");
+            }
+        }
+    });
 }
 
 #[cfg(test)]

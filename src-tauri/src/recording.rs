@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
@@ -731,10 +731,14 @@ struct RecordingLifecycle {
     status: RecordingStatus,
     // Incremented at each recording start. Matched so that a time-limit stop does not stop a later recording.
     session_serial: u64,
+    // Incremented each time a recording result is retained. Identifies recordings that ended after the app began closing.
+    // Shared with RecordingState so it can be read at the start of closing without waiting for the lock.
+    completions: Arc<AtomicU64>,
 }
 
 impl RecordingLifecycle {
     fn retain_completion(&mut self, result: &Result<String, String>, cause: StopCause) {
+        self.completions.fetch_add(1, Ordering::SeqCst);
         self.status = RecordingStatus {
             recording: false,
             saved_path: result.as_ref().ok().cloned(),
@@ -760,14 +764,53 @@ impl RecordingLifecycle {
     }
 }
 
-#[derive(Default)]
 pub struct RecordingState {
     lifecycle: Mutex<RecordingLifecycle>,
     hotkey_target: Mutex<HotkeyTarget>,
     hotkey_busy: AtomicBool,
+    // Number of times a recording result has been retained, shared with RecordingLifecycle.
+    completions: Arc<AtomicU64>,
+    // The completions value when the app began closing. Once set, the app is closing and no recording starts.
+    closing_since: OnceLock<u64>,
+}
+
+impl Default for RecordingState {
+    fn default() -> Self {
+        let lifecycle = RecordingLifecycle::default();
+        Self {
+            completions: Arc::clone(&lifecycle.completions),
+            lifecycle: Mutex::new(lifecycle),
+            hotkey_target: Mutex::default(),
+            hotkey_busy: AtomicBool::new(false),
+            closing_since: OnceLock::new(),
+        }
+    }
 }
 
 impl RecordingState {
+    // Begin closing the app. Only the first call returns the completions value at that moment.
+    // Called from the UI thread, so it does not wait for the lock that stopping a recording holds.
+    pub fn begin_closing(&self) -> Option<u64> {
+        let mut began = false;
+        let since = *self.closing_since.get_or_init(|| {
+            began = true;
+            self.completions.load(Ordering::SeqCst)
+        });
+        began.then_some(since)
+    }
+
+    // No recording starts while closing. The recording status is not written; only the caller gets the refusal.
+    fn is_closing(&self) -> bool {
+        self.closing_since.get().is_some()
+    }
+
+    fn refuse_start_while_closing(&self) -> Result<(), String> {
+        if self.is_closing() {
+            return Err("Cannot start recording because the app is closing".to_string());
+        }
+        Ok(())
+    }
+
     fn lifecycle(&self) -> MutexGuard<'_, RecordingLifecycle> {
         match self.lifecycle.lock() {
             Ok(lifecycle) => lifecycle,
@@ -884,6 +927,9 @@ fn start_recording_internal(
     lifecycle: &mut RecordingLifecycle,
     app: &AppHandle,
 ) -> Result<(), String> {
+    // Check this while the caller holds the lock, so that a start that waited for the lock behind the exit
+    // processing does not begin recording after the finalization.
+    app.state::<RecordingState>().refuse_start_while_closing()?;
     if let Some(existing) = lifecycle.session.as_ref() {
         if !existing.capture.is_finished() {
             // Do not write to the status of the ongoing recording. Return the refusal only to the caller.
@@ -1628,6 +1674,9 @@ pub fn toggle_from_hotkey(app: &AppHandle) -> Result<(), String> {
     }
 }
 
+// Finalize the recording when the app exits. Both closing the main window and, on sign-out and the like,
+// the event loop ending call this after begin_closing. However many times it is called,
+// only the first call stops the recording.
 pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
     // Taking the lock waits for an ongoing stop_recording to complete finalize before
     // the exit check (so the process does not end during finalize and corrupt the recording).
@@ -1635,9 +1684,21 @@ pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
     if let Some(session) = lifecycle.session.take() {
         let result = stop_session(session);
         lifecycle.retain_completion(&result, StopCause::Manual);
-        result.map(|_| ())
-    } else {
-        Ok(())
+        return result.map(|_| ());
+    }
+    // If another stop (button, hotkey, CLI, time limit, and so on) ended the recording after closing
+    // began, return its failure. The window is already hidden, so unless it is returned here,
+    // the failure is not reported. The result of a recording that ended before closing began has
+    // already reached whoever requested the stop, or the window.
+    let Some(&completions_at_close) = state.closing_since.get() else {
+        return Ok(());
+    };
+    if lifecycle.completions.load(Ordering::SeqCst) == completions_at_close {
+        return Ok(());
+    }
+    match &lifecycle.status.error {
+        Some(error) => Err(error.clone()),
+        None => Ok(()),
     }
 }
 
@@ -1874,7 +1935,8 @@ fn minimize_quietly_after_start(hwnd: Result<HWND, String>, enabled: bool) {
 }
 
 fn restore_after_stop(app: &AppHandle, enabled: bool) {
-    if !enabled {
+    // While closing, do not show the hidden window again.
+    if !enabled || app.state::<RecordingState>().is_closing() {
         return;
     }
     let Some(window) = app.get_webview_window("main") else {
@@ -2202,6 +2264,68 @@ mod tests {
             assert_eq!(lifecycle.status.saved_by_hotkey, by_hotkey, "{cause:?}");
             assert_eq!(lifecycle.status.stopped_by_time_limit, by_time_limit, "{cause:?}");
         }
+    }
+
+    fn retain_completion_in(
+        state: &RecordingState,
+        result: &Result<String, String>,
+        cause: StopCause,
+    ) {
+        state.lifecycle().retain_completion(result, cause);
+    }
+
+    #[test]
+    fn closing_begins_once_with_the_completion_count_at_that_time() {
+        let state = RecordingState::default();
+        let saved = Ok("C:\\Recordings\\pxlspool.mp4".to_string());
+        retain_completion_in(&state, &saved, StopCause::Manual);
+        retain_completion_in(&state, &saved, StopCause::Hotkey);
+        assert_eq!(state.begin_closing(), Some(2));
+
+        retain_completion_in(&state, &saved, StopCause::Manual);
+        assert_eq!(state.begin_closing(), None);
+        assert_eq!(state.begin_closing(), None);
+    }
+
+    #[test]
+    fn start_is_refused_while_closing_without_touching_the_status() {
+        let state = RecordingState::default();
+        let failure = Err("Recording failed: Failed to mux the audio".to_string());
+        retain_completion_in(&state, &failure, StopCause::Hotkey);
+        assert_eq!(state.refuse_start_while_closing(), Ok(()));
+
+        state.begin_closing();
+        for _ in 0..2 {
+            assert_eq!(
+                state.refuse_start_while_closing(),
+                Err("Cannot start recording because the app is closing".to_string())
+            );
+        }
+        let lifecycle = state.lifecycle();
+        assert!(!lifecycle.status.recording);
+        assert!(lifecycle.status.saved_by_hotkey);
+        assert_eq!(lifecycle.completed_result(), failure);
+    }
+
+    #[test]
+    fn exit_reports_only_a_failure_from_a_stop_that_ended_after_closing_began() {
+        let state = RecordingState::default();
+        let earlier = Err("Failure before closing".to_string());
+        retain_completion_in(&state, &earlier, StopCause::Hotkey);
+        state.begin_closing();
+        // The failure of a recording that ended before closing is not an exit failure, even when retained.
+        assert_eq!(finalize_on_exit(&state), Ok(()));
+
+        let failure = "Recording failed: Failed to mux the audio / Temporary files kept";
+        let stopped = Err(failure.to_string());
+        retain_completion_in(&state, &stopped, StopCause::TimeLimit);
+        for _ in 0..2 {
+            assert_eq!(finalize_on_exit(&state), Err(failure.to_string()));
+        }
+
+        let saved = Ok("C:\\Recordings\\pxlspool.mkv".to_string());
+        retain_completion_in(&state, &saved, StopCause::Hotkey);
+        assert_eq!(finalize_on_exit(&state), Ok(()));
     }
 
     #[test]
