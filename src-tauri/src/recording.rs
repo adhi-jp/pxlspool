@@ -1938,7 +1938,41 @@ fn check_output_location(codec: Codec, output: &Path) -> Result<(), String> {
                 .to_string(),
         );
     }
+    // A mapped network drive letter, or a symbolic link pointing to a UNC path, cannot be recognized as
+    // UNC from the written path. Canonicalize the nearest existing ancestor and check that.
+    // If it cannot be canonicalized, do not reject it, as before.
+    let nearest_existing = output
+        .ancestors()
+        .map(|ancestor| {
+            if ancestor.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                ancestor
+            }
+        })
+        .find(|ancestor| ancestor.exists());
+    let network_path = nearest_existing
+        .and_then(|ancestor| fs::canonicalize(ancestor).ok())
+        .and_then(|canonical| canonical_unc_display(&canonical));
+    if let Some(network_path) = network_path {
+        return Err(format!(
+            r"The current H.264/HEVC encoder cannot save directly to a network save location ({network_path}). Specify a path on a local drive or use --codec lossless"
+        ));
+    }
     Ok(())
+}
+
+// If the canonicalized path is in \\?\UNC\ form, return \\server\share\... without the prefix.
+fn canonical_unc_display(canonical: &Path) -> Option<String> {
+    unc_server(canonical)?;
+    let text = canonical.to_string_lossy();
+    let verbatim_unc = r"\\?\UNC\";
+    match text.get(..verbatim_unc.len()) {
+        Some(head) if head.eq_ignore_ascii_case(verbatim_unc) => {
+            Some(format!(r"\\{}", &text[verbatim_unc.len()..]))
+        }
+        _ => Some(text.into_owned()),
+    }
 }
 
 // Claim the given output file with create_new. An existing file is never opened (never overwritten).
@@ -2787,6 +2821,31 @@ mod tests {
                 assert_eq!(check_output_location(codec, Path::new(path)), Ok(()), "{path}");
             }
         }
+    }
+
+    #[test]
+    fn canonical_unc_is_detected_and_shown_without_the_verbatim_prefix() {
+        assert_eq!(
+            canonical_unc_display(Path::new(r"\\?\UNC\server\share\x")).as_deref(),
+            Some(r"\\server\share\x")
+        );
+        assert_eq!(
+            canonical_unc_display(Path::new(r"\\?\unc\server\share")).as_deref(),
+            Some(r"\\server\share")
+        );
+        assert_eq!(canonical_unc_display(Path::new(r"\\?\C:\x")), None);
+    }
+
+    #[test]
+    fn local_directories_pass_the_network_location_check_for_mp4() {
+        let directory = temporary_directory("local-location");
+        fs::create_dir_all(&directory).unwrap();
+        for codec in [Codec::H264, Codec::Hevc] {
+            assert_eq!(check_output_location(codec, &directory), Ok(()));
+            let missing = directory.join("not-yet").join("deeper").join("demo.mp4");
+            assert_eq!(check_output_location(codec, &missing), Ok(()));
+        }
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
