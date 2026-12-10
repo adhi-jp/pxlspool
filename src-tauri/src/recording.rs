@@ -704,6 +704,90 @@ struct ActiveSession {
     output_path: PathBuf,
     started_at: Instant,
     minimized_on_start: bool,
+    // Held only while the session exists; released when stop_session consumes it.
+    awake: Option<SystemAwake>,
+}
+
+// Ask the OS to keep the system from idle sleep while recording. The display turning off is not prevented
+// (system-required request only, no display-required request). Drop cancels the request and releases it.
+struct SystemAwake {
+    request: std::os::windows::io::OwnedHandle,
+}
+
+impl SystemAwake {
+    fn acquire() -> Option<Self> {
+        match Self::new() {
+            Ok(awake) => Some(awake),
+            Err(error) => {
+                eprintln!("Could not request sleep prevention (recording continues): {error}");
+                None
+            }
+        }
+    }
+
+    fn new() -> Result<Self, String> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Power::{
+            PowerCreateRequest, PowerRequestSystemRequired,
+        };
+        use windows_sys::Win32::System::Threading::{
+            POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
+        };
+
+        // Value of POWER_REQUEST_CONTEXT_VERSION (the constant is in Win32_System_SystemServices, which is not enabled).
+        const POWER_REQUEST_CONTEXT_VERSION: u32 = 0;
+        // The reason string only needs to stay valid during the PowerCreateRequest call.
+        let mut reason: Vec<u16> = "Recording with pxlspool".encode_utf16().collect();
+        reason.push(0);
+        let context = REASON_CONTEXT {
+            Version: POWER_REQUEST_CONTEXT_VERSION,
+            Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            Reason: REASON_CONTEXT_0 { SimpleReasonString: reason.as_mut_ptr() },
+        };
+        // SAFETY: context is valid during the call, and SimpleReasonString points to a NUL-terminated
+        // UTF-16 buffer (reason).
+        let handle = unsafe { PowerCreateRequest(&context) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "PowerCreateRequest failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: handle is a valid handle returned by PowerCreateRequest, and ownership moves here
+        // to OwnedHandle. On every later path, Drop closes it with CloseHandle.
+        let request = unsafe { OwnedHandle::from_raw_handle(handle) };
+        Self::set(&request, PowerRequestSystemRequired)?;
+        Ok(Self { request })
+    }
+
+    fn set(
+        request: &std::os::windows::io::OwnedHandle,
+        kind: windows_sys::Win32::System::Power::POWER_REQUEST_TYPE,
+    ) -> Result<(), String> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Power::PowerSetRequest;
+        // SAFETY: request is a valid handle, and OwnedHandle holds it during the call.
+        if unsafe { PowerSetRequest(request.as_raw_handle(), kind) } == FALSE {
+            return Err(format!(
+                "PowerSetRequest failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SystemAwake {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Power::{PowerClearRequest, PowerRequestSystemRequired};
+        // SAFETY: request is a valid handle, and self holds it during the call.
+        // After the cancel, the OwnedHandle field closes it with CloseHandle.
+        unsafe {
+            PowerClearRequest(self.request.as_raw_handle(), PowerRequestSystemRequired);
+        }
+    }
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -1247,6 +1331,7 @@ where
                     output_path: output_path.clone(),
                     started_at: Instant::now(),
                     minimized_on_start: false,
+                    awake: None,
                 };
                 if let Err(error) = stop_session(failed_session) {
                     eprintln!("Failed to finalize after audio capture failed to start: {error}");
@@ -1270,6 +1355,7 @@ where
         output_path,
         started_at: Instant::now(),
         minimized_on_start: false,
+        awake: SystemAwake::acquire(),
     });
 
     Ok(())
@@ -1344,6 +1430,7 @@ where
         output_path,
         started_at: Instant::now(),
         minimized_on_start: false,
+        awake: SystemAwake::acquire(),
     });
 
     Ok(())
@@ -1959,6 +2046,7 @@ fn stop_session(session: ActiveSession) -> Result<String, String> {
         output_path,
         started_at,
         minimized_on_start: _,
+        awake: _awake,
     } = session;
     let _recording_duration = started_at.elapsed();
 
@@ -2216,6 +2304,14 @@ fn push_unique_error(errors: &mut Vec<String>, error: String) {
 mod tests {
     use super::*;
     use crate::settings::Preset;
+
+    #[test]
+    fn system_awake_guard_can_be_created_and_dropped() {
+        use std::os::windows::io::AsRawHandle;
+        let awake = SystemAwake::new().expect("system-required request should be accepted");
+        assert!(!awake.request.as_raw_handle().is_null());
+        drop(awake);
+    }
 
     #[test]
     fn failed_completion_survives_repeated_status_reads_and_duplicate_stops() {
