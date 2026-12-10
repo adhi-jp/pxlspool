@@ -35,11 +35,10 @@ Build recipes and dependency package scripts, at the release's commit:
   https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/451e14d68f79cb7aa7916ff7f50961fc306ffb1f/scripts.d
 The release page's automatically generated Source code archives are for the
 FFmpeg-Builds recipe repository. The FFmpeg source revision is linked above.
-The original archive is retained outside the repository by the maintainer.
 
-When replacing ffmpeg.exe, retain its original archive, release URL, checksums,
-build recipes and source information; run the replacement's -version, -L and
--encoders; verify LGPL licensing plus utvideo and flac availability; update
-this notice's version, hash and exact source revision; and refresh both license
-files from that revision. Ship this notice and both license files alongside
-the replacement. Verify the resulting installer includes these files.
+When replacing ffmpeg.exe, run the replacement's -version, -L and -encoders;
+verify LGPL licensing plus utvideo and flac availability; record its version,
+hash, exact source revision, release URL, archive checksum and build recipe
+revision in this notice; and refresh both license files from that revision.
+Ship this notice and both license files alongside the replacement. Verify the
+resulting installer includes these files.
