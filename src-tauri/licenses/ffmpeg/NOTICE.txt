@@ -2,36 +2,40 @@ FFmpeg bundled executable
 
 pxlspool includes ffmpeg.exe for lossless recording and finalization.
 
-Executable inspected on 2026-10-24:
-  Version: N-126168-gb16b5f2a01-20260815
-  SHA-256: 834313b01f95acf0cf4ae3a48950648fd4099f428726f273ab389cf9de333c54
-  Compiler reported by executable: gcc 15.2.0
+Executable inspected on 2026-12-10:
+  Version: n9.1-16-gc287508b84-20261209
+  SHA-256: c1ad3cc8faef2eb7da7397cb12c6e3e3c84d13461f894a135be62a586dd0d2d6
+  Compiler reported by executable: gcc 16.2.0
   Observed configuration includes --enable-version3, --disable-libx264 and
-  --disable-libx265; no --enable-gpl flag was reported.
+  --disable-libx265; no --enable-gpl or --enable-nonfree flag was reported.
+  `ffmpeg -L` reports the GNU Lesser General Public License version 3.
 
 COPYING.LGPLv3 contains the GNU Lesser General Public License version 3.
 COPYING.GPLv3 contains the GNU General Public License version 3, incorporated
-by LGPLv3. Both files are preserved byte-for-byte from the upstream FFmpeg
-revision identified by this executable's version string:
-  b16b5f2a01f3c4f8c9a7769d7a35e8b193946d3e
-  https://github.com/FFmpeg/FFmpeg/commit/b16b5f2a01f3c4f8c9a7769d7a35e8b193946d3e
-  https://github.com/FFmpeg/FFmpeg/tree/b16b5f2a01f3c4f8c9a7769d7a35e8b193946d3e
+by LGPLv3. Both files are byte-for-byte identical to the upstream FFmpeg
+revision identified by this executable's version string (release/9.1 branch):
+  c287508b845ffd0a8d1c9a7de4a7b5aeaba9f4d9
+  https://github.com/FFmpeg/FFmpeg/commit/c287508b845ffd0a8d1c9a7de4a7b5aeaba9f4d9
+  https://github.com/FFmpeg/FFmpeg/tree/c287508b845ffd0a8d1c9a7de4a7b5aeaba9f4d9
 
 Upstream license files:
-  https://raw.githubusercontent.com/FFmpeg/FFmpeg/b16b5f2a01f3c4f8c9a7769d7a35e8b193946d3e/COPYING.LGPLv3
-  https://raw.githubusercontent.com/FFmpeg/FFmpeg/b16b5f2a01f3c4f8c9a7769d7a35e8b193946d3e/COPYING.GPLv3
+  https://raw.githubusercontent.com/FFmpeg/FFmpeg/c287508b845ffd0a8d1c9a7de4a7b5aeaba9f4d9/COPYING.LGPLv3
+  https://raw.githubusercontent.com/FFmpeg/FFmpeg/c287508b845ffd0a8d1c9a7de4a7b5aeaba9f4d9/COPYING.GPLv3
 
-The pxlspool repository's AGENTS.md documents BtbN FFmpeg-Builds and the
-ffmpeg-master-latest-win64-lgpl.zip package as the sidecar's build origin:
-  https://github.com/BtbN/FFmpeg-Builds/releases
-Build recipes and dependency package scripts:
-  https://github.com/BtbN/FFmpeg-Builds
-  https://github.com/BtbN/FFmpeg-Builds/tree/master/scripts.d
+Build origin (FFmpeg-Builds, formerly BtbN/FFmpeg-Builds):
+  Release: autobuild-2026-12-09-12-43
+  https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-09-12-43
+  Archive: ffmpeg-n9.1-16-gc287508b84-win64-lgpl-9.1.zip
+  Archive SHA-256: f3b13075fe36650a7c82bce4ca5a2c7f96cb1932dc84f149a89ffe16bbd5f7b9
+  (matches the release's checksums.sha256 and the published asset digest)
+  The executable is bin/ffmpeg.exe from that archive.
+Build recipes and dependency package scripts, at the release's commit:
+  451e14d68f79cb7aa7916ff7f50961fc306ffb1f
+  https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/451e14d68f79cb7aa7916ff7f50961fc306ffb1f
+  https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/451e14d68f79cb7aa7916ff7f50961fc306ffb1f/scripts.d
 The release page's automatically generated Source code archives are for the
 FFmpeg-Builds recipe repository. The FFmpeg source revision is linked above.
-BtbN's latest tag moves; a current latest archive must not be assumed to match
-this executable. The original downloaded archive and its exact build-recipe
-and dependency-source revisions have not been independently matched here.
+The original archive is retained outside the repository by the maintainer.
 
 When replacing ffmpeg.exe, retain its original archive, release URL, checksums,
 build recipes and source information; run the replacement's -version, -L and

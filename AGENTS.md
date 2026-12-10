@@ -81,17 +81,17 @@ rsync -a /mnt/c/Development/tools/pxlspool/src-tauri/Cargo.lock "${REPO_ROOT:?Se
 `src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe` is required to
 build at all (`bundle.externalBin` in `tauri.conf.json` makes `tauri-build`
 fail in `cargo check`/`clippy`/`build` when it is missing), not only for
-lossless recording, and is not committed (~100MB). Use an **LGPL** build so
-the app can be distributed without GPL obligations: download
-`ffmpeg-master-latest-win64-lgpl.zip` from
-https://github.com/BtbN/FFmpeg-Builds/releases and place `bin/ffmpeg.exe`
-from the archive at that path. pxlspool only needs ffmpeg-native
-components (Ut Video, FLAC, rawvideo, MKV mux); the BtbN LGPL build was
-verified to include them (`ffmpeg -encoders` shows `utvideo` and `flac`,
-`ffmpeg -L` reports LGPL v3). Re-verify those two commands if switching
-to a different build. When packaging for distribution, bundle ffmpeg's
-LGPL license text and a pointer to its source (the BtbN release page
-links it).
+lossless recording, and is not committed (~130MB). Use an **LGPL** build of
+the FFmpeg 9.1 release branch so the app can be distributed without GPL
+obligations: download `ffmpeg-n9.1-<version>-win64-lgpl-9.1.zip` from a dated
+`autobuild-*` release at https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases
+(formerly BtbN/FFmpeg-Builds) and place `bin/ffmpeg.exe` from the archive at
+that path. pxlspool only needs ffmpeg-native components (Ut Video, FLAC,
+rawvideo, MKV mux); the LGPL build was verified to include them
+(`ffmpeg -encoders` shows `utvideo` and `flac`, `ffmpeg -L` reports LGPL v3).
+Re-verify those two commands when switching builds, and follow the
+replacement steps in `src-tauri/licenses/ffmpeg/NOTICE.txt`, which records the
+bundled version, hashes, source revision and build origin.
 
 ## Vendored dependency: windows-capture
 

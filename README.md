@@ -341,7 +341,8 @@ The Tauri bundle settings include `licenses/ffmpeg/NOTICE.txt`, `COPYING.LGPLv3`
 When replacing FFmpeg, update the version, hash, source, and license information
 following the steps in [NOTICE.txt](src-tauri/licenses/ffmpeg/NOTICE.txt), and
 confirm that the distribution includes these documents.
-For the current FFmpeg, the original distribution archive and the versions of the build recipe and dependency sources
-have not been matched against each other, so license compliance for distribution cannot be called complete with this bundle alone.
+For the current FFmpeg, NOTICE.txt records the versions of the original distribution archive, build recipe,
+and FFmpeg source, but the source versions and license texts of dependency libraries statically linked into
+the build have not been checked, so license compliance for distribution cannot be called complete with this bundle alone.
 
 Adding to PATH, code signing, and automatic updates are not set up yet.
