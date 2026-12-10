@@ -1028,6 +1028,8 @@ fn start_recording_internal(
             StartWindow::Quiet(_) => WindowRestore::Skipped,
         };
         stop_recording_internal(lifecycle, app, StopCause::Manual, restore)?;
+        // If closing began while finalizing took time, do not start the new recording.
+        app.state::<RecordingState>().refuse_start_while_closing()?;
     }
     lifecycle.status = RecordingStatus::default();
     let cursor_capture = if settings.with_cursor {
@@ -1740,6 +1742,8 @@ pub fn toggle_from_hotkey(app: &AppHandle) -> Result<(), String> {
         )
         .map(|_| ())
     } else {
+        // While closing, do not overwrite the recording result with a failure such as no target selected.
+        state.refuse_start_while_closing()?;
         match target {
             Ok(target) => start_recording_internal(
                 target,
