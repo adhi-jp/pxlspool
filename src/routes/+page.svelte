@@ -1918,6 +1918,13 @@
     }
   }
 
+  /* Keep the mode switch inside its column at the minimum window width */
+  @media (max-width: 359px) {
+    .segment-face {
+      padding-inline: 8px;
+    }
+  }
+
   @media (prefers-color-scheme: dark) {
     :global(:root) {
       --canvas: #17191c;
