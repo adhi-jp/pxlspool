@@ -78,8 +78,10 @@ rsync -a /mnt/c/Development/tools/pxlspool/src-tauri/Cargo.lock "${REPO_ROOT:?Se
 
 ## Sidecar binaries
 
-`src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe` is required for
-lossless recording but is not committed (~100MB). Use an **LGPL** build so
+`src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe` is required to
+build at all (`bundle.externalBin` in `tauri.conf.json` makes `tauri-build`
+fail in `cargo check`/`clippy`/`build` when it is missing), not only for
+lossless recording, and is not committed (~100MB). Use an **LGPL** build so
 the app can be distributed without GPL obligations: download
 `ffmpeg-master-latest-win64-lgpl.zip` from
 https://github.com/BtbN/FFmpeg-Builds/releases and place `bin/ffmpeg.exe`

@@ -24,9 +24,19 @@ Built with Tauri 2 + SvelteKit + Rust.
    - **Save folder**: by default, `pxlspool` in the `Videos` folder (created automatically if missing)
    - **Include cursor** / **Record system audio** (WASAPI loopback)
    - **Minimize when recording starts** / **Enable hotkey**
-3. "Start recording" or **Ctrl+Shift+F9** (the hotkey) starts and stops recording.
+   - **Start/stop recording hotkey**: Ctrl+Shift+F9 by default. Press the key button, then
+     press new keys to change it, and "Reset to default" changes it back
+3. "Start recording" or the hotkey (**Ctrl+Shift+F9** by default; it can be changed in the settings)
+   starts and stops recording.
    After stopping, the saved path is shown, and "Open folder" opens File Explorer.
 4. File names are `pxlspool_YYYYMMDD_HHMMSS.mp4/.mkv`.
+
+pxlspool runs as a single instance per Windows user. Launching it again while it is running
+for the same user brings the running window to the front, and the new process exits
+(a `--background` launch from the CLI exits without showing anything).
+
+While recording, pxlspool requests that the system not enter idle sleep (the display may
+still turn off; manual sleep and closing the lid are not prevented).
 
 Audio is 48kHz stereo, recorded as AAC in MP4 and as FLAC (lossless) in MKV,
 in the same file. In a lossless recording with audio ON, the audio mux runs after the
@@ -109,17 +119,19 @@ pxlspool-cli --help
       without conversion).
     - Lossless can save to locations on the WSL side such as `\\wsl.localhost\...`.
       H.264 / HEVC, because of a limitation of the current encoder, also cannot save directly to a regular
-      network share (`\\server\share\...`) or an extended UNC path (`\\?\UNC\...`).
-      UNC destinations, including WSL, are rejected both as the save folder setting and with `--output`
+      network share (`\\server\share\...`), an extended UNC path (`\\?\UNC\...`),
+      a mapped network drive, or a link that resolves to
+      a network location.
+      These destinations are rejected both as the save folder setting and with `--output`
       before recording starts, and the CLI `start` returns `ok:false` immediately.
-      Save on a Windows drive, or use lossless. When the CLI runs in a folder on the Linux side, a relative
+      Save on a local drive, or use lossless. When the CLI runs in a folder on the Linux side, a relative
       `--output` resolves to `\\wsl.localhost\...`, so with H.264 / HEVC it is
       rejected.
     - Even where the encoder cannot start (for example, HEVC is unavailable), `start`
       returns `ok:true`. The encoder is created at the first frame, so the recording
       ends right away, and the error is returned by `status` / `stop` (or once by the next `start`).
-      The file claimed for `--output` remains, so before retrying with the same name,
-      delete it.
+      The app deletes the empty file it claimed (only if it is still empty and still the same
+      file), so you can retry with the same name. A file with content is kept.
     - It does not wait for a window that is not open yet. Run `start` again after
       the window appears.
 - `stop`: stops recording, waits for the file to be finalized, and returns the saved path.
@@ -202,7 +214,8 @@ $r.saved_path
 - **Automatic app launch**: if pxlspool is not running, `start` and `list`
   launch `pxlspool.exe` (from the same folder as the CLI) and wait up to about 10 seconds
   before running the command. `stop` and `status` do not launch it; if the app is not running, they
-  return `ok:false` with exit code 1.
+  return `ok:false` with exit code 1. If the app is already running,
+  they use it (and do not launch a new one).
 - **No focus stealing**: operating through the CLI does not move focus away from the window
   you are working in. An app launched by the CLI opens minimized without being
   activated (it can be opened from the taskbar). For a recording started from the CLI,
@@ -221,6 +234,14 @@ $r.saved_path
   both are `false`). The saved path is available from `status` or
   from a later `stop` (`stop` returns the same path, and
   `stopped_by_time_limit` has the same value too).
+- **When ok:false still leaves a file**: if saving succeeded but a problem occurred along the way,
+  `stop` returns `ok:false` (in `status` it is in `error`), and
+  the error text contains `Video saved: <path>`. When the lossless
+  audio mux failed, it also contains `Audio left as WAV: <path>`.
+  This applies to a failure to capture system audio during an MP4 or lossless recording (the audio device
+  was removed, for example), a failed lossless audio mux, and lossless encoding that could not keep up
+  (the text starts with `Lossless encoding could not keep up with the recording`).
+  Even on `ok:false`, check whether a file exists at this path.
 - **When a naturally ended recording failed**: the next `start` returns that failure
   once. Running `start` again starts the recording.
 - **One recording at a time**: `start` while recording gives `{"ok":false,"error":"Already recording"}`
@@ -239,9 +260,11 @@ $r.saved_path
   and the settings are not changed. With `--output`, the save folder can be specified
   per recording.
 - **Security**: the CLI and the app communicate over the local named pipe
-  `\\.\pipe\pxlspool`. Any process running as the same Windows user
-  can start and stop recording through this pipe. It cannot be controlled by another user
-  or from other machines.
+  `\\.\pipe\pxlspool-<user SID>`. The pipe is owned by that Windows
+  user, and only that user can access it. The CLI does not communicate with a pipe owned
+  by another user. Any process running as the same Windows user
+  can start and stop recording through this pipe. It cannot be controlled from
+  other machines.
 
 ## Build and run
 
@@ -263,7 +286,11 @@ If Edge is not in its standard location, set `EDGE_PATH` to the path of its exec
 - Windows 11 (tested on the development machine, build 26200; other environments are untested)
 - A GPU with hardware encoding (verified on one development machine only;
   without an H.264/HEVC encoder, starting a recording fails with an error)
-- Lossless recording requires `ffmpeg.exe` (an LGPL build). For getting and placing it, see
+- H.264 / HEVC recording requires Windows 11 24H2 (build 26100) or later
+  (it uses `GraphicsCaptureSession.MinUpdateInterval`; on earlier builds,
+  starting an H.264 / HEVC recording fails with an error. Lossless does not use this API)
+- `ffmpeg.exe` (an LGPL build). Used for lossless recording and also required for the build
+  (`bundle.externalBin` in `tauri.conf.json`). For getting and placing it, see
   Sidecar binaries in [AGENTS.md](AGENTS.md).
 
 ## Known constraints
@@ -272,19 +299,34 @@ If Edge is not in its standard location, set `EDGE_PATH` to the path of its exec
   a yellow border is shown around the recording target. Unpackaged apps cannot remove it.
 - **Lossless recordings are huge**: in one measured example, a 1080p60 recording of about 2 min 9 s
   was about 7.4GB (about 57MB/s). The size depends strongly on the screen content and can in theory
-  approach the uncompressed size (about 500MB/s at 1080p60). Mind the free disk space.
+  approach the uncompressed size (about 370MB/s at 1080p60; Ut Video stores 3 bytes per pixel).
+  Mind the free disk space. The mux after a stop with audio needs free space about the size
+  of the video file once more. If the mux fails, the video is still placed at the output path, and
+  the audio is left as WAV.
   The encoding itself was measured with about 2.4x real-time headroom at 1080p60.
-  Resolutions and refresh rates well beyond that are untested.
+  Resolutions and refresh rates well beyond that are untested. If encoding
+  cannot keep up (high resolution or frame rate), the video stays saved and
+  the problem is reported as an error at stop (see "When ok:false still leaves a file" above).
 - **Audio at recording boundaries**: about 0.4 seconds at the start and about 0.3 seconds at the end
   of a recording may have silent audio (the sync between video and audio itself is preserved).
 - **Resizing the recording target**: if the target window is resized during a lossless recording,
-  the recording ends normally at that point and what was recorded until then is saved.
+  the recording ends normally at that point and what was recorded until then is saved. H.264 / HEVC
+  keeps recording at the size of the first frame (any growth is cropped, anchored at the top left,
+  and any shrinkage is padded with black).
 - **Region recording**: the yellow border is shown around the whole monitor, not the region.
   If the monitor resolution changes during recording, a lossless recording ends normally at that point.
   H.264 / HEVC ends with an error when the region no longer fits on the screen. Select the region within one
   monitor (a region spanning multiple monitors cannot be selected).
-- **Hotkey conflicts**: if Ctrl+Shift+F9 is used by another app,
+- **Hotkey conflicts**: if the default Ctrl+Shift+F9 (or the key you set) is used by another app,
   pxlspool launches without the hotkey (the record button still works).
+- **Closing the window and signing out**: closing the window while recording
+  finalizes the recording, then the app exits. The window disappears immediately, and for a lossless
+  recording with audio the mux may continue in the background for a while. If finalization
+  fails, a message box reports it. A Windows sign-out, restart, or
+  shutdown also finalizes the recording, but a long finalization (lossless with audio)
+  may not finish before Windows ends the process.
+- **Audio device**: system audio is recorded from the default output device at the start of recording.
+  If the default output device is switched during recording, the audio after that is silent.
 - Recovering recording files after a crash, pause/resume, and microphone recording are
   not supported.
 

@@ -69,8 +69,9 @@ start options (for this recording only):
                           Windows drive or share, e.g. C:\\Videos\\demo.mp4. From
                           WSL, convert an absolute Windows-drive path such as
                           `wslpath -w /mnt/c/Users/<you>/Videos/demo.mp4`.
-                          h264/hevc cannot be saved under \\\\wsl.localhost (use a
-                          Windows drive or --codec lossless).
+                          h264/hevc must be saved on a local Windows drive: not to
+                          a share, \\\\wsl.localhost, or a mapped network drive
+                          (use --codec lossless there).
 
 Exit codes: 0 ok, 1 failed or app not reachable, 2 usage error.
 ";
@@ -301,8 +302,9 @@ fn output_path(value: &str) -> Result<PathBuf, UsageError> {
         return Err(invalid(
             "--output needs a Windows path with a drive or share, such as C:\\Videos\\demo.mp4; \
              from WSL, convert an absolute Windows-drive path such as \
-             `wslpath -w /mnt/c/Users/<you>/Videos/demo.mp4`; h264/hevc cannot be saved \
-             under \\\\wsl.localhost (use a Windows drive or --codec lossless)",
+             `wslpath -w /mnt/c/Users/<you>/Videos/demo.mp4`; h264/hevc must be saved on a \
+             local Windows drive: not to a share, \\\\wsl.localhost, or a mapped network \
+             drive (use --codec lossless there)",
         ));
     }
     std::path::absolute(path)
