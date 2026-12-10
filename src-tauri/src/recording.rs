@@ -886,9 +886,8 @@ fn start_recording_internal(
 ) -> Result<(), String> {
     if let Some(existing) = lifecycle.session.as_ref() {
         if !existing.capture.is_finished() {
-            let error = "Already recording".to_string();
-            lifecycle.status.error = Some(error.clone());
-            return Err(error);
+            // Do not write to the status of the ongoing recording. Return the refusal only to the caller.
+            return Err("Already recording".to_string());
         }
     }
     if lifecycle.session.is_some() {
