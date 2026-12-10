@@ -118,8 +118,8 @@ fn finalize_and_exit(app: &tauri::AppHandle) {
     app.exit(0);
 }
 
-// Every window is hidden, so show an ownerless message box topmost
-// and wait until it is closed.
+// Every window is hidden or not yet created, so show an ownerless message box
+// topmost and wait until it is closed.
 fn show_error_message(text: &str) {
     let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let caption: Vec<u16> = "pxlspool".encode_utf16().chain(std::iter::once(0)).collect();
@@ -155,15 +155,56 @@ fn hotkey_handler(app: &tauri::AppHandle, shortcut: &Shortcut, event: ShortcutEv
     }
 }
 
+// Creates the first instance of the CLI pipe, making this process the only pxlspool for this user.
+// Returns the pipe for the pipe server; with None, the launch continues without a pipe (no CLI control).
+// If the same user's pxlspool is running, leaves things to it and exits this process (does not return).
+fn claim_instance(background: bool) -> Option<ipc::PipeListener> {
+    let endpoint = match ipc::listen() {
+        Ok(listener) => return Some(listener),
+        Err(ipc::ListenError::NameTaken(endpoint)) => endpoint,
+        Err(ipc::ListenError::Failed(error)) => {
+            eprintln!(
+                "Could not create the named pipe for the CLI. The app cannot be controlled from the CLI: {error}"
+            );
+            return None;
+        }
+    };
+    // For a launch from the CLI, the CLI only needs to connect to the running app, so exit showing nothing.
+    if background {
+        std::process::exit(0);
+    }
+    match ipc::show_running_instance(&endpoint) {
+        ipc::Handoff::Shown => std::process::exit(0),
+        ipc::Handoff::OtherOwner => {
+            eprintln!(
+                "Did not connect because the pxlspool pipe belongs to another user. \
+                 The app cannot be controlled from the CLI"
+            );
+            None
+        }
+        ipc::Handoff::OtherSession => {
+            show_error_message("pxlspool is running in another sign-in session");
+            std::process::exit(0);
+        }
+        ipc::Handoff::Failed(reason) => {
+            show_error_message(&format!("Could not show the running pxlspool.\n{reason}"));
+            std::process::exit(0);
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let background = launched_in_background(std::env::args_os());
+    // Check before starting Tauri, so that a second launch does not duplicate recordings or settings.
+    let listener = claim_instance(background);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(RecordingState::default())
         .manage(hotkey::HotkeyState::default())
         .manage(region::RegionState::default())
-        .setup(|app| {
-            create_main_window(app, launched_in_background(std::env::args_os()))?;
+        .setup(move |app| {
+            create_main_window(app, background)?;
             let settings_path = app.path().app_config_dir()?.join("settings.json");
             let settings_state = settings::SettingsState::new(settings_path);
             let settings = settings_state.get();
@@ -186,8 +227,10 @@ pub fn run() {
                     settings.hotkey
                 );
             }
-            // Even if the pipe cannot be created (another instance is running, for example), log it and continue the launch.
-            ipc::spawn_server(app.handle().clone());
+            // If the pipe could not be created, continue the launch without a pipe.
+            if let Some(listener) = listener {
+                ipc::spawn_server(app.handle().clone(), listener);
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

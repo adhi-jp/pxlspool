@@ -18,7 +18,7 @@ use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ipc_protocol::{CaptureTarget, Codec, Preset, Request, PIPE_NAME};
+use ipc_protocol::{pipe_name, pipe_owned_by, CaptureTarget, Codec, Preset, Request, UserSid};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
@@ -414,6 +414,10 @@ fn connection_lost(detail: impl Display) -> String {
 }
 
 fn connect(may_launch: bool) -> Result<File, String> {
+    // There is one pipe per user, and its name comes from the SID of the current Windows user.
+    let user = UserSid::current()
+        .map_err(|error| format!("Could not identify the current Windows user: {error}"))?;
+    let name = pipe_name(&user);
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let mut launched = false;
     loop {
@@ -421,9 +425,9 @@ fn connect(may_launch: bool) -> Result<File, String> {
             .read(true)
             .write(true)
             .security_qos_flags(SECURITY_IDENTIFICATION)
-            .open(PIPE_NAME)
+            .open(&name)
         {
-            Ok(pipe) => return Ok(pipe),
+            Ok(pipe) => return check_owner(pipe, &user),
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 if !may_launch {
                     return Err("pxlspool is not running".to_string());
@@ -446,6 +450,19 @@ fn connect(may_launch: bool) -> Result<File, String> {
             });
         }
         thread::sleep(CONNECT_RETRY_INTERVAL);
+    }
+}
+
+// Requests are never sent to a pipe of another user who created the name first.
+fn check_owner(pipe: File, user: &UserSid) -> Result<File, String> {
+    match pipe_owned_by(&pipe, user) {
+        Ok(true) => Ok(pipe),
+        Ok(false) => {
+            Err("Did not connect because the pxlspool pipe belongs to another user".to_string())
+        }
+        Err(error) => Err(format!(
+            "Could not verify the owner of the pxlspool pipe: {error}"
+        )),
     }
 }
 

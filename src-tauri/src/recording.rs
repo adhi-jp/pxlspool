@@ -800,7 +800,7 @@ impl RecordingState {
     }
 
     // No recording starts while closing. The recording status is not written; only the caller gets the refusal.
-    fn is_closing(&self) -> bool {
+    pub(crate) fn is_closing(&self) -> bool {
         self.closing_since.get().is_some()
     }
 
