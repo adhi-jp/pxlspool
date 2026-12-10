@@ -74,7 +74,7 @@ pxlspool-cli --help
 ```
 
 - `start`: starts recording. `--max-duration` (an integer of 1 or more, in seconds) is required and
-  specifies "how long to record this task at most". Without a target, the primary monitor is recorded.
+  specifies "the maximum recording time for this task". Without a target, the primary monitor is recorded.
   `--monitor` and `--window` cannot be given together.
   Use the values that `list` returns.
   ```

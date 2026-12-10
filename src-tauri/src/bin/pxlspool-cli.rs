@@ -312,7 +312,7 @@ fn output_path(value: &str) -> Result<PathBuf, UsageError> {
 }
 
 // /x and \x are rooted paths with neither a drive nor a share name, and Windows reads them as
-// paths rooted on the current drive (such as C:\x). WSL paths (/home/...) would point elsewhere, so they are rejected.
+// paths rooted on the current drive (such as C:\x). Reject these forms because WSL paths (/home/...) would point elsewhere.
 fn is_rooted_without_drive(path: &Path) -> bool {
     matches!(path.components().next(), Some(Component::RootDir))
 }

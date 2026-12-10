@@ -520,7 +520,7 @@ mod tests {
     fn normal_request_gets_exactly_one_response_line() {
         tauri::async_runtime::block_on(async {
             let (server, mut client) = duplex(1024);
-            // Lengthen only the drain so that the delay until the response is read and closed does not hit the drain deadline.
+            // Lengthen only the drain so that the delay until the client reads the response and closes does not hit the drain deadline.
             let deadlines = Deadlines {
                 drain: GUARD / 2,
                 ..short()

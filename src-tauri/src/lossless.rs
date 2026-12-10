@@ -839,7 +839,7 @@ fn run_writer(
     let mut stop_at = None;
     let mut stop_catch_up_frames = 0_u32;
     // How far the next frame to write was behind the stop time when the stop was first seen.
-    // Lag that was made up along the way, such as while waiting for ffmpeg to start, is not included.
+    // Lag that was made up along the way, such as the lag from waiting for ffmpeg to start, is not included.
     let mut backlog_at_stop = None;
     // The length of the tail that could not be written when catching up at stop was cut off.
     let mut uncovered_tail = None;

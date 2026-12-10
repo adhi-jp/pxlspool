@@ -27,7 +27,7 @@ pub struct SelectedRegion {
 
 // One open selection. Kept until the overlay is closed and the main window is restored.
 struct Session {
-    // Use a different name per selection so that a destroy of the previous selection's overlay that arrives late
+    // Use a different name per selection so that a late destroy notification for the previous selection's overlay
     // does not end the new selection.
     label: String,
     // Used only by the first of confirm, cancel, and overlay destruction.
