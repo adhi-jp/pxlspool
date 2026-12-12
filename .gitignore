@@ -10,6 +10,10 @@ node_modules/
 /package
 src-tauri/target/
 
+# Regenerated from Windows release inputs by scripts/notices.mjs
+/src-tauri/licenses/application/Dependencies.txt
+/src-tauri/licenses/application/Rust.html
+
 # Fetched sidecar binaries (see AGENTS.md for provenance)
 src-tauri/binaries/*.exe
 

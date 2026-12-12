@@ -44,6 +44,8 @@ sync_mirror() (
   rsync -a --delete --exclude "/$marker" \
     --exclude node_modules --exclude .git --exclude .claude \
     --exclude .agents --exclude .codex --exclude .aws --exclude '.env*' \
+    --exclude /src-tauri/licenses/application/Dependencies.txt \
+    --exclude /src-tauri/licenses/application/Rust.html \
     --exclude build --exclude .svelte-kit --exclude src-tauri/target --exclude docs \
     "$src/" ./
 )

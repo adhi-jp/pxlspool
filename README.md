@@ -4,7 +4,7 @@ A screen and app recorder for Windows. Select a monitor, an app window, or a
 rectangular region of the screen,
 and it records with GPU hardware encoding (H.264 / HEVC → MP4) or lossless compression
 (Ut Video, RGB, no quality loss → MKV).
-Built with Tauri 2 + SvelteKit + Rust.
+Built with TAURI® 2 + SvelteKit + Rust.
 
 ## Usage
 
@@ -351,8 +351,9 @@ If Edge is not in its standard location, set `EDGE_PATH` to the path of its exec
 ## License
 
 pxlspool is distributed under the [MIT License](LICENSE).
-Third-party code and assets, including windows-capture, Fluent UI System Icons,
-and the Tauri, Svelte and Vite logos, retain their own terms.
+Third-party components retain their own terms. This repository includes the
+[windows-capture license](src-tauri/vendor/windows-capture/LICENCE) and the
+[Fluent UI System Icons license](src/lib/LICENSE-fluentui-system-icons.txt).
 
 ## Distribution notes
 
@@ -364,6 +365,10 @@ the adjacent FFmpeg for lossless recording.
 The bundle maps the following files into `licenses/`:
 
 - `pxlspool/LICENSE` and `windows-capture/LICENCE`
+- `application/Dependencies.txt` for Rust crates, browser code and installer components
+- `application/Rust.html` for the Rust standard library
+- `application/SOURCES.txt`, `WebView2-LICENSE.txt`, `WebView2-NOTICE.txt`,
+  `NSIS.txt` and `WiX.txt` in the same directory
 - `fluentui-system-icons/LICENSE.txt` (NSIS) or
   `fluentui-system-icons/LICENSE-fluentui-system-icons.txt` (MSI)
 - `ffmpeg/NOTICE.txt`, `ffmpeg/COPYING.LGPLv3`, and `ffmpeg/COPYING.GPLv3`
@@ -371,10 +376,15 @@ The bundle maps the following files into `licenses/`:
 When replacing FFmpeg, update the version, hash, source, and license information
 following the steps in [NOTICE.txt](src-tauri/licenses/ffmpeg/NOTICE.txt), and
 confirm that the distribution includes these documents.
-Before publishing binaries, review the notices for the remaining Rust and
-frontend dependencies and the corresponding sources for the FFmpeg build.
-The notice identifies FFmpeg and its build recipe. The exact source versions
-and license texts of libraries linked into that executable have not all been
-verified.
+The [Windows build](AGENTS.md#canonical-builddev-commands-run-from-wsl)
+generates the application notices. See [SOURCES.txt](src-tauri/licenses/application/SOURCES.txt)
+for their scope and the source of the unmodified MPL 2.0 component.
+
+**Before publishing binaries**, complete the check of the libraries linked into
+FFmpeg and provide the corresponding sources and notices for that build.
+The recipe archive and FFmpeg license texts alone do not establish which
+parts of each dependency were included. The repository excludes `ffmpeg.exe`.
 
 Adding to PATH, code signing, and automatic updates are not set up yet.
+
+TAURI is a trademark of The Tauri Programme within the Commons Conservancy.

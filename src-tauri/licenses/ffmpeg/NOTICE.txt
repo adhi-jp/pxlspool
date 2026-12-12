@@ -36,6 +36,15 @@ Build recipes and dependency package scripts, at the release's commit:
 The release page's automatically generated Source code archives are for the
 FFmpeg-Builds recipe repository. The FFmpeg source revision is linked above.
 
+The upstream CI run and its temporary download cache:
+  https://github.com/FFmpeg-Builds/FFmpeg-Builds/actions/runs/48298870274
+  Artifact ID: 16282137216 (download-cache)
+  SHA-256: 997d7efbbdacc05e9d1f78a7be732c3ec7786e9e2c05767cbfaaf72c212ad329
+The cache contains build inputs for multiple variants. It is not a list of
+libraries linked into this executable or a permanent source distribution.
+Before binary redistribution, check the linked libraries and their notices
+and make the corresponding sources and build instructions available.
+
 When replacing ffmpeg.exe, run the replacement's -version, -L and -encoders;
 verify LGPL licensing plus utvideo and flac availability; record its version,
 hash, exact source revision, release URL, archive checksum and build recipe

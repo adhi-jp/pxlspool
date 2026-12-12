@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build",
+    "beforeBuildCommand": "pnpm build && node scripts/notices.mjs",
     "frontendDist": "../build"
   },
   "app": {
@@ -29,9 +29,12 @@
   },
   "bundle": {
     "active": true,
+    "copyright": "Copyright (c) 2026 adhi-jp",
+    "license": "MIT",
     "targets": "all",
     "externalBin": ["binaries/ffmpeg"],
     "resources": {
+      "licenses/application/": "licenses/application/",
       "../LICENSE": "licenses/pxlspool/LICENSE",
       "vendor/windows-capture/LICENCE": "licenses/windows-capture/LICENCE",
       "licenses/ffmpeg/COPYING.LGPLv3": "licenses/ffmpeg/COPYING.LGPLv3",

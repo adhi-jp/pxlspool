@@ -1,6 +1,6 @@
 # pxlspool — development notes
 
-pxlspool is a Windows screen/app recorder (Tauri 2 + SvelteKit + Rust).
+pxlspool is a Windows screen/app recorder (TAURI® 2 + SvelteKit + Rust).
 Keep the checkout on the WSL file system. All
 builds and the app itself run on **Windows** through WSL interop. Do not use
 Linux cargo/node for this project.
@@ -70,6 +70,17 @@ for installers. Reserve this target-specific release directory for packaging.
 The MSI bundler can pick up old DLLs such as `pxlspool_lib.dll` left by other
 builds. Inspect both packages for the files in [Distribution notes](README.md#distribution-notes)
 and unexpected DLLs before publishing.
+
+The release command builds the client, then runs `node scripts/notices.mjs`
+in the mirror. Use the full command for packaging. A standalone rebundle
+can reuse old files. Install the `rust-docs` component for the active Windows
+Rust toolchain so its standard library notices are available. The script
+checks locked Windows x64 crates and browser modules and generates
+`licenses/application/Dependencies.txt` and `Rust.html` under `src-tauri`.
+Inspect the generated files when changing dependencies, features or targets.
+Check [SOURCES.txt](src-tauri/licenses/application/SOURCES.txt) and refresh
+the SDK, installer and supplemental texts when upgrading the tools.
+Build success does not clear the FFmpeg redistribution checks.
 
 The command assumes the default Cargo home and sets one Rust flag to keep
 the Windows profile path out of Rust source locations. If you use a custom
@@ -146,3 +157,5 @@ a registry version.
 - `docs/` is intentionally untracked (kept out of git).
 - Rust code: `cargo clippy -- -D warnings` must stay clean.
 - Frontend: `pnpm check` (svelte-check) must stay clean.
+
+TAURI is a trademark of The Tauri Programme within the Commons Conservancy.

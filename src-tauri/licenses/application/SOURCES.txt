@@ -1,0 +1,52 @@
+pxlspool for Windows x64
+
+The project license is in ../pxlspool/LICENSE. Each third-party component
+retains its own terms. FFmpeg is a separate executable. See ../ffmpeg/.
+The Fluent UI System Icons and patched windows-capture notices also have
+their own directories.
+
+Dependencies.txt lists the locked normal Cargo dependencies for Windows
+x64 (excluding procedural macros), packages contributing browser modules,
+and installer template and plug-in notices. It records the license used
+when a package permits a choice. The original files may also describe
+other alternatives. Numbers refer to the full texts below the list.
+Rust.html comes from the Rust toolchain used for the build.
+
+The option-ext crate is unmodified. Its source is available under MPL 2.0
+at https://crates.io/api/v1/crates/option-ext/0.2.0/download.
+
+The following files supplement notices missing from published crates.
+The source revisions come from .cargo_vcs_info.json in the crate archives.
+
+alloc-stdlib 0.2.4 (BSD-3-Clause)
+https://github.com/dropbox/rust-alloc-no-stdlib/blob/ae42d22078b98549e987d2f03d12df7b984fde47/LICENSE
+
+unic-char-property, unic-char-range, unic-common and unic-ucd-version 0.9.0
+https://github.com/open-i18n/rust-unic/blob/5878605364af97a3358368a6eaef02104af2e016/LICENSE-MIT
+unic-ucd-ident 0.9.0
+https://github.com/open-i18n/rust-unic/blob/8a6ce83063d90b91ae2ce59eddb803edd393fca9/LICENSE-MIT
+Both revisions have the same MIT text. The same permission text accompanies
+the copyright notice and MIT reference in siphasher 1.0.3's COPYING.
+
+webview2-com and webview2-com-sys 0.38.2 (MIT)
+https://github.com/wravery/webview2-rs/blob/b74dc5e2b394044bea5191052868ce7a106c202c/LICENSE
+
+The statically linked x64 WebView2LoaderStatic.lib matches the one from
+Microsoft.Web.WebView2 1.0.3650.58 (build/native/x64). The SDK's LICENSE.txt
+and NOTICE.txt are included as WebView2-LICENSE.txt and WebView2-NOTICE.txt.
+https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3650.58
+The installers can download the Evergreen Runtime if it is missing.
+
+Installer components
+- NSIS.txt contains COPYING from NSIS 3.11, including the LZMA exception.
+  The source, including the compression module, is in nsis-3.11-src.tar.bz2.
+  https://sourceforge.net/projects/nsis/files/NSIS%203/3.11/
+  https://nsis.sourceforge.io/License
+- The NSIS plug-in is nsis-tauri-utils 0.5.3.
+  https://github.com/tauri-apps/nsis-tauri-utils/blob/nsis_tauri_utils-v0.5.3/LICENSE_MIT
+- WiX.txt contains the WiX 3.14.1 license. The MSI includes WixUIWixca and
+  WiX UI images. The WiX source for this release is available here.
+  https://github.com/wixtoolset/wix3/tree/wix3141rtm
+  https://github.com/wixtoolset/wix3/tree/wix3141rtm/src/ext/UIExtension
+- Installer templates come from the Tauri CLI.
+  https://github.com/tauri-apps/tauri/tree/tauri-cli-v2.11.4/crates/tauri-bundler/src/bundle/windows
