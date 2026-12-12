@@ -45,6 +45,8 @@ export function checkDiagnostics(assert) {
   const videoTemp = video + ".video.tmp.mkv";
   const temporary = fromRust(lossless, "{} / {}", videoTemp, wav);
   const wavNote = fromRust(recording, " / Audio left as WAV: {wav_path}", wav);
+  const unknownWav = fromRust(recording, " / Check for a WAV file: {wav_path}", wav);
+  const checkWav = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", errorDetail, video, unknownWav);
   const temporaryFailure = fromRust(recording, "Recording failed: {} / Temporary files kept: {paths}", errorDetail, temporary);
   const saved = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", lag(lagTail), video, wavNote);
   const ffmpegDetail = `${errorDetail}\n[flac] unsupported / additional information`;
@@ -87,6 +89,7 @@ export function checkDiagnostics(assert) {
     [saved, `録画に失敗しました: ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。末尾の 1.1 秒は保存されませんでした。映像と音声がずれている可能性があります。 / 動画の保存先: ${video} / 音声の WAV ファイル: ${wav}`],
     [temporaryFailure, `録画に失敗しました: ${errorDetail} / 一時ファイルの保存先: ${temporary}`],
     [uncSaved, `録画に失敗しました: ${errorDetail} / 動画の保存先: ${unc} / 音声の WAV ファイル: ${unc}.audio.tmp.wav`],
+    [checkWav, `録画に失敗しました: ${errorDetail} / 動画の保存先: ${video} / WAV ファイルの有無を確認してください: ${wav}`],
     [losslessFailure, `FLAC 音声の多重化に失敗しました (exit code: 1): ${ffmpegDetail}`],
     [failedEncode, "ロスレス映像のエンコードに失敗しました (exit code: 1): ffmpeg の標準エラー出力は空です。"],
     [timedOut, "ロスレス映像のエンコードがタイムアウトしたため、ffmpeg を終了しました: ffmpeg の標準エラー出力は空です。"],

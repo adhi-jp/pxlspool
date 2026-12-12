@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use rustix::process;
 
 use super::{claim_output, ActiveSession, AppSettings, Codec, OutputClaim, StartTarget};
-use crate::x11::{self, Source, WindowWatch};
+use crate::x11::{self, Source, TargetWatch};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(20);
@@ -45,6 +45,7 @@ pub(super) fn launch(
     target: StartTarget,
     settings: &AppSettings,
     output: Option<&Path>,
+    limit: Option<Duration>,
 ) -> Result<ActiveSession, String> {
     let source = x11::resolve(match &target {
         StartTarget::Selected(target) => Some(target),
@@ -59,6 +60,7 @@ pub(super) fn launch(
         (source.width, source.height),
         source.watch,
         settings.with_audio,
+        limit.map(|duration| started_at + duration.min(TIMEOUT)),
         TIMEOUT,
     )
         .map_err(|error| {
@@ -173,8 +175,9 @@ fn start(
     mut command: Command,
     output: &Arc<OutputClaim>,
     dimensions: (u32, u32),
-    watch: Option<WindowWatch>,
+    watch: Option<TargetWatch>,
     with_audio: bool,
+    start_deadline: Option<Instant>,
     timeout: Duration,
 ) -> Result<ActiveCapture, String> {
     let (started, ready) = mpsc::channel();
@@ -186,6 +189,9 @@ fn start(
             if let Some(watch) = &watch {
                 watch.check()?;
             }
+            if start_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(ffmpeg_error("Timed out waiting for video", with_audio));
+            }
             let mut child = spawn_ffmpeg(&mut command, &claim)?;
             let result = supervise(
                 &mut child,
@@ -193,13 +199,17 @@ fn start(
                 started,
                 stopping,
                 watch.as_ref(),
+                start_deadline,
                 timeout,
             );
             if let Err(detail) = result {
                 // Also covers pipe failures, an abandoned start and both deadlines.
                 let _ = child.kill();
                 let _ = child.wait();
-                if detail == x11::WINDOW_UNAVAILABLE {
+                if matches!(
+                    detail.as_str(),
+                    x11::WINDOW_UNAVAILABLE | x11::MONITOR_UNAVAILABLE
+                ) {
                     return Err(detail);
                 }
                 return Err(ffmpeg_error(&detail, with_audio));
@@ -274,21 +284,24 @@ fn supervise(
     output: &OutputClaim,
     started: mpsc::Sender<()>,
     stop: mpsc::Receiver<()>,
-    watch: Option<&WindowWatch>,
+    watch: Option<&TargetWatch>,
+    start_deadline: Option<Instant>,
     timeout: Duration,
 ) -> Result<(), String> {
     let mut stderr = child.stderr.take().ok_or("Could not open ffmpeg stderr")?;
     rustix::io::ioctl_fionbio(&stderr, true).map_err(|error| error.to_string())?;
     let mut progress = Progress::default();
     let mut starting = true;
-    let mut deadline = Instant::now() + timeout;
+    // A CLI recording's clock already runs while FFmpeg starts. The normal
+    // time-limit worker can only take over once we acknowledge the first frame.
+    let mut deadline = start_deadline.unwrap_or_else(|| Instant::now() + timeout);
     loop {
         let exited = child.try_wait().map_err(|error| error.to_string())?;
         progress
             .drain(&mut stderr)
             .map_err(|error| error.to_string())?;
         // Check before acknowledging startup or even a clean encoder exit.
-        // The server may already have recycled this XID for another client.
+        // The XID or root coordinates may already belong to a different target.
         if let Some(watch) = watch {
             watch.check()?;
         }
@@ -299,10 +312,11 @@ fn supervise(
             return Err(progress.failure(&status.to_string()));
         }
         if starting {
+            let ready = progress.frame && output_ready(output)?;
             if Instant::now() >= deadline {
                 return Err(progress.failure("Timed out waiting for video"));
             }
-            if progress.frame && output_ready(output)? {
+            if ready {
                 started
                     .send(())
                     .map_err(|_| "Recording start was cancelled")?;
@@ -524,6 +538,7 @@ mod tests {
                 (320, 240),
                 None,
                 true,
+                None,
                 Duration::from_millis(500),
             )
         }
@@ -541,6 +556,59 @@ mod tests {
         read -r action || :
         test "$action" = q && printf trailer
     "#;
+
+    #[test]
+    fn expired_cli_deadline_prevents_spawning_the_encoder() {
+        let fixture = Fixture::new();
+        let result = start(
+            Command::new(fixture.0.path.with_extension("missing")),
+            &fixture.0,
+            (320, 240),
+            None,
+            false,
+            Some(Instant::now()),
+            Duration::from_secs(1),
+        );
+        assert!(result
+            .err()
+            .unwrap()
+            .contains("Timed out waiting for video"));
+        assert!(fixture.0.path.exists());
+    }
+
+    #[test]
+    fn a_ready_frame_cannot_override_the_cli_deadline_after_spawn() {
+        let fixture = Fixture::new();
+        let mut command = Command::new("/bin/sh");
+        // Write the output last so its presence also guarantees a queued progress line.
+        command.args([
+            "-c",
+            r"printf 'frame=1\n' >&2; printf video; read -r action || :",
+        ]);
+        let mut child = spawn_ffmpeg(&mut command, &fixture.0).unwrap();
+        let deadline = Instant::now();
+        while !output_ready(&fixture.0).unwrap() && deadline.elapsed() < Duration::from_secs(3) {
+            thread::sleep(POLL);
+        }
+        let (started, ready) = mpsc::channel();
+        let (stop, stopping) = mpsc::channel();
+        // Even a broken supervisor that accepts the frame should return promptly.
+        stop.send(()).unwrap();
+        let result = supervise(
+            &mut child,
+            &fixture.0,
+            started,
+            stopping,
+            None,
+            Some(deadline),
+            Duration::from_secs(1),
+        );
+        let _ = child.kill();
+        child.wait().unwrap();
+        assert_eq!(fs::read(&fixture.0.path).unwrap(), b"video");
+        assert!(result.unwrap_err().contains("Timed out waiting for video"));
+        assert!(ready.try_recv().is_err());
+    }
 
     #[test]
     fn stop_waits_for_the_trailer_and_rejects_a_replaced_output() {

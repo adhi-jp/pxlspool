@@ -228,15 +228,16 @@ pub(crate) fn pack_bgra_rows(
     Ok(())
 }
 
-// How the main window is handled when recording starts.
-enum StartWindow {
+enum StartOrigin {
     // GUI and hotkey: minimize as the settings say, and restore it and bring it to the front at stop.
-    Normal,
+    Interactive,
     // CLI: to keep the focus where it is, minimize without activating another window,
     // and do not restore it at stop either. Get the handle before taking the lock.
-    Quiet {
+    Cli {
         #[cfg(windows)]
         hwnd: Result<HWND, String>,
+        #[cfg(target_os = "linux")]
+        max_duration_secs: u64,
     },
 }
 
@@ -1074,7 +1075,7 @@ pub fn start_recording(
         StartTarget::Selected(target),
         &settings,
         None,
-        StartWindow::Normal,
+        StartOrigin::Interactive,
         &mut state.lifecycle(),
         &app,
     )
@@ -1085,7 +1086,7 @@ fn start_recording_internal(
     target: StartTarget,
     settings: &AppSettings,
     output: Option<&Path>,
-    start_window: StartWindow,
+    origin: StartOrigin,
     lifecycle: &mut RecordingLifecycle,
     app: &AppHandle,
 ) -> Result<(), String> {
@@ -1101,9 +1102,9 @@ fn start_recording_internal(
     if lifecycle.session.is_some() {
         // Do not hide the failure of an ended recording behind a new recording. A start from the CLI
         // also does not restore the window that the ended recording minimized.
-        let restore = match start_window {
-            StartWindow::Normal => WindowRestore::Allowed,
-            StartWindow::Quiet { .. } => WindowRestore::Skipped,
+        let restore = match origin {
+            StartOrigin::Interactive => WindowRestore::Allowed,
+            StartOrigin::Cli { .. } => WindowRestore::Skipped,
         };
         stop_recording_internal(lifecycle, app, StopCause::Manual, restore)?;
         // If closing began while finalizing took time, do not start the new recording.
@@ -1111,8 +1112,14 @@ fn start_recording_internal(
     }
     lifecycle.status = RecordingStatus::default();
     #[cfg(target_os = "linux")]
-    let result = linux::launch(target, settings, output)
-        .map(|session| lifecycle.session = Some(session));
+    let result = {
+        let limit = match origin {
+            StartOrigin::Interactive => None,
+            StartOrigin::Cli { max_duration_secs } => Some(Duration::from_secs(max_duration_secs)),
+        };
+        linux::launch(target, settings, output, limit)
+            .map(|session| lifecycle.session = Some(session))
+    };
     #[cfg(windows)]
     let cursor_capture = if settings.with_cursor {
         CursorCaptureSettings::WithCursor
@@ -1198,16 +1205,16 @@ fn start_recording_internal(
     }
     lifecycle.session_serial += 1;
     if let Some(session) = lifecycle.session.as_mut() {
-        session.minimized_on_start = match start_window {
-            StartWindow::Normal => minimize_after_start(app, settings.minimize_on_start),
+        session.minimized_on_start = match origin {
+            StartOrigin::Interactive => minimize_after_start(app, settings.minimize_on_start),
             // Whether or not it was minimized, no stop restores it.
             #[cfg(windows)]
-            StartWindow::Quiet { hwnd } => {
+            StartOrigin::Cli { hwnd } => {
                 minimize_quietly_after_start(hwnd, settings.minimize_on_start);
                 false
             }
             #[cfg(target_os = "linux")]
-            StartWindow::Quiet {} => {
+            StartOrigin::Cli { .. } => {
                 minimize_after_start(app, settings.minimize_on_start);
                 false
             }
@@ -1636,9 +1643,11 @@ pub(crate) fn start_for_cli(
         .with_overrides(overrides)?;
     // Getting the handle off the main thread waits for the main thread to respond. Waiting inside the
     // lock can deadlock with finalize_on_exit on the main thread, which waits for the lock, so get it first.
-    let start_window = StartWindow::Quiet {
+    let origin = StartOrigin::Cli {
         #[cfg(windows)]
         hwnd: main_window_hwnd(app),
+        #[cfg(target_os = "linux")]
+        max_duration_secs,
     };
     let warning = {
         let mut lifecycle = state.lifecycle();
@@ -1651,7 +1660,7 @@ pub(crate) fn start_for_cli(
             start_target,
             &settings,
             output,
-            start_window,
+            origin,
             &mut lifecycle,
             app,
         )?;
@@ -1889,7 +1898,7 @@ pub fn toggle_from_hotkey(app: &AppHandle) -> Result<(), String> {
                 target,
                 &settings,
                 None,
-                StartWindow::Normal,
+                StartOrigin::Interactive,
                 &mut lifecycle,
                 app,
             ),
@@ -2493,9 +2502,12 @@ fn lossless_output_result(
             unmuxed_audio,
         }) => {
             let wav_note = match unmuxed_audio {
-                Some(UnmuxedAudio { error, wav_path }) => {
+                Some(UnmuxedAudio::Kept { error, wav_path }) => {
                     push_unique_error(&mut notes, error);
                     format!(" / Audio left as WAV: {wav_path}")
+                }
+                Some(UnmuxedAudio::Unverified { wav_path }) => {
+                    format!(" / Check for a WAV file: {wav_path}")
                 }
                 None => String::new(),
             };
@@ -2900,6 +2912,15 @@ mod tests {
     fn lossless_result_names_the_saved_video_only_when_it_was_saved() {
         let path = r"C:\Recordings\demo.mkv";
         let saved = || Ok(SavedOutput { path: path.to_string(), unmuxed_audio: None });
+        let wav_path = format!("{path}.audio.tmp.wav");
+        let unverified = Ok(SavedOutput {
+            path: path.to_string(),
+            unmuxed_audio: Some(UnmuxedAudio::Unverified { wav_path: wav_path.clone() }),
+        });
+        assert_eq!(
+            lossless_output_result(vec!["I/O error".into()], unverified),
+            Err(format!("Recording failed: I/O error / Video saved: {path} / Check for a WAV file: {wav_path}"))
+        );
         let lag = "Lossless encoding could not keep up with the recording (2.5 seconds behind at stop). Video and audio may be out of sync";
         let wasapi_error = "Failed to capture system audio: The device was removed";
 

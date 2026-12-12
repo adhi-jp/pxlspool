@@ -78,10 +78,9 @@ pub struct SavedOutput {
     pub unmuxed_audio: Option<UnmuxedAudio>,
 }
 
-// Audio that could not be muxed. The recorded audio remains as a WAV.
-pub struct UnmuxedAudio {
-    pub error: String,
-    pub wav_path: String,
+pub enum UnmuxedAudio {
+    Kept { error: String, wav_path: String },
+    Unverified { wav_path: String },
 }
 
 // When the recording could not be placed at the output path and temporary files were kept. paths lists them.
@@ -611,21 +610,8 @@ impl LosslessTail {
         self.publish(false)
             .map_err(|error| self.kept_all_temps(error))?;
         remove_temp_nonfatal(&self.paths.finalizing_path);
-        // Even a WAV whose header could not be finalized may still hold the recorded PCM.
-        // If data follows the header, keep the file instead of deleting it, and report where it is.
-        if self.audio_has_payload() {
-            return Ok(self.saved(Some(UnmuxedAudio {
-                error: "Could not finalize the audio WAV, so the audio was not muxed".to_string(),
-                wav_path: self.paths.audio_path.display().to_string(),
-            })));
-        }
-        remove_temp_nonfatal(&self.paths.audio_path);
-        Ok(self.saved(None))
-    }
-
-    // Whether there is data after the WAV header (44 bytes).
-    fn audio_has_payload(&self) -> bool {
-        fs::metadata(&self.paths.audio_path).is_ok_and(|metadata| metadata.len() > 44)
+        let path = &self.paths.audio_path;
+        Ok(self.saved(recover_wav(path, fs::metadata(path).map(|metadata| metadata.len()))))
     }
 
     // If the audio could not be muxed (e.g. free space ran out while writing the muxed copy),
@@ -643,7 +629,7 @@ impl LosslessTail {
                 ),
             });
         }
-        Ok(self.saved(Some(UnmuxedAudio {
+        Ok(self.saved(Some(UnmuxedAudio::Kept {
             error: mux_error,
             wav_path: self.paths.audio_path.display().to_string(),
         })))
@@ -1207,6 +1193,22 @@ fn move_without_overwrite(source: &Path, destination: &Path) -> Result<(), Strin
     Ok(())
 }
 
+// An unfinished 44-byte header can still be followed by recoverable PCM.
+// A failed size query (e.g. on a share) is never evidence that the WAV is empty.
+fn recover_wav(path: &Path, size: std::io::Result<u64>) -> Option<UnmuxedAudio> {
+    match size {
+        Ok(0..=44) => {
+            remove_temp_nonfatal(path);
+            None
+        }
+        Ok(_) => Some(UnmuxedAudio::Kept {
+            error: "Could not finalize the audio WAV, so the audio was not muxed".to_string(),
+            wav_path: path.display().to_string(),
+        }),
+        Err(_) => Some(UnmuxedAudio::Unverified { wav_path: path.display().to_string() }),
+    }
+}
+
 fn remove_temp_nonfatal(path: &Path) {
     match fs::remove_file(path) {
         Ok(()) => {}
@@ -1323,6 +1325,24 @@ mod tests {
             })
             .collect();
         (decoded.stdout, timestamps)
+    }
+
+    #[test]
+    fn wav_recovery_deletes_only_a_confirmed_empty_recording() {
+        use std::io::ErrorKind;
+        let directory = TestDirectory::new();
+        let path = directory.0.join("audio.tmp.wav");
+        for length in [0, 44, 45] {
+            fs::write(&path, vec![1; length]).unwrap();
+            let recovery = recover_wav(&path, Ok(length as u64));
+            assert_eq!(matches!(recovery, Some(UnmuxedAudio::Kept { .. })), length > 44);
+            assert_eq!(path.exists(), length > 44);
+        }
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::Other, ErrorKind::NotFound] {
+            let recovery = recover_wav(&path, Err(kind.into()));
+            assert!(matches!(recovery, Some(UnmuxedAudio::Unverified { wav_path }) if Path::new(&wav_path) == path));
+            assert_eq!(fs::read(&path).unwrap(), [1; 45]);
+        }
     }
 
     #[test]

@@ -197,9 +197,10 @@ function localizeRecordingFailure(details: string): string {
   if (!recovery) return failure;
   if (recovery[1] === "Temporary files kept") return `${failure} / 一時ファイルの保存先: ${recovery[2]}`;
 
-  const audio = / \/ Audio left as WAV: ((?:[a-zA-Z]:[\\/]|[\\/]{2})[\s\S]*)$/.exec(recovery[2]);
+  const audio = / \/ (Audio left as WAV|Check for a WAV file): ((?:[a-zA-Z]:[\\/]|[\\/]{2})[\s\S]*)$/.exec(recovery[2]);
   if (!audio) return `${failure} / 動画の保存先: ${recovery[2]}`;
-  return `${failure} / 動画の保存先: ${recovery[2].slice(0, audio.index)} / 音声の WAV ファイル: ${audio[1]}`;
+  const label = audio[1] === "Audio left as WAV" ? "音声の WAV ファイル" : "WAV ファイルの有無を確認してください";
+  return `${failure} / 動画の保存先: ${recovery[2].slice(0, audio.index)} / ${label}: ${audio[2]}`;
 }
 
 // Hotkey operations can append registration and rollback failures to the primary error.

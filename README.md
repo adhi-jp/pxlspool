@@ -162,7 +162,9 @@ pxlspool-cli --help
       `--output` resolves to `\\wsl.localhost\...`, so with H.264 / HEVC it is
       rejected.
     - On Linux, `start` waits for FFmpeg to report video frames and write a nonempty
-      file. On Windows, the MP4 encoder initializes on the first frame and can still
+      file. This wait counts toward `--max-duration`. If the time limit expires
+      before video is ready, `start` fails and the reserved file may be incomplete.
+      On Windows, the MP4 encoder initializes on the first frame and can still
       fail after `start` succeeds (for example, if HEVC is unavailable).
       Check `status` or `stop` for the recording result. On Windows startup failure the app
       tries to remove the reserved MP4 only if it can verify that the file is still
@@ -190,6 +192,10 @@ pxlspool-cli --help
   ```
   `process` is the executable name or `null` if unavailable (for example, a
   Windows app running as administrator or an X11 window without a process ID).
+  On Linux, a window reporting a different host name also has `process: null`.
+  X11 clients supply their own process IDs and may omit the host name.
+  If clients share a display across machines or PID namespaces, check the
+  window title and use the listed handle to select the intended window.
   The monitor `index` is the Windows display number (starting at 1) or the
   Linux X11 output identifier. Numbers can be skipped. Pass the value shown
   to `--monitor` as is. On Linux, pass the numeric `hwnd` from `list windows`
@@ -295,9 +301,10 @@ $r.saved_path
   `stopped_by_time_limit:true` is shown, and when it was stopped with the hotkey,
   `saved_by_hotkey:true` is shown in `status`, so the cause of the stop can be told apart
   directly (when the window was closed and when it was stopped with the record button in the app,
-  both are `false`). The saved path is available from `status` or
-  from a later `stop` (`stop` returns the same path, and
-  `stopped_by_time_limit` has the same value too).
+  both are `false`). After a successful recording, `status` and a later
+  `stop` return the same saved path and `stopped_by_time_limit` value.
+  On Linux, losing the capture target is an error. Check `status.error`
+  before using the file.
 - **When ok:false still leaves a file** on Windows, check `error` in the
   `stop` or `status` result. If the app saved the video despite an error,
   the message contains `Video saved: <path>`. When the lossless
@@ -305,6 +312,8 @@ $r.saved_path
   This applies to a failure to capture system audio during an MP4 or lossless recording (the audio device
   was removed, for example), a failed lossless audio mux, and lossless encoding that could not keep up
   (the message contains `Lossless encoding could not keep up with the recording`).
+  If the app could not check the temporary audio file after an audio error,
+  `Check for a WAV file: <path>` indicates where to look for recoverable audio.
   Even on `ok:false`, check whether a file exists at this path.
 - **When a recording ends on its own**, the first operation to finalize it reports
   any error. If that operation is `start`, it returns the failure once. If the GUI,
@@ -424,8 +433,13 @@ destruction and reports an error if it disappears during capture. If another
 window receives the same X11 ID immediately, a partial file may contain frames
 from that window before the recorder receives the notification.
 
+For monitor and region recording, stop before disconnecting the selected
+monitor or changing its position or resolution. The recorder stops with an
+error if it detects that the selected output has changed. A few frames from
+the new layout may be captured before the change is detected.
+
 Closing the GUI waits for FFmpeg to finish. A failed recording can leave a
-partial or empty file.
+partial or empty file. An unfinished MP4 may be unplayable.
 
 ### Windows capture
 

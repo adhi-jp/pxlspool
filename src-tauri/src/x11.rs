@@ -5,7 +5,7 @@ use std::{env, fs, process};
 
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
-use x11rb::protocol::randr::{ConnectionExt as _, SetConfig};
+use x11rb::protocol::randr::{self, ConnectionExt as _, Notify, NotifyMask, SetConfig};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, MapState, Window,
     WindowClass,
@@ -17,6 +17,8 @@ use crate::ipc_protocol::CaptureTarget;
 use crate::recording::{CaptureRegion, MonitorInfo, WindowInfo};
 
 const WINDOW_ONLY: &str = "Only X11 windows can be recorded on XWayland";
+pub(crate) const MONITOR_UNAVAILABLE: &str =
+    "The selected X11 monitor is unavailable. Select a monitor again";
 pub(crate) const WINDOW_UNAVAILABLE: &str =
     "The selected X11 window is unavailable. Refresh the window list and select again";
 
@@ -33,38 +35,84 @@ x11rb::atom_manager! {
 pub(crate) struct Source {
     pub display: String,
     pub window_id: Option<u32>,
-    pub watch: Option<WindowWatch>,
+    pub watch: Option<TargetWatch>,
     pub x: u32,
     pub y: u32,
     pub width: u32,
     pub height: u32,
 }
 
-// Only the selected window is subscribed on this connection. The FFmpeg worker
-// must never wait for a server reply, even if X11 stops responding.
-pub(crate) struct WindowWatch(RustConnection);
+// The worker must never wait for a server reply, even if X11 stops responding.
+pub(crate) struct TargetWatch {
+    connection: RustConnection,
+    output: Option<Output>,
+}
 
-impl WindowWatch {
+impl TargetWatch {
     pub(crate) fn check(&self) -> Result<(), String> {
         for _ in 0..256 {
-            match self.0.poll_for_event() {
+            match self.connection.poll_for_event() {
                 Ok(None) => return Ok(()),
                 Ok(Some(Event::DestroyNotify(_))) | Err(_) => break,
+                Ok(Some(event)) if self.output.as_ref().is_some_and(|o| o.changed(&event)) => break,
                 Ok(Some(_)) => {}
             }
         }
-        // Fail closed if a backlog could hide a pending destruction.
-        Err(WINDOW_UNAVAILABLE.to_string())
+        // Fail closed if a backlog could hide a pending target change.
+        Err(if self.output.is_some() {
+            MONITOR_UNAVAILABLE
+        } else {
+            WINDOW_UNAVAILABLE
+        }
+        .into())
     }
+}
+
+struct Scanout {
+    crtc: randr::Crtc,
+    rotation: randr::Rotation,
+    connection: randr::Connection,
 }
 
 struct Output {
     index: usize,
     name: String,
     area: CaptureRegion,
+    scanout: Option<Scanout>,
 }
 
 impl Output {
+    // x11grab reads a fixed rectangle of the root. The same coordinates can
+    // belong to another display after a layout change, even on a root of the same size.
+    fn changed(&self, event: &Event) -> bool {
+        match (event, &self.scanout) {
+            (Event::RandrNotify(event), Some(initial)) if event.sub_code == Notify::CRTC_CHANGE => {
+                let crtc = event.u.as_cc();
+                crtc.crtc == initial.crtc
+                    && (crtc.mode == 0
+                        || crtc.rotation != initial.rotation
+                        || u32::try_from(crtc.x) != Ok(self.area.x)
+                        || u32::try_from(crtc.y) != Ok(self.area.y)
+                        || u32::from(crtc.width) != self.area.width
+                        || u32::from(crtc.height) != self.area.height)
+            }
+            (Event::RandrNotify(event), Some(initial))
+                if event.sub_code == Notify::OUTPUT_CHANGE =>
+            {
+                let output = event.u.as_oc();
+                output.output as usize == self.index
+                    && (output.crtc != initial.crtc
+                        || output.mode == 0
+                        || output.connection != initial.connection)
+            }
+            (Event::ConfigureNotify(root), None) => {
+                u32::from(root.width) != self.area.width
+                    || u32::from(root.height) != self.area.height
+            }
+            _ => false,
+        }
+    }
+
     fn region(&self, region: CaptureRegion) -> Result<CaptureRegion, String> {
         region.check_on_monitor(self.area.width, self.area.height)?;
         Ok(CaptureRegion {
@@ -110,23 +158,36 @@ impl X11 {
         })
     }
 
-    fn outputs(&self) -> Result<Vec<Output>, ReplyError> {
+    fn outputs(&self, watch: bool) -> Result<Vec<Output>, ReplyError> {
         if self.xwayland {
             return Ok(Vec::new());
         }
 
         let conn = &self.connection;
-        let root = conn.get_geometry(self.root)?.reply()?;
         let randr_version = if conn.query_extension(b"RANDR")?.reply()?.present {
             let reply = conn.randr_query_version(1, 3)?.reply()?;
             (reply.major_version, reply.minor_version)
         } else {
             (0, 0)
         };
+        // Subscribe before taking the snapshot used to configure FFmpeg.
+        if watch {
+            if randr_version >= (1, 2) {
+                conn.randr_select_input(
+                    self.root,
+                    NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE,
+                )?
+                .check()?;
+            } else {
+                self.subscribe(self.root)?;
+            }
+        }
+        let root = conn.get_geometry(self.root)?.reply()?;
         if randr_version < (1, 2) {
             return Ok(vec![Output {
                 index: 1,
                 name: self.display.clone(),
+                scanout: None,
                 area: CaptureRegion {
                     x: 0,
                     y: 0,
@@ -171,6 +232,11 @@ impl X11 {
             monitors.push(Output {
                 index: output as usize,
                 name: String::from_utf8_lossy(&info.name).into_owned(),
+                scanout: Some(Scanout {
+                    crtc: info.crtc,
+                    rotation: crtc.rotation,
+                    connection: info.connection,
+                }),
                 area: CaptureRegion {
                     x,
                     y,
@@ -189,13 +255,11 @@ impl X11 {
         if self.xwayland {
             return Err(WINDOW_ONLY.to_string());
         }
-        self.outputs()
+        self.outputs(true)
             .map_err(|error| format!("Could not get the monitor list: {error}"))?
             .into_iter()
             .find(|output| index.is_none_or(|index| output.index == index))
-            .ok_or_else(|| {
-                "The selected X11 monitor is unavailable. Select a monitor again".to_string()
-            })
+            .ok_or_else(|| MONITOR_UNAVAILABLE.to_string())
     }
 
     fn client_ids(&self, atoms: &Atoms) -> Result<Vec<Window>, ReplyError> {
@@ -272,21 +336,27 @@ impl X11 {
         if geometry.root != self.root || geometry.width == 0 || geometry.height == 0 {
             return None;
         }
+        // _NET_WM_PID is relative to the client machine. A remote PID may
+        // match our own GUI or an unrelated executable in the local /proc.
         let pid = conn
             .get_property(false, id, atoms._NET_WM_PID, AtomEnum::CARDINAL, 0, 1)
             .ok()?
             .reply()
             .ok()?
             .value32()
-            .and_then(|mut values| values.next());
+            .and_then(|mut values| values.next())
+            .filter(|_| {
+                self.text_property(id, AtomEnum::WM_CLIENT_MACHINE.into(), AtomEnum::ANY.into())
+                    .is_none_or(|host| host.eq_ignore_ascii_case(&gtk::glib::host_name()))
+            });
         if pid == Some(process::id()) {
             return None;
         }
 
         // XStoreName sets the older WM_NAME property with type STRING.
         let title = self
-            .title(id, atoms._NET_WM_NAME, atoms.UTF8_STRING)
-            .or_else(|| self.title(id, AtomEnum::WM_NAME.into(), AtomEnum::ANY.into()))?;
+            .text_property(id, atoms._NET_WM_NAME, atoms.UTF8_STRING)
+            .or_else(|| self.text_property(id, AtomEnum::WM_NAME.into(), AtomEnum::ANY.into()))?;
         // Read this last. A window recreated at the same XID during the
         // metadata queries cannot inherit our subscription.
         let attributes = conn.get_window_attributes(id).ok()?.reply().ok()?;
@@ -307,7 +377,7 @@ impl X11 {
         })
     }
 
-    fn title(&self, id: Window, name: Atom, kind: Atom) -> Option<String> {
+    fn text_property(&self, id: Window, name: Atom, kind: Atom) -> Option<String> {
         let property = self
             .connection
             .get_property(false, id, name, kind, 0, 4096)
@@ -349,7 +419,7 @@ fn checked_window_id(root: Window, hwnd: usize) -> Option<Window> {
 
 pub(crate) fn monitors() -> Result<Vec<MonitorInfo>, String> {
     Ok(X11::connect()?
-        .outputs()
+        .outputs(false)
         .map_err(|error| format!("Could not get the monitor list: {error}"))?
         .into_iter()
         .map(|output| MonitorInfo {
@@ -454,10 +524,14 @@ pub(crate) fn windows() -> Result<Vec<WindowInfo>, String> {
 
 pub(crate) fn resolve(target: Option<&CaptureTarget>) -> Result<Source, String> {
     let x11 = X11::connect()?;
-    let (window_id, area) = match target {
-        None => (None, x11.output(None)?.area),
+    let (window_id, area, output) = match target {
+        None => {
+            let output = x11.output(None)?;
+            (None, output.area, Some(output))
+        }
         Some(CaptureTarget::Monitor { monitor_index }) => {
-            (None, x11.output(Some(*monitor_index))?.area)
+            let output = x11.output(Some(*monitor_index))?;
+            (None, output.area, Some(output))
         }
         Some(CaptureTarget::Region {
             monitor_index,
@@ -465,15 +539,16 @@ pub(crate) fn resolve(target: Option<&CaptureTarget>) -> Result<Source, String> 
             y,
             width,
             height,
-        }) => (
-            None,
-            x11.output(Some(*monitor_index))?.region(CaptureRegion {
+        }) => {
+            let output = x11.output(Some(*monitor_index))?;
+            let area = output.region(CaptureRegion {
                 x: *x,
                 y: *y,
                 width: *width,
                 height: *height,
-            })?,
-        ),
+            })?;
+            (None, area, Some(output))
+        }
         Some(CaptureTarget::Window { hwnd }) => {
             let (id, client) = WINDOWS
                 .lock()
@@ -488,13 +563,17 @@ pub(crate) fn resolve(target: Option<&CaptureTarget>) -> Result<Source, String> 
                     width: client.width,
                     height: client.height,
                 },
+                None,
             )
         }
     };
     Ok(Source {
         display: x11.display,
         window_id,
-        watch: window_id.map(|_| WindowWatch(x11.connection)),
+        watch: Some(TargetWatch {
+            connection: x11.connection,
+            output,
+        }),
         x: area.x,
         y: area.y,
         width: area.width,
@@ -590,10 +669,112 @@ mod tests {
     }
 
     #[test]
+    fn monitor_watch_rejects_reassigned_outputs_and_moved_capture_coordinates() {
+        let output = Output {
+            index: 44,
+            name: "HDMI-1".into(),
+            area: CaptureRegion {
+                x: 800,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+            scanout: Some(Scanout {
+                crtc: 7,
+                rotation: randr::Rotation::ROTATE0,
+                connection: randr::Connection::CONNECTED,
+            }),
+        };
+        let changed = |sub_code, u| {
+            output.changed(&Event::RandrNotify(randr::NotifyEvent {
+                response_type: 0,
+                sequence: 0,
+                sub_code,
+                u,
+            }))
+        };
+        let crtc = randr::CrtcChange {
+            crtc: 7,
+            mode: 5,
+            rotation: randr::Rotation::ROTATE0,
+            x: 800,
+            width: 800,
+            height: 600,
+            ..Default::default()
+        };
+        let moved = randr::CrtcChange { x: 0, ..crtc };
+        assert!(!changed(Notify::CRTC_CHANGE, crtc.into()));
+        for event in [
+            moved,
+            randr::CrtcChange { mode: 0, ..crtc },
+            randr::CrtcChange { width: 640, ..crtc },
+            randr::CrtcChange {
+                rotation: randr::Rotation::ROTATE180,
+                ..crtc
+            },
+        ] {
+            assert!(changed(Notify::CRTC_CHANGE, event.into()));
+        }
+        assert!(!changed(
+            Notify::CRTC_CHANGE,
+            randr::CrtcChange { crtc: 8, ..moved }.into()
+        ));
+
+        let connected = randr::OutputChange {
+            output: 44,
+            crtc: 7,
+            mode: 5,
+            connection: randr::Connection::CONNECTED,
+            ..Default::default()
+        };
+        let reassigned = randr::OutputChange {
+            crtc: 8,
+            ..connected
+        };
+        assert!(!changed(Notify::OUTPUT_CHANGE, connected.into()));
+        for event in [
+            reassigned,
+            randr::OutputChange {
+                mode: 0,
+                ..connected
+            },
+            randr::OutputChange {
+                connection: randr::Connection::DISCONNECTED,
+                ..connected
+            },
+        ] {
+            assert!(changed(Notify::OUTPUT_CHANGE, event.into()));
+        }
+        assert!(!changed(
+            Notify::OUTPUT_CHANGE,
+            randr::OutputChange {
+                output: 45,
+                ..reassigned
+            }
+            .into()
+        ));
+
+        let legacy = Output {
+            scanout: None,
+            ..output
+        };
+        let resize = |width| {
+            Event::ConfigureNotify(x11rb::protocol::xproto::ConfigureNotifyEvent {
+                width,
+                height: 600,
+                ..Default::default()
+            })
+        };
+        assert!(!legacy.changed(&resize(800)));
+        assert!(legacy.changed(&resize(640)));
+    }
+
+    #[test]
     fn region_uses_monitor_origin_and_refuses_odd_or_off_monitor_rectangles() {
         let output = Output {
             index: 44,
             name: "HDMI-1".to_string(),
+            scanout: None,
             area: CaptureRegion {
                 x: 1920,
                 y: 50,
