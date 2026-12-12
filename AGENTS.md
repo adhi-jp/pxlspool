@@ -1,15 +1,73 @@
 # pxlspool — development notes
 
-pxlspool is a Windows screen/app recorder (TAURI® 2 + SvelteKit + Rust).
-Keep the checkout on the WSL file system. The app
-and its builds run on **Windows** through WSL interop. Only the FFmpeg
-sidecar is cross-compiled on Linux. Do not use
-Linux cargo/node for this project.
+pxlspool is a screen and app recorder for Windows and Linux
+(TAURI® 2 + SvelteKit + Rust). Use pnpm on both platforms. Keep the source
+checkout on a Linux file system, including in WSL.
+
+- For Linux and WSLg use Linux Cargo, Node.js and pnpm in the checkout.
+- For Windows use the [Windows mirror](#canonical-builddev-commands-run-from-wsl)
+  and Windows tools through WSL interop. The Windows FFmpeg sidecar is
+  cross-compiled on Linux.
+
+## Native Linux and WSLg
+
+Install Rust, Node.js, pnpm and the
+[Linux prerequisites for Tauri](https://v2.tauri.app/start/prerequisites/)
+including GTK 3 and WebKitGTK 4.1 development files. Use a graphical session
+with `DISPLAY` set. Linux uses the system `ffmpeg` on `PATH`. See the
+[Linux recording requirements](README.md#linux-recording-requirements)
+for the required devices and encoders. Windows resources and the notices
+hook are scoped to `src-tauri/tauri.windows.conf.json`.
+
+Run the development server and GUI from the checkout root.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm tauri dev
+```
+
+For Linux verification, run the following from the same directory after
+installing dependencies. The browser fixture (`pnpm test:ui`) uses Edge
+in the Windows mirror.
+
+```sh
+pnpm check
+pnpm build
+(
+  cd src-tauri &&
+  cargo check --locked &&
+  cargo clippy --locked -- -D warnings &&
+  cargo test --locked &&
+  cargo build --locked
+)
+pnpm tauri build --debug --no-bundle
+```
+
+The Tauri build embeds the frontend. By default the Linux executables are
+`src-tauri/target/debug/pxlspool` and `src-tauri/target/debug/pxlspool-cli`.
+Keep them together for CLI startup. There is no Linux installer.
+
+The Linux `hwnd` is a numeric handle from the running GUI. X11 can reuse
+an ID after a window closes. To check that an old handle stays invalid
+when this happens, run the display-dependent test with Xvfb and xauth.
+
+```sh
+(cd src-tauri && xvfb-run -a cargo test --locked --lib a_reused_xid_cannot_revive_a_closed_window_handle -- --ignored)
+```
+
+For a recording check, use a dedicated visible X11 test window with known
+content. Follow the [CLI example](README.md#typical-workflow), then check
+the streams with `ffprobe` and inspect decoded frames. A native X11 session
+also supports monitor and region capture. WSLg and other XWayland sessions
+support X11 client windows only. Set `GDK_BACKEND=x11` when launching a GTK
+target that would otherwise use native Wayland. Use the Windows build to
+record the Windows desktop. Hotkeys depend on X11 key delivery and cannot
+be relied on while a Windows or native Wayland app has focus.
 
 ## Canonical build/dev commands (run from WSL)
 
-Package manager is **pnpm** (the convention across neighboring repos).
-pnpm cannot operate directly on the `\\wsl.localhost` UNC share — it silently
+The following commands build and test the **Windows** edition.
+Windows pnpm cannot operate directly on the `\\wsl.localhost` UNC share — it silently
 fails to create `node_modules/.bin` shims (verified on pnpm 10.30.1 and
 11.11.0), and pnpm 11's store project registry breaks on junctions to UNC.
 Builds therefore run in a **Windows-side build mirror**:
@@ -121,7 +179,7 @@ rsync -a --chmod=F644 /mnt/c/Development/tools/pxlspool/src-tauri/Cargo.lock ./s
 
 ## Sidecar binaries
 
-Tauri needs the Windows x64 FFmpeg sidecar and its notices even for
+The Windows build needs the x64 FFmpeg sidecar and its notices even for
 `cargo check`. Get the `ffmpeg-windows-x64` artifact from a trusted,
 successful **Build and release Windows** run on `main`, or run
 **Build Windows FFmpeg** manually for just the sidecar. Extract its contents

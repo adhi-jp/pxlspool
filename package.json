@@ -1,7 +1,7 @@
 {
   "name": "pxlspool",
   "version": "0.1.0",
-  "description": "Windows screen and app recorder",
+  "description": "Screen and app recorder",
   "type": "module",
   "scripts": {
     "dev": "vite dev",

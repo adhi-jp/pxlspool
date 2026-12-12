@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use serde::{Deserialize, Deserializer, Serialize};
+#[cfg(windows)]
 use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 
 use crate::settings::{load, SETTINGS_FILE_NAME};
@@ -57,6 +58,7 @@ impl Locale {
         }
     }
 
+    #[cfg(windows)]
     pub(crate) fn other_session(self) -> &'static str {
         match self {
             Self::En => "pxlspool is running in another sign-in session",
@@ -81,6 +83,7 @@ impl Locale {
     }
 }
 
+#[cfg(windows)]
 fn locale_from_windows_ui_language(language: u16) -> Locale {
     // The primary language occupies the low ten bits of a Windows LANGID.
     const PRIMARY_LANGUAGE_MASK: u16 = 0x03ff;
@@ -93,18 +96,41 @@ fn locale_from_windows_ui_language(language: u16) -> Locale {
     }
 }
 
-pub(crate) fn windows_locale() -> Locale {
+#[cfg(windows)]
+pub(crate) fn os_locale() -> Locale {
     // SAFETY: GetUserDefaultUILanguage takes no arguments and returns a LANGID by value.
     locale_from_windows_ui_language(unsafe { GetUserDefaultUILanguage() })
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn os_locale() -> Locale {
+    locale_from_environment(|name| std::env::var_os(name))
+}
+
+#[cfg(target_os = "linux")]
+fn locale_from_environment(mut get: impl FnMut(&str) -> Option<std::ffi::OsString>) -> Locale {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(&mut get)
+        .find(|value| !value.is_empty());
+    let language = locale
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+        .and_then(|locale| locale.split(['_', '-', '.', '@']).next());
+    if language.is_some_and(|language| language.eq_ignore_ascii_case("ja")) {
+        Locale::Ja
+    } else {
+        Locale::En
+    }
+}
+
 #[tauri::command]
 pub fn system_locale() -> &'static str {
-    windows_locale().as_str()
+    os_locale().as_str()
 }
 
 pub(crate) fn launch_locale(identifier: &str) -> Locale {
-    launch_locale_from_config(dirs::config_dir().as_deref(), identifier, windows_locale())
+    launch_locale_from_config(dirs::config_dir().as_deref(), identifier, os_locale())
 }
 
 fn launch_locale_from_config(config_dir: Option<&Path>, identifier: &str, system: Locale) -> Locale {
@@ -121,6 +147,7 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[cfg(windows)]
     #[test]
     fn windows_ui_language_uses_the_primary_language() {
         assert_eq!(locale_from_windows_ui_language(0x0411), Locale::Ja);
@@ -128,6 +155,29 @@ mod tests {
         assert_eq!(locale_from_windows_ui_language(0x0409), Locale::En);
         assert_eq!(locale_from_windows_ui_language(0x040c), Locale::En);
         assert_eq!(locale_from_windows_ui_language(0), Locale::En);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_locale_respects_posix_message_locale_precedence() {
+        let resolve = |lc_all: Option<&str>, lc_messages: Option<&str>, lang: Option<&str>| {
+            locale_from_environment(|name| {
+                match name {
+                    "LC_ALL" => lc_all,
+                    "LC_MESSAGES" => lc_messages,
+                    "LANG" => lang,
+                    _ => unreachable!(),
+                }
+                .map(std::ffi::OsString::from)
+            })
+        };
+        assert_eq!(resolve(Some("C"), Some("ja_JP"), Some("ja")), Locale::En);
+        assert_eq!(resolve(Some(""), Some("ja_JP.UTF-8"), Some("en")), Locale::Ja);
+        assert_eq!(resolve(None, Some("en_US.UTF-8"), Some("ja")), Locale::En);
+        assert_eq!(resolve(None, None, Some("ja-JP")), Locale::Ja);
+        assert_eq!(resolve(None, None, Some("ja@modifier")), Locale::Ja);
+        assert_eq!(resolve(None, None, Some("japanese")), Locale::En);
+        assert_eq!(resolve(None, None, None), Locale::En);
     }
 
     #[test]
@@ -141,14 +191,17 @@ mod tests {
     #[test]
     fn dialogs_localize_the_notice_and_keep_raw_details() {
         let detail = r"Access is denied. C:\Recordings\capture.mkv";
-        assert_eq!(
-            Locale::En.other_session(),
-            "pxlspool is running in another sign-in session"
-        );
-        assert_eq!(
-            Locale::Ja.other_session(),
-            "pxlspool は別のサインイン セッションで実行されています。"
-        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                Locale::En.other_session(),
+                "pxlspool is running in another sign-in session"
+            );
+            assert_eq!(
+                Locale::Ja.other_session(),
+                "pxlspool は別のサインイン セッションで実行されています。"
+            );
+        }
         assert_eq!(
             Locale::En.handoff_failed(detail),
             format!("Could not show the running pxlspool.\n{detail}")

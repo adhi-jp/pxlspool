@@ -2,8 +2,10 @@ import audio from "../../src-tauri/src/audio.rs?raw";
 import hotkey from "../../src-tauri/src/hotkey.rs?raw";
 import lossless from "../../src-tauri/src/lossless.rs?raw";
 import recording from "../../src-tauri/src/recording.rs?raw";
+import linux from "../../src-tauri/src/recording/linux.rs?raw";
 import region from "../../src-tauri/src/region.rs?raw";
 import settings from "../../src-tauri/src/settings.rs?raw";
+import x11 from "../../src-tauri/src/x11.rs?raw";
 import { localizeDiagnostic } from "../../src/lib/i18n/diagnostics.ts";
 
 /** @param {(condition: boolean, message: string) => void} assert */
@@ -57,11 +59,26 @@ export function checkDiagnostics(assert) {
   const missingAudio = fromRust(audio, "Could not get the default audio output device: {error}", errorDetail);
   const wrapped = fromRust(recording, "Could not start recording: {audio_error}", missingAudio);
 
+  const linuxPath = "/home/user/ビデオ / Could not create the output file: 録画.mp4";
+  const startFfmpegError = fromRust(linux, "Could not run FFmpeg. Install ffmpeg on PATH: {detail}", errorDetail);
+  const linuxRecordingFailure = fromRust(linux, "Recording failed: {error} / Output reserved. Check the file and retry with another name: {path}", startFfmpegError, linuxPath);
+  const linuxAudioError = fromRust(
+    linux,
+    "FFmpeg failed. Check X11 capture, fd output and the selected codec. For audio, check the PulseAudio playback monitor or use --audio off: {detail}",
+    ffmpegDetail,
+  );
+
   for (const [message, expected] of [
     [fromRust(settings, "The save folder must be an absolute path"), "保存先フォルダーを絶対パスで指定してください。"],
     [fromRust(recording, "Already recording"), "すでに録画中です。"],
     [fromRust(recording, "The selected window has already been closed. Refresh the window list and select again"), "選択したウィンドウはすでに閉じられています。一覧を更新して選び直してください。"],
     [fromRust(region, "Could not open the region selection: {error}", errorDetail), `範囲選択を開けませんでした: ${errorDetail}`],
+    [fromRust(x11, "Only X11 windows can be recorded on XWayland"), "XWayland では X11 ウィンドウを録画できます。"],
+    [fromRust(recording, "Select a recording target before using the hotkey"), "ホットキーを使う前に録画対象を選択してください。"],
+    [fromRust(x11, "The selected X11 window is unavailable. Refresh the window list and select again"), "選択した X11 ウィンドウを利用できません。一覧を更新して選び直してください。"],
+    [fromRust(x11, "Could not connect to X11: {error}", errorDetail), `X11 に接続できませんでした: ${errorDetail}`],
+    [linuxRecordingFailure, `録画に失敗しました: FFmpeg を実行できませんでした。ffmpeg をインストールして PATH に追加してください: ${errorDetail} / 出力ファイルを確保しました。ファイルを確認し、別のファイル名でやり直してください: ${linuxPath}`],
+    [linuxAudioError, `FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください。音声については PulseAudio の再生モニターを確認してください。音声が不要な場合は --audio off を指定してください: ${ffmpegDetail}`],
     [failedSave, `設定を保存できませんでした: ${errorDetail}`],
     [fromRust(hotkey, "A hotkey must include Ctrl, Alt, Shift, or Win (F13 to F24 can be used alone)"), "Ctrl、Alt、Shift、Win のいずれかが必要です（F13～F24 は単独で使用できます）"],
     [hotkeyRecovery, "ホットキーの登録を解除できませんでした: Ctrl+Alt+R / ホットキーを登録できませんでした: Ctrl+Shift+F9 / 現在ホットキーは登録されていません。"],

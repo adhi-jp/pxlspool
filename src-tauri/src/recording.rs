@@ -1,16 +1,22 @@
+#[cfg(windows)]
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Component, Path, PathBuf, Prefix};
+#[cfg(windows)]
+use std::path::{Component, Prefix};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+#[cfg(windows)]
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use crate::audio::{
     AudioCapture, AudioErrorSink, AudioSink, AudioSinkResult, FirstFrameSignal, PcmWavFile,
 };
 use crate::ipc_protocol::CaptureTarget;
+#[cfg(windows)]
 use crate::lossless::{
     self, KeptTemps, LosslessFlags, LosslessHandler, LosslessShared, LosslessTail, SavedOutput,
     UnmuxedAudio,
@@ -19,37 +25,51 @@ use crate::settings::{Codec, RecordingOverrides, Settings as AppSettings, Settin
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, UserAttentionType};
+#[cfg(windows)]
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
+#[cfg(windows)]
 use windows_capture::encoder::{
     AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoSettingsBuilder,
     VideoSettingsSubType,
 };
+#[cfg(windows)]
 use windows_capture::frame::{Frame, FrameBuffer};
+#[cfg(windows)]
 use windows_capture::graphics_capture_api::InternalCaptureControl;
+#[cfg(windows)]
 use windows_capture::monitor::Monitor;
+#[cfg(windows)]
 use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
     GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings,
     Settings as CaptureSettings,
 };
+#[cfg(windows)]
 use windows_capture::window::Window;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{FALSE, HWND};
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_SHOWMINNOACTIVE};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::{stop_session, ActiveCapture};
 
 #[derive(Serialize)]
 pub struct MonitorInfo {
-    index: usize,
-    name: String,
-    width: u32,
-    height: u32,
+    pub(crate) index: usize,
+    pub(crate) name: String,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
 #[derive(Serialize)]
 pub struct WindowInfo {
-    hwnd: usize,
-    title: String,
+    pub(crate) hwnd: usize,
+    pub(crate) title: String,
     // For windows of elevated or protected processes, the name cannot be retrieved and is null.
-    process: Option<String>,
+    pub(crate) process: Option<String>,
 }
 
 enum StartTarget {
@@ -63,7 +83,7 @@ enum HotkeyTarget {
     // Never set from the GUI: record the primary monitor, as before.
     #[default]
     Unset,
-    // The GUI set no target (region mode with no region selected): refuse the start.
+    // The GUI explicitly cleared the target. Refuse to start.
     Cleared,
     Selected(CaptureTarget),
 }
@@ -72,9 +92,12 @@ impl HotkeyTarget {
     fn start_target(self) -> Result<StartTarget, String> {
         match self {
             Self::Unset => Ok(StartTarget::PrimaryMonitor),
+            #[cfg(windows)]
             Self::Cleared => Err(
                 "No region is selected. Select a region before recording".to_string(),
             ),
+            #[cfg(target_os = "linux")]
+            Self::Cleared => Err("Select a recording target before using the hotkey".to_string()),
             Self::Selected(target) => Ok(StartTarget::Selected(target)),
         }
     }
@@ -103,7 +126,7 @@ impl CaptureRegion {
 
     // Check at recording start. Call it before creating the output file.
     // Odd dimensions are refused because it has not been verified that H.264/HEVC can handle them.
-    fn check_on_monitor(self, monitor_width: u32, monitor_height: u32) -> Result<(), String> {
+    pub(crate) fn check_on_monitor(self, monitor_width: u32, monitor_height: u32) -> Result<(), String> {
         let even = |length: u32| length >= 2 && length.is_multiple_of(2);
         if !even(self.width) || !even(self.height) {
             return Err("The region width and height must be even numbers of 2 or more".to_string());
@@ -117,6 +140,7 @@ impl CaptureRegion {
 
 // Dimensions to read back from one frame. With a region, return the region dimensions only if the
 // whole region fits in the frame (truncating it would change the output dimensions from the chosen region).
+#[cfg(windows)]
 pub(crate) fn readback_size(
     region: Option<CaptureRegion>,
     frame_width: u32,
@@ -137,6 +161,7 @@ pub(crate) fn readback_size(
 // Read the frame back to the CPU. With a region, crop only that part on the GPU
 // before reading it back. buffer_crop does not check that the end lies inside the frame, so
 // first confirm with readback_size that the region fits, then call it.
+#[cfg(windows)]
 pub(crate) fn read_back<'a>(
     frame: &'a mut Frame<'_>,
     region: Option<CaptureRegion>,
@@ -154,6 +179,7 @@ pub(crate) fn read_back<'a>(
 
 // Pack the mapped BGRA rows straight into the owned buffer, with no intermediate copy to strip the
 // RowPitch padding. When needed, flip vertically and crop or pad with black, anchored at the top-left, in the same pass.
+#[cfg(windows)]
 pub(crate) fn pack_bgra_rows(
     pixels: &[u8],
     row_pitch: usize,
@@ -208,7 +234,10 @@ enum StartWindow {
     Normal,
     // CLI: to keep the focus where it is, minimize without activating another window,
     // and do not restore it at stop either. Get the handle before taking the lock.
-    Quiet(Result<HWND, String>),
+    Quiet {
+        #[cfg(windows)]
+        hwnd: Result<HWND, String>,
+    },
 }
 
 // Whether the main window may be restored and brought to the front after recording stops.
@@ -225,6 +254,7 @@ impl WindowRestore {
     }
 }
 
+#[cfg(windows)]
 struct RecordingFlags {
     output: OutputClaim,
     region: Option<CaptureRegion>,
@@ -237,6 +267,7 @@ struct RecordingFlags {
 }
 
 // Video end time of an H.264/HEVC recording. Uses whichever of the stop operation and the target ending is latched first.
+#[cfg(windows)]
 type EndBoundary = Arc<OnceLock<Instant>>;
 
 // WGC delivers frames only when the screen changes. The fix in the vendored
@@ -246,13 +277,17 @@ type EndBoundary = Arc<OnceLock<Instant>>;
 // arrives, encodes the whole gap in one batch, memory grows temporarily in proportion to the still
 // period, and a stop made while still is delayed too (measured on an AMD encoder). So if nothing is
 // sent for 250 ms (checked every 100 ms), re-send the previous frame to keep the encoder from lagging.
+#[cfg(windows)]
 const KEEP_ALIVE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+#[cfg(windows)]
 const KEEP_ALIVE_AFTER: Duration = Duration::from_millis(250);
 // Number of VideoEncoder time units (100 ns) per second.
+#[cfg(windows)]
 const TICKS_PER_SECOND: u128 = 10_000_000;
 
 // Times of the sent video frames, created when the first real frame is sent. Times are in the
 // same 100 ns units as the frame capture time, and keep-alive frame times use the same base.
+#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LossyTimeline {
     first_capture_ts: i64,
@@ -262,6 +297,7 @@ struct LossyTimeline {
     last_submitted_at: Instant,
 }
 
+#[cfg(windows)]
 impl LossyTimeline {
     fn start(first_capture_ts: i64, first_callback_at: Instant, submitted_at: Instant) -> Self {
         Self {
@@ -279,6 +315,7 @@ impl LossyTimeline {
 }
 
 // A copy of the handler state that decides whether the retained frame may be re-sent.
+#[cfg(windows)]
 #[derive(Clone, Copy)]
 struct RepeatState {
     encoder_active: bool,
@@ -286,6 +323,7 @@ struct RepeatState {
     timeline: Option<LossyTimeline>,
 }
 
+#[cfg(windows)]
 impl RepeatState {
     // When the encoder is running with no fatal failure and at least one real frame has been sent.
     fn timeline(self) -> Option<LossyTimeline> {
@@ -315,6 +353,7 @@ impl RepeatState {
 
 // Add the time elapsed since the first frame to the first capture time. It is not accumulated onto
 // the times of sent keep-alive frames, so no error builds up however many times they are sent.
+#[cfg(windows)]
 fn synthetic_timestamp(timeline: &LossyTimeline, now: Instant) -> i64 {
     let ticks = now.saturating_duration_since(timeline.first_callback_at).as_nanos() / 100;
     timeline
@@ -324,6 +363,7 @@ fn synthetic_timestamp(timeline: &LossyTimeline, now: Instant) -> i64 {
 
 // Time of the last frame slot that starts before the end (end). Slot k is k/fps seconds from the first frame.
 // Each sample lasts one frame, so a copy placed in this slot carries the video to the end.
+#[cfg(windows)]
 fn final_frame_timestamp(timeline: &LossyTimeline, end: Instant, fps: u32) -> Option<i64> {
     let fps = u128::from(fps);
     if fps == 0 {
@@ -339,6 +379,7 @@ fn final_frame_timestamp(timeline: &LossyTimeline, end: Instant, fps: u32) -> Op
 }
 
 // The timestamp to send is always made later than the one sent just before.
+#[cfg(windows)]
 fn next_submission_timestamp(candidate: i64, last_submitted: Option<i64>) -> i64 {
     match last_submitted {
         Some(last) => candidate.max(last.saturating_add(1)),
@@ -347,12 +388,14 @@ fn next_submission_timestamp(candidate: i64, last_submitted: Option<i64>) -> i64
 }
 
 // Keep-alive thread of an H.264/HEVC recording. It also latches the video end when the stop begins.
+#[cfg(windows)]
 struct KeepAlive {
     end_boundary: EndBoundary,
     stop: mpsc::Sender<()>,
     worker: JoinHandle<()>,
 }
 
+#[cfg(windows)]
 impl KeepAlive {
     fn spawn(
         end_boundary: EndBoundary,
@@ -395,12 +438,14 @@ impl KeepAlive {
     }
 }
 
+#[cfg(windows)]
 enum EncoderSlot {
     Pending,
     Active(VideoEncoder),
     Done,
 }
 
+#[cfg(windows)]
 struct RecordingHandler {
     encoder: EncoderSlot,
     encoder_size: Option<(u32, u32)>,
@@ -421,6 +466,7 @@ struct RecordingHandler {
     timeline: Option<LossyTimeline>,
 }
 
+#[cfg(windows)]
 impl RecordingHandler {
     fn record_pipeline_error(&mut self, reason: String) {
         if self.pipeline_error.is_none() {
@@ -541,6 +587,7 @@ impl RecordingHandler {
     }
 }
 
+#[cfg(windows)]
 impl Drop for RecordingHandler {
     fn drop(&mut self) {
         if matches!(&self.encoder, EncoderSlot::Done) {
@@ -557,6 +604,7 @@ impl Drop for RecordingHandler {
     }
 }
 
+#[cfg(windows)]
 impl GraphicsCaptureApiHandler for RecordingHandler {
     type Flags = RecordingFlags;
     type Error = String;
@@ -667,6 +715,7 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
     }
 }
 
+#[cfg(windows)]
 struct HandlerOutcome {
     mp4_id: Option<FileIdentity>,
     pipeline_error: Option<String>,
@@ -675,8 +724,10 @@ struct HandlerOutcome {
     never_started: bool,
 }
 
+#[cfg(windows)]
 type CallbackFinalizer = Box<dyn FnOnce() -> HandlerOutcome + Send>;
 
+#[cfg(windows)]
 enum ActiveCapture {
     Lossy {
         control: CaptureControl<RecordingHandler, String>,
@@ -689,6 +740,7 @@ enum ActiveCapture {
     },
 }
 
+#[cfg(windows)]
 impl ActiveCapture {
     fn is_finished(&self) -> bool {
         match self {
@@ -702,12 +754,16 @@ impl ActiveCapture {
 
 struct ActiveSession {
     capture: ActiveCapture,
+    #[cfg(windows)]
     audio: Option<AudioCapture>,
+    #[cfg(windows)]
     wav: Option<PcmWavFile>,
+    #[cfg(windows)]
     output_path: PathBuf,
     started_at: Instant,
     minimized_on_start: bool,
     // Held only while the session exists; released when stop_session consumes it.
+    #[cfg(windows)]
     awake: Option<SystemAwake>,
     // Dropping the sender wakes the CLI timer on early stop.
     time_limit: Option<mpsc::Sender<(u64, Instant)>>,
@@ -715,10 +771,12 @@ struct ActiveSession {
 
 // Ask the OS to keep the system from idle sleep while recording. The display turning off is not prevented
 // (system-required request only, no display-required request). Drop cancels the request and releases it.
+#[cfg(windows)]
 struct SystemAwake {
     request: std::os::windows::io::OwnedHandle,
 }
 
+#[cfg(windows)]
 impl SystemAwake {
     fn acquire() -> Option<Self> {
         match Self::new() {
@@ -783,6 +841,7 @@ impl SystemAwake {
     }
 }
 
+#[cfg(windows)]
 impl Drop for SystemAwake {
     fn drop(&mut self) {
         use std::os::windows::io::AsRawHandle;
@@ -931,6 +990,19 @@ impl Drop for HotkeyBusyGuard<'_> {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tauri::command(async)]
+pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
+    crate::x11::monitors()
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command(async)]
+pub fn list_windows(_app: AppHandle) -> Result<Vec<WindowInfo>, String> {
+    crate::x11::windows()
+}
+
+#[cfg(windows)]
 #[tauri::command]
 pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
     Monitor::enumerate()
@@ -960,6 +1032,7 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
         .collect()
 }
 
+#[cfg(windows)]
 #[tauri::command]
 pub fn list_windows(app: AppHandle) -> Result<Vec<WindowInfo>, String> {
     let own_hwnd = app
@@ -1030,18 +1103,23 @@ fn start_recording_internal(
         // also does not restore the window that the ended recording minimized.
         let restore = match start_window {
             StartWindow::Normal => WindowRestore::Allowed,
-            StartWindow::Quiet(_) => WindowRestore::Skipped,
+            StartWindow::Quiet { .. } => WindowRestore::Skipped,
         };
         stop_recording_internal(lifecycle, app, StopCause::Manual, restore)?;
         // If closing began while finalizing took time, do not start the new recording.
         app.state::<RecordingState>().refuse_start_while_closing()?;
     }
     lifecycle.status = RecordingStatus::default();
+    #[cfg(target_os = "linux")]
+    let result = linux::launch(target, settings, output)
+        .map(|session| lifecycle.session = Some(session));
+    #[cfg(windows)]
     let cursor_capture = if settings.with_cursor {
         CursorCaptureSettings::WithCursor
     } else {
         CursorCaptureSettings::WithoutCursor
     };
+    #[cfg(windows)]
     let result = (|| match target {
         StartTarget::Selected(CaptureTarget::Monitor { monitor_index }) => {
             let monitor = find_monitor(monitor_index)?;
@@ -1123,8 +1201,14 @@ fn start_recording_internal(
         session.minimized_on_start = match start_window {
             StartWindow::Normal => minimize_after_start(app, settings.minimize_on_start),
             // Whether or not it was minimized, no stop restores it.
-            StartWindow::Quiet(hwnd) => {
+            #[cfg(windows)]
+            StartWindow::Quiet { hwnd } => {
                 minimize_quietly_after_start(hwnd, settings.minimize_on_start);
+                false
+            }
+            #[cfg(target_os = "linux")]
+            StartWindow::Quiet {} => {
+                minimize_after_start(app, settings.minimize_on_start);
                 false
             }
         };
@@ -1133,6 +1217,7 @@ fn start_recording_internal(
     Ok(())
 }
 
+#[cfg(windows)]
 pub(crate) fn find_monitor(monitor_index: usize) -> Result<Monitor, String> {
     Monitor::enumerate()
         .map_err(|error| format!("Could not get the selected monitor: {error}"))?
@@ -1145,6 +1230,7 @@ pub(crate) fn find_monitor(monitor_index: usize) -> Result<Monitor, String> {
 }
 
 // region is given only when recording a monitor.
+#[cfg(windows)]
 fn launch_for_item<T>(
     item: T,
     region: Option<CaptureRegion>,
@@ -1156,10 +1242,7 @@ fn launch_for_item<T>(
 where
     T: TryInto<GraphicsCaptureItemType> + Send + 'static,
 {
-    let claim = match output {
-        Some(output) => claim_output_file(recording_settings.codec, output)?,
-        None => create_output_path(recording_settings.codec, &recording_settings.save_dir)?,
-    };
+    let claim = claim_output(recording_settings, output)?;
     let first_frame = Arc::new(OnceLock::new());
     match recording_settings.codec {
         Codec::H264 | Codec::Hevc => {
@@ -1224,6 +1307,7 @@ where
     }
 }
 
+#[cfg(windows)]
 fn launch_lossy_session<T>(
     settings: CaptureSettings<RecordingFlags, T>,
     output_path: PathBuf,
@@ -1377,6 +1461,7 @@ where
     Ok(())
 }
 
+#[cfg(windows)]
 fn launch_lossless_session<T>(
     settings: CaptureSettings<LosslessFlags, T>,
     claim: OutputClaim,
@@ -1448,6 +1533,7 @@ where
     Ok(())
 }
 
+#[cfg(windows)]
 fn cleanup_failed_lossless_start(
     control: CaptureControl<LosslessHandler, String>,
     wav: Option<PcmWavFile>,
@@ -1550,7 +1636,10 @@ pub(crate) fn start_for_cli(
         .with_overrides(overrides)?;
     // Getting the handle off the main thread waits for the main thread to respond. Waiting inside the
     // lock can deadlock with finalize_on_exit on the main thread, which waits for the lock, so get it first.
-    let start_window = StartWindow::Quiet(main_window_hwnd(app));
+    let start_window = StartWindow::Quiet {
+        #[cfg(windows)]
+        hwnd: main_window_hwnd(app),
+    };
     let warning = {
         let mut lifecycle = state.lifecycle();
         let start_target = target
@@ -1578,7 +1667,11 @@ pub(crate) fn start_for_cli(
             });
         }
         session.time_limit = Some(timer);
-        let warning = size_warning(&settings, target.as_ref(), max_duration_secs);
+        #[cfg(windows)]
+        let dimensions = || target_dimensions(target.as_ref());
+        #[cfg(target_os = "linux")]
+        let dimensions = || Some(session.capture.dimensions);
+        let warning = size_warning(&settings, dimensions, max_duration_secs);
         lifecycle.status.warning = warning.clone();
         warning
     };
@@ -1675,11 +1768,11 @@ const SIZE_WARNING_BYTES: u128 = 4 * 1024 * 1024 * 1024;
 
 fn size_warning(
     settings: &AppSettings,
-    target: Option<&CaptureTarget>,
+    target_dimensions: impl FnOnce() -> Option<(u32, u32)>,
     max_duration_secs: u64,
 ) -> Option<String> {
     let dimensions = match settings.codec {
-        Codec::Lossless => target_dimensions(target),
+        Codec::Lossless => target_dimensions(),
         Codec::H264 | Codec::Hevc => None,
     };
     let bytes = estimated_size_bytes(settings, dimensions, max_duration_secs)?;
@@ -1731,6 +1824,7 @@ fn exceeds_size_warning(bytes: u128) -> bool {
     bytes > SIZE_WARNING_BYTES
 }
 
+#[cfg(windows)]
 fn target_dimensions(target: Option<&CaptureTarget>) -> Option<(u32, u32)> {
     let monitor = match target {
         None => Monitor::primary().ok()?,
@@ -1839,18 +1933,27 @@ pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
     }
 }
 
+fn claim_output(settings: &AppSettings, output: Option<&Path>) -> Result<OutputClaim, String> {
+    match output {
+        Some(output) => claim_output_file(settings.codec, output),
+        None => create_output_path(settings.codec, &settings.save_dir),
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct OutputClaim {
     pub path: PathBuf,
     pub file: fs::File,
 }
 
+#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FileIdentity {
     volume: u64,
     file: [u8; 16],
 }
 
+#[cfg(windows)]
 impl FileIdentity {
     fn read(file: &fs::File) -> Option<Self> {
         use std::os::windows::io::AsRawHandle;
@@ -1874,9 +1977,16 @@ impl FileIdentity {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn reserve_output(_codec: Codec, path: &Path) -> std::io::Result<OutputClaim> {
+    let file = fs::File::create_new(path)?;
+    Ok(OutputClaim { path: path.to_owned(), file })
+}
+
 // Keep the destination reserved until the encoder opens it (MP4) or we
 // move the finished file into place (MKV). A failed MKV start needs no
 // path-based deletion, even when the capture thread never started.
+#[cfg(windows)]
 fn reserve_output(codec: Codec, path: &Path) -> std::io::Result<OutputClaim> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
@@ -1890,6 +2000,7 @@ fn reserve_output(codec: Codec, path: &Path) -> std::io::Result<OutputClaim> {
     Ok(OutputClaim { path: path.to_owned(), file })
 }
 
+#[cfg(windows)]
 fn retained_temp(codec: Codec, output: &Path) -> Result<Option<PathBuf>, String> {
     if codec == Codec::Lossless {
         for path in lossless::temp_paths_for(output)? {
@@ -1910,6 +2021,7 @@ fn create_output_path(codec: Codec, save_dir: &str) -> Result<OutputClaim, Strin
             "Could not create the save folder: Specify an absolute path".to_string(),
         );
     }
+    #[cfg(windows)]
     check_output_location(codec, &output_directory)?;
     fs::create_dir_all(&output_directory)
         .map_err(|error| format!("Could not create the save folder: {error}"))?;
@@ -1931,6 +2043,7 @@ fn reserve_automatic_output(
             format!("pxlspool_{timestamp}_{counter}.{extension}")
         };
         let path = output_directory.join(filename);
+        #[cfg(windows)]
         if retained_temp(codec, &path)?.is_some() {
             counter += 1;
             continue;
@@ -1969,6 +2082,7 @@ fn output_exists_error(path: &Path) -> String {
     format!("The output file already exists: {}", path.display())
 }
 
+#[cfg(windows)]
 fn unc_server(path: &Path) -> Option<&OsStr> {
     let mut components = path.components();
     let Component::Prefix(prefix) = components.next()? else {
@@ -1988,12 +2102,14 @@ fn unc_server(path: &Path) -> Option<&OsStr> {
     }
 }
 
+#[cfg(windows)]
 fn is_wsl_share(path: &Path) -> bool {
     unc_server(path).is_some_and(|server| {
         server.eq_ignore_ascii_case("wsl.localhost") || server.eq_ignore_ascii_case("wsl$")
     })
 }
 
+#[cfg(windows)]
 fn check_output_location(codec: Codec, output: &Path) -> Result<(), String> {
     if !matches!(codec, Codec::H264 | Codec::Hevc) {
         return Ok(());
@@ -2038,6 +2154,7 @@ fn check_output_location(codec: Codec, output: &Path) -> Result<(), String> {
 }
 
 // If the canonicalized path is in \\?\UNC\ form, return \\server\share\... without the prefix.
+#[cfg(windows)]
 fn canonical_unc_display(canonical: &Path) -> Option<String> {
     unc_server(canonical)?;
     let text = canonical.to_string_lossy();
@@ -2053,7 +2170,9 @@ fn canonical_unc_display(canonical: &Path) -> Option<String> {
 // Claim the given output file with create_new. An existing file is never opened (never overwritten).
 pub(crate) fn claim_output_file(codec: Codec, output: &Path) -> Result<OutputClaim, String> {
     check_output_extension(codec, output)?;
+    #[cfg(windows)]
     check_output_location(codec, output)?;
+    #[cfg(windows)]
     if let Some(path) = retained_temp(codec, output)? {
         return Err(output_exists_error(&path));
     }
@@ -2086,6 +2205,7 @@ fn minimize_after_start(app: &AppHandle, enabled: bool) -> bool {
 }
 
 // Called from a thread other than the main thread, it waits for the main thread to respond.
+#[cfg(windows)]
 fn main_window_hwnd(app: &AppHandle) -> Result<HWND, String> {
     let window = app
         .get_webview_window("main")
@@ -2099,6 +2219,7 @@ fn main_window_hwnd(app: &AppHandle) -> Result<HWND, String> {
 // The Tauri minimize activates another window, so request a minimize without
 // activation. It is called from a thread holding the lock, so use ShowWindowAsync, which does not
 // wait for the window thread to process the request.
+#[cfg(windows)]
 fn minimize_quietly_after_start(hwnd: Result<HWND, String>, enabled: bool) {
     if !enabled {
         return;
@@ -2134,6 +2255,7 @@ fn restore_after_stop(app: &AppHandle, enabled: bool) {
     }
 }
 
+#[cfg(windows)]
 fn stop_session(session: ActiveSession) -> Result<String, String> {
     let ActiveSession {
         capture,
@@ -2170,6 +2292,7 @@ fn stop_session(session: ActiveSession) -> Result<String, String> {
     }
 }
 
+#[cfg(windows)]
 fn stop_lossy_session(
     control: CaptureControl<RecordingHandler, String>,
     keep_alive: KeepAlive,
@@ -2209,6 +2332,7 @@ fn stop_lossy_session(
 
 // When only the audio capture or the audio thread failed, the video has been written to the end and
 // the MP4 is complete. In that case, report the saved path along with the failure.
+#[cfg(windows)]
 fn lossy_output_result(
     output_path: &Path,
     outcome: HandlerOutcome,
@@ -2249,6 +2373,7 @@ fn lossy_output_result(
     Err(format!("Recording failed: {}", errors.join(" / ")))
 }
 
+#[cfg(windows)]
 fn remove_empty_mp4_claim(path: &Path, id: FileIdentity) {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -2281,6 +2406,7 @@ fn remove_empty_mp4_claim(path: &Path, id: FileIdentity) {
     }
 }
 
+#[cfg(windows)]
 fn stop_lossless_session(
     control: CaptureControl<LosslessHandler, String>,
     audio: Option<AudioCapture>,
@@ -2356,6 +2482,7 @@ fn stop_lossless_session(
 }
 
 // notes are problems that did not stop the recording. A recording placed at its output path has that path reported even with problems.
+#[cfg(windows)]
 fn lossless_output_result(
     mut notes: Vec<String>,
     finalized: Result<SavedOutput, KeptTemps>,
@@ -2391,6 +2518,7 @@ fn lossless_output_result(
     }
 }
 
+#[cfg(windows)]
 fn push_unique_error(errors: &mut Vec<String>, error: String) {
     if !errors.contains(&error) {
         errors.push(error);
@@ -2402,6 +2530,7 @@ mod tests {
     use super::*;
     use crate::settings::Preset;
 
+    #[cfg(windows)]
     #[test]
     fn system_awake_guard_can_be_created_and_dropped() {
         use std::os::windows::io::AsRawHandle;
@@ -2570,7 +2699,7 @@ mod tests {
         }
     }
 
-    fn temporary_directory(label: &str) -> PathBuf {
+    pub(super) fn temporary_directory(label: &str) -> PathBuf {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock should be after the Unix epoch")
@@ -2581,6 +2710,7 @@ mod tests {
         ))
     }
 
+    #[cfg(windows)]
     #[test]
     fn mp4_start_failure_releases_an_empty_claim_and_keeps_partial_output() {
         let directory = temporary_directory("failed-mp4");
@@ -2616,6 +2746,7 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn mp4_audio_only_failure_reports_the_saved_video_but_video_failure_does_not() {
         let output = Path::new(r"C:\Recordings\pxlspool.mp4");
@@ -2658,6 +2789,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn failed_audio_mux_saves_the_video_and_keeps_the_wav() {
         type Finalize = fn(&mut LosslessTail) -> Result<SavedOutput, KeptTemps>;
@@ -2708,6 +2840,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn audio_error_keeps_a_wav_whose_header_was_not_finalized() {
         let wav_error = "Could not finalize the WAV header size: Device I/O error";
@@ -2762,6 +2895,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn lossless_result_names_the_saved_video_only_when_it_was_saved() {
         let path = r"C:\Recordings\demo.mkv";
@@ -2809,6 +2943,7 @@ mod tests {
         fs::remove_dir_all(directory).expect("test directory should be removed");
     }
 
+    #[cfg(windows)]
     #[test]
     fn lossless_claim_refuses_to_reuse_any_retained_temporary_file() {
         for name in [
@@ -2837,6 +2972,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn wsl_share_prefixes_are_detected_ignoring_case() {
         for path in [
@@ -2852,6 +2988,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn hardware_codecs_are_rejected_for_a_wsl_share_before_touching_the_disk() {
         for codec in [Codec::H264, Codec::Hevc] {
@@ -2863,6 +3000,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn automatic_hardware_output_rejects_unc_before_filesystem_access() {
         for codec in [Codec::H264, Codec::Hevc] {
@@ -2886,6 +3024,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn explicit_hardware_output_rejects_unc_before_filesystem_access() {
         for codec in [Codec::H264, Codec::Hevc] {
@@ -2907,6 +3046,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn output_location_preflight_distinguishes_unc_wsl_and_local_prefixes() {
         for (path, expected) in [
@@ -2943,6 +3083,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn canonical_unc_is_detected_and_shown_without_the_verbatim_prefix() {
         assert_eq!(
@@ -2956,6 +3097,7 @@ mod tests {
         assert_eq!(canonical_unc_display(Path::new(r"\\?\C:\x")), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn local_directories_pass_the_network_location_check_for_mp4() {
         let directory = temporary_directory("local-location");
@@ -2968,6 +3110,7 @@ mod tests {
         fs::remove_dir_all(&directory).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn automatic_lossless_output_skips_each_kind_of_recovery_file() {
         let directory = temporary_directory("retained-auto");
@@ -3022,8 +3165,8 @@ mod tests {
         let minute = estimated_size_bytes(&settings, None, 60).unwrap();
         assert!(exceeds_size_warning(hour));
         assert!(!exceeds_size_warning(minute));
-        assert!(size_warning(&settings, None, 3600).is_some());
-        assert!(size_warning(&settings, None, 60).is_none());
+        assert!(size_warning(&settings, || None, 3600).is_some());
+        assert!(size_warning(&settings, || None, 60).is_none());
     }
 
     #[test]
@@ -3092,6 +3235,7 @@ mod tests {
         assert!(!time_limit_applies(false, 3, 3));
     }
 
+    #[cfg(windows)]
     #[test]
     fn bgra_packing_keeps_channels_and_skips_row_padding_in_both_orders() {
         let packed: Vec<u8> = (1..=36).collect();
@@ -3110,6 +3254,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn bgra_packing_crops_at_top_left_and_clears_reused_padding() {
         let source: Vec<u8> = (1..=36).collect();
@@ -3135,6 +3280,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn bgra_packing_accepts_a_single_pixel_row_and_skips_padding() {
         for bottom_up in [false, true] {
@@ -3145,6 +3291,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn bgra_packing_rejects_invalid_extents_before_changing_output() {
         let mut output = vec![7, 8, 9];
@@ -3199,6 +3346,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn region_is_read_back_only_while_the_whole_rectangle_fits_the_frame() {
         let selected = Some(region(100, 50, 640, 360));
@@ -3213,6 +3361,7 @@ mod tests {
         assert_eq!(readback_size(None, 1920, 1080), Ok((1920, 1080)));
     }
 
+    #[cfg(windows)]
     #[test]
     fn region_target_size_is_the_rectangle_without_looking_up_the_monitor() {
         // Even for a monitor index that does not exist, return the region dimensions as they are.
@@ -3242,9 +3391,15 @@ mod tests {
         ));
 
         state.set_hotkey_target(None);
+        #[cfg(windows)]
         assert_eq!(
             state.hotkey_target().start_target().err().as_deref(),
             Some("No region is selected. Select a region before recording")
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            state.hotkey_target().start_target().err().as_deref(),
+            Some("Select a recording target before using the hotkey")
         );
 
         state.set_hotkey_target(Some(window.clone()));
@@ -3254,10 +3409,12 @@ mod tests {
         ));
     }
 
+    #[cfg(windows)]
     fn timeline_from(first_callback_at: Instant, first_capture_ts: i64) -> LossyTimeline {
         LossyTimeline::start(first_capture_ts, first_callback_at, first_callback_at)
     }
 
+    #[cfg(windows)]
     fn running(timeline: LossyTimeline) -> RepeatState {
         RepeatState {
             encoder_active: true,
@@ -3266,6 +3423,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn keep_alive_waits_for_a_real_frame_and_250_ms_without_submissions() {
         let base = Instant::now();
@@ -3299,6 +3457,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn keep_alive_timestamps_do_not_drift_over_many_heartbeats() {
         let base = Instant::now();
@@ -3314,6 +3473,7 @@ mod tests {
         assert_eq!(timeline.last_submitted_ts, 1_000_000 + 25_000_012_300);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_real_frame_behind_a_keep_alive_frame_is_placed_just_after_it() {
         assert_eq!(next_submission_timestamp(4_999_000, Some(5_000_000)), 5_000_001);
@@ -3322,6 +3482,7 @@ mod tests {
         assert_eq!(next_submission_timestamp(123, None), 123);
     }
 
+    #[cfg(windows)]
     #[test]
     fn final_frame_starts_in_the_last_frame_slot_before_the_end() {
         let base = Instant::now();
@@ -3339,6 +3500,7 @@ mod tests {
         assert_eq!(final_frame_timestamp(&timeline, at(1_000_000_000), 0), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn only_a_cleanly_running_recording_is_padded_to_its_end() {
         let base = Instant::now();
@@ -3367,6 +3529,7 @@ mod tests {
         assert_eq!(never_started.final_timestamp(after(3_200), 60), None);
     }
 
+    #[cfg(windows)]
     fn idle_handler(end_boundary: EndBoundary) -> RecordingHandler {
         RecordingHandler {
             encoder: EncoderSlot::Pending,
@@ -3388,6 +3551,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     #[ignore = "requires Windows H.264/HEVC encoders and the FFmpeg sidecar"]
     fn mp4_keep_alive_waits_for_consumer_progress_then_resumes() {
@@ -3459,6 +3623,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_first_end_wins_and_stopping_ends_the_keep_alive_worker() {
         // A stop after the target closed does not overwrite the closing time.

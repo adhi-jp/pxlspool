@@ -33,6 +33,7 @@ const same = (a, b) => JSON.stringify(a, Object.keys(a ?? {}).sort()) === JSON.s
 // The runner loads this page twice; the second pass forces Windows contrast themes.
 const forced = matchMedia("(forced-colors: active)").matches;
 const pixelRatio = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
+Object.defineProperty(navigator, "platform", { configurable: true, get: () => mock.platform });
 let component;
 const results = [];
 async function test(name, run, {
@@ -568,6 +569,63 @@ await test("monitor mode without a monitor sends no hotkey target", async () => 
 }, {
   setup: () => mock.handlers.set("list_monitors", () => []),
   ready: () => find(".record-button")?.textContent.includes("Start recording"),
+});
+
+await test("an empty X11 window list cannot leave a desktop hotkey active", async () => {
+  assert(same(hotkeyTarget(), { kind: "monitor", monitor_index: 1 }), "Missing monitor target");
+  await click(modeRadio("window"));
+  assert(find(".record-button").disabled, "No window is selectable");
+  assert(hotkeyTarget() === null, "A hotkey would record the previous monitor");
+  await click(modeRadio("monitor"));
+  assert(same(hotkeyTarget(), { kind: "monitor", monitor_index: 1 }), "Cannot reselect the monitor");
+}, { setup: () => {
+  mock.platform = "Linux x86_64";
+  mock.handlers.set("list_windows", () => []);
+} });
+
+const windowOnlySession = () => {
+  mock.platform = "Linux x86_64";
+  mock.handlers.set("list_monitors", () => []);
+};
+
+await test("a window-only Linux session starts with a recordable X11 window", async () => {
+  const picker = find("#window");
+  assert(picker && !picker.disabled, "Window selection is unavailable");
+  assert(!modeRadio("monitor") && !modeRadio("region"), "Desktop modes remain available");
+  assert(find(".target-hint").textContent.trim() === "This session can record X11 windows.", "Session guidance missing");
+  picker.focus();
+  assert(document.activeElement === picker, "Window picker cannot take keyboard focus");
+  const target = { kind: "window", hwnd: 42 };
+  assert(same(hotkeyTarget(), target), "The hotkey did not select the X11 window");
+  await click(find(".record-button"));
+  assert(same(argsOf("start_recording")[0]?.target, target), "Recording did not use the selected X11 window");
+}, { setup: windowOnlySession });
+
+await test("an empty window-only session explains how to refresh and clears its hotkey", () => atAppSize(320, 200, async (app) => {
+  assert(document.documentElement.lang === "ja", "Japanese language was not applied");
+  const hint = find(".target-hint");
+  assert(hint.textContent.trim() === "X11 アプリを開いてから、ウィンドウ一覧を更新してください。", "Localized empty guidance missing");
+  assert(hint.scrollWidth <= hint.clientWidth && app.scrollWidth === app.clientWidth, "Window-only guidance scrolls sideways");
+  assert(find("#window").disabled && find(".record-button").disabled, "Empty window-only session enabled recording");
+  assert(hotkeyTarget() === null, "Empty session did not clear the hotkey target");
+
+  const button = find('button[aria-label="ウィンドウ一覧を更新"]');
+  mock.handlers.set("list_windows", () => [{ hwnd: 94, title: "X11 Test" }]);
+  await click(button);
+  assert(document.activeElement === button, "Window-only refresh lost keyboard focus");
+  assert(!find("#window").disabled && !find(".record-button").disabled, "Refreshed window is unavailable");
+  assert(same(hotkeyTarget(), { kind: "window", hwnd: 94 }), "Refreshed window did not become the hotkey target");
+
+  mock.handlers.set("list_windows", () => []);
+  await click(button);
+  assert(find(".record-button").disabled && hotkeyTarget() === null, "The closed window remained a recording target");
+}), {
+  setup: () => {
+    windowOnlySession();
+    mock.settings.language = "ja";
+    mock.handlers.set("list_windows", () => []);
+  },
+  ready: () => find("fieldset.target")?.disabled === false,
 });
 
 const surface = () => find(".overlay");

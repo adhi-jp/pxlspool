@@ -1,146 +1,33 @@
-// Named pipe server that accepts operations from pxlspool-cli.
-// Only this app records; the CLI only sends requests and receives the results.
-// There is one pipe per user, and the second launch of pxlspool uses this pipe to ask the running app
-// to show itself, then exits.
+// The GUI owns recording and handles local CLI operations and second-launch handoffs in order.
 
 use std::future::Future;
-use std::io::ErrorKind;
-use std::os::windows::io::{AsHandle, AsRawHandle};
-use std::ptr;
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, FALSE};
-use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
-use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
-use windows_sys::Win32::System::Pipes::{GetNamedPipeServerProcessId, GetNamedPipeServerSessionId};
-use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
-use crate::ipc_protocol::{pipe_name, pipe_owned_by, LocalMemory, Request, UserSid};
+use crate::ipc_protocol::Request;
 use crate::recording;
 use crate::settings::RecordingOverrides;
 
-// This user's CLI pipe. Its name and its access permissions both come from the current Windows user.
-pub struct PipeEndpoint {
-    user: UserSid,
-    name: String,
-}
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(windows)]
+mod windows;
 
-impl PipeEndpoint {
-    fn current() -> std::io::Result<Self> {
-        let user = UserSid::current()?;
-        let name = pipe_name(&user);
-        Ok(Self { user, name })
-    }
-
-    // Creates one instance of the pipe. Only the current user is its owner and only that user has access
-    // (even when running as administrator, the owner is this user, not Administrators).
-    // Call this inside an async runtime that has an IO driver.
-    fn create(&self, first: bool) -> std::io::Result<NamedPipeServer> {
-        let sddl = format!("O:{0}D:P(A;;GA;;;{0})", self.user.text());
-        let sddl: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
-        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        // SAFETY: sddl is NUL-terminated UTF-16. Only on success is a descriptor allocated with LocalAlloc
-        // written to descriptor. The descriptor size is not used, so NULL is passed.
-        if unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-        // The descriptor is not needed once creation is done, so it is freed when this function returns.
-        // SAFETY: descriptor is the descriptor just allocated with LocalAlloc and is not freed elsewhere.
-        let descriptor = unsafe { LocalMemory::new(descriptor) };
-        let mut attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor.as_ptr(),
-            bInheritHandle: FALSE,
-        };
-        // SAFETY: attributes is a valid SECURITY_ATTRIBUTES, and its descriptor is not freed until creation
-        // is done.
-        unsafe {
-            ServerOptions::new()
-                .first_pipe_instance(first)
-                .create_with_security_attributes_raw(
-                    &self.name,
-                    (&mut attributes as *mut SECURITY_ATTRIBUTES).cast(),
-                )
-        }
-    }
-}
-
-// The first instance, already created, and the information for creating later instances.
-pub struct PipeListener {
-    endpoint: PipeEndpoint,
-    first: NamedPipeServer,
-}
+#[cfg(target_os = "linux")]
+use crate::ipc_protocol::linux::Endpoint;
+#[cfg(target_os = "linux")]
+pub use linux::{listen, spawn_server, Listener};
+#[cfg(windows)]
+use windows::PipeEndpoint as Endpoint;
+#[cfg(windows)]
+pub use windows::{listen, spawn_server, Listener};
 
 pub enum ListenError {
-    // A pipe with the same name already exists. Either this user's pxlspool is running, or
-    // another user created the name first.
-    NameTaken(PipeEndpoint),
+    NameTaken(Endpoint),
     Failed(std::io::Error),
-}
-
-// Creates the first instance of the CLI pipe. To keep each user to a single pxlspool,
-// returns NameTaken without creating anything if a pipe with the same name already exists.
-pub fn listen() -> Result<PipeListener, ListenError> {
-    let endpoint = PipeEndpoint::current().map_err(ListenError::Failed)?;
-    // The pipe must be created inside an async runtime that has an IO driver.
-    match tauri::async_runtime::block_on(async { endpoint.create(true) }) {
-        Ok(first) => Ok(PipeListener { endpoint, first }),
-        Err(error) if is_name_taken(&error) => Err(ListenError::NameTaken(endpoint)),
-        Err(error) => Err(ListenError::Failed(error)),
-    }
-}
-
-// Whether the error is the one for creating a first instance when a pipe with the same name already exists.
-fn is_name_taken(error: &std::io::Error) -> bool {
-    error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
-}
-
-pub fn spawn_server(app: AppHandle, listener: PipeListener) {
-    tauri::async_runtime::spawn(async move {
-        if let Err(error) = serve(&app, listener).await {
-            eprintln!(
-                "Could not create the named pipe for the CLI. The app cannot be controlled from the CLI: {error}"
-            );
-        }
-    });
-}
-
-async fn serve(app: &AppHandle, listener: PipeListener) -> std::io::Result<()> {
-    let PipeListener {
-        endpoint,
-        first: mut listener,
-    } = listener;
-    loop {
-        let connected = listener.connect().await;
-        // Create the next instance first so the next connection can be awaited while this one is handled.
-        let next = endpoint.create(false)?;
-        let pipe = std::mem::replace(&mut listener, next);
-        if let Err(error) = connected {
-            eprintln!("Could not accept a connection from the CLI: {error}");
-            continue;
-        }
-        // Requests are handled one at a time, in order.
-        if let Err(error) = serve_connection(app, pipe).await {
-            eprintln!("Failed to communicate with the CLI: {error}");
-        }
-    }
 }
 
 // Deadlines for each stage of waiting on the client. Handling the request itself (recording start or stop) has none.
@@ -154,13 +41,16 @@ struct Deadlines {
     drain: Duration,
 }
 
-async fn serve_connection(app: &AppHandle, pipe: NamedPipeServer) -> std::io::Result<()> {
+async fn serve_connection(
+    app: &AppHandle,
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+) -> std::io::Result<()> {
     let deadlines = Deadlines {
         read_request: READ_REQUEST_TIMEOUT,
         write_response: WRITE_RESPONSE_TIMEOUT,
         drain: DRAIN_TIMEOUT,
     };
-    exchange(pipe, &deadlines, |request| async {
+    exchange(stream, &deadlines, |request| async {
         let app = app.clone();
         let task = move || handle_request(&app, request);
         match tauri::async_runtime::spawn_blocking(task).await {
@@ -174,7 +64,7 @@ async fn serve_connection(app: &AppHandle, pipe: NamedPipeServer) -> std::io::Re
     .await
 }
 
-// Returns TimedOut if the future does not finish within the deadline. The caller drops that pipe.
+// Returns TimedOut if the future does not finish within the deadline. The caller drops the connection.
 async fn within<T>(
     deadline: Duration,
     step: &str,
@@ -204,12 +94,9 @@ where
         reader.read_until(b'\n', &mut line),
     )
     .await?;
-    let result = match serde_json::from_slice::<Request>(&line) {
+    let result = match parse_request(&line) {
         Ok(request) => handle(request).await,
-        Err(error) => {
-            eprintln!("Could not parse the request from the CLI: {error}");
-            Err(format!("Could not parse the request: {error}"))
-        }
+        Err(error) => Err(error),
     };
     let mut response = response_json(result).to_string();
     response.push('\n');
@@ -219,8 +106,8 @@ where
         reader.get_mut().write_all(response.as_bytes()),
     )
     .await?;
-    // DisconnectNamedPipe is not called because it discards an unread response.
-    // Read and discard until the client closes, then drop the instance (waiting only until the deadline).
+    // Drain until the client closes, then drop the connection. On Windows, disconnecting
+    // a pipe directly discards any unread response.
     within(
         deadlines.drain,
         "close the connection",
@@ -228,6 +115,22 @@ where
     )
     .await?;
     Ok(())
+}
+
+fn parse_request(line: &[u8]) -> Result<Request, String> {
+    let parse_error = |error| {
+        eprintln!("Could not parse the request from the CLI: {error}");
+        format!("Could not parse the request: {error}")
+    };
+    #[cfg(windows)]
+    {
+        serde_json::from_slice(line).map_err(parse_error)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let request = serde_json::from_slice(line).map_err(parse_error)?;
+        linux::request_for_display(request, std::env::var_os("DISPLAY").as_deref())
+    }
 }
 
 fn handle_request(app: &AppHandle, request: Request) -> Result<Value, String> {
@@ -295,6 +198,11 @@ fn show_main_window(app: &AppHandle) -> Result<(), String> {
     let window = app
         .get_webview_window(crate::MAIN_WINDOW_LABEL)
         .ok_or_else(|| "Could not find the main window".to_string())?;
+    focus_main_window(window)
+}
+
+#[cfg(windows)]
+fn focus_main_window(window: tauri::WebviewWindow) -> Result<(), String> {
     window
         .unminimize()
         .map_err(|error| format!("Could not restore the window: {error}"))?;
@@ -306,14 +214,42 @@ fn show_main_window(app: &AppHandle) -> Result<(), String> {
         .map_err(|error| format!("Could not bring the window to the front: {error}"))
 }
 
+#[cfg(target_os = "linux")]
+fn focus_main_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    use gtk::prelude::GtkWindowExt;
+
+    let (result, reply) = std::sync::mpsc::channel();
+    let main_window = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let focused = (|| {
+                if main_window.state::<recording::RecordingState>().is_closing() {
+                    return Err("pxlspool is closing. Launch it again after it exits".to_string());
+                }
+                let gtk_window = main_window
+                    .gtk_window()
+                    .map_err(|error| format!("Could not access the main window: {error}"))?;
+                // Present restores and focuses a window in one GTK operation. Tao ignores queued
+                // focus requests for a window it still sees as hidden or minimized.
+                gtk_window.present();
+                Ok(())
+            })();
+            let _ = result.send(focused);
+        })
+        .map_err(|error| format!("Could not bring the window to the front: {error}"))?;
+    reply.recv_timeout(HANDOFF_TIMEOUT)
+        .map_err(|error| format!("Could not bring the window to the front: {error}"))?
+}
+
 // The result of asking the running instance to show its main window.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Handoff {
     // The window was shown.
     Shown,
-    // The pipe was owned by another user. No request was sent.
+    // The endpoint was held by another user. No request was sent.
     OtherOwner,
     // The running instance is in another sign-in session. No request was sent.
+    #[cfg(windows)]
     OtherSession,
     // The window could not be shown. Holds the reason.
     Failed(String),
@@ -325,9 +261,14 @@ const HANDOFF_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 // When the same user's pxlspool is running, asks it to bring its main window to the front.
 // Waits up to HANDOFF_TIMEOUT in total. Call it outside the async runtime (at the very start of launch).
-pub fn show_running_instance(endpoint: &PipeEndpoint) -> Handoff {
+pub fn show_running_instance(endpoint: &Endpoint) -> Handoff {
     // The deadline timer can only be created inside the runtime, so it is created inside block_on.
-    // On timeout, request_show is dropped partway through, and the pipe it opened is closed there too.
+    // On timeout, request_show is dropped partway through, and the connection it opened is closed there too.
+    #[cfg(target_os = "linux")]
+    use linux::request_show;
+    #[cfg(windows)]
+    use windows::request_show;
+
     let handoff = tauri::async_runtime::block_on(async {
         tokio::time::timeout(HANDOFF_TIMEOUT, request_show(endpoint)).await
     });
@@ -338,61 +279,6 @@ pub fn show_running_instance(endpoint: &PipeEndpoint) -> Handoff {
             HANDOFF_TIMEOUT.as_secs()
         )),
     }
-}
-
-async fn request_show(endpoint: &PipeEndpoint) -> Handoff {
-    let pipe = loop {
-        match ClientOptions::new()
-            // Keep a server that created the name first from acting with this process's privileges.
-            .security_qos_flags(SECURITY_IDENTIFICATION)
-            .open(&endpoint.name)
-        {
-            Ok(pipe) => break pipe,
-            // The pipe is gone (such as while the running app is exiting) or busy with another request.
-            // Wait until the deadline.
-            Err(error)
-                if error.kind() == ErrorKind::NotFound
-                    || error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {}
-            Err(error) => {
-                return Handoff::Failed(format!("Could not connect to the running pxlspool: {error}"))
-            }
-        }
-        tokio::time::sleep(HANDOFF_RETRY_INTERVAL).await;
-    };
-    match pipe_owned_by(&pipe, &endpoint.user) {
-        Ok(true) => {}
-        Ok(false) => return Handoff::OtherOwner,
-        Err(error) => {
-            return Handoff::Failed(format!(
-                "Could not verify the owner of the pxlspool pipe: {error}"
-            ))
-        }
-    }
-    match same_session(&pipe) {
-        Ok(true) => {}
-        Ok(false) => return Handoff::OtherSession,
-        Err(error) => {
-            return Handoff::Failed(format!(
-                "Could not verify the sign-in session of the running pxlspool: {error}"
-            ))
-        }
-    }
-    allow_server_foreground(&pipe);
-
-    let mut reader = BufReader::new(pipe);
-    let mut request = match serde_json::to_string(&Request::Show) {
-        Ok(request) => request,
-        Err(error) => return Handoff::Failed(format!("Could not create the request: {error}")),
-    };
-    request.push('\n');
-    if let Err(error) = reader.get_mut().write_all(request.as_bytes()).await {
-        return Handoff::Failed(format!("Lost the connection to the running pxlspool: {error}"));
-    }
-    let mut response = Vec::new();
-    if let Err(error) = reader.read_until(b'\n', &mut response).await {
-        return Handoff::Failed(format!("Lost the connection to the running pxlspool: {error}"));
-    }
-    show_reply(&response)
 }
 
 // Turns the one response line into the result.
@@ -421,46 +307,6 @@ fn show_reply(line: &[u8]) -> Handoff {
     Handoff::Failed(reason.to_string())
 }
 
-// Whether the pipe server (the running instance) is in the same sign-in session as this process.
-fn same_session(pipe: &impl AsHandle) -> std::io::Result<bool> {
-    let handle = pipe.as_handle().as_raw_handle();
-    let mut server_session = 0u32;
-    // SAFETY: handle is the client-side handle, open for the duration of the call. server_session receives
-    // the result.
-    if unsafe { GetNamedPipeServerSessionId(handle, &mut server_session) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut own_session = 0u32;
-    // SAFETY: Passes this process's own ID; the result is written to own_session.
-    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut own_session) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(server_session == own_session)
-}
-
-// Gives the running instance permission to come to the foreground, so it can bring its window to the front.
-// The show request is sent even if this fails (the window is shown but may not come to the front).
-fn allow_server_foreground(pipe: &impl AsHandle) {
-    let handle = pipe.as_handle().as_raw_handle();
-    let mut server_process = 0u32;
-    // SAFETY: handle is the client-side handle, open for the duration of the call. server_process receives
-    // the result.
-    if unsafe { GetNamedPipeServerProcessId(handle, &mut server_process) } == 0 {
-        eprintln!(
-            "Could not identify the process of the running pxlspool: {}",
-            std::io::Error::last_os_error()
-        );
-        return;
-    }
-    // SAFETY: Only a process ID is passed, no pointer.
-    if unsafe { AllowSetForegroundWindow(server_process) } == 0 {
-        eprintln!(
-            "Could not give the running pxlspool permission to come to the foreground: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-}
-
 fn response_json(result: Result<Value, String>) -> Value {
     match result {
         Ok(body) => {
@@ -479,7 +325,7 @@ fn response_json(result: Result<Value, String>) -> Value {
 mod tests {
     use super::*;
 
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use tokio::io::{duplex, AsyncReadExt};
 
@@ -578,73 +424,6 @@ mod tests {
             response_json(Err("x".to_string())),
             json!({ "ok": false, "error": "x" })
         );
-    }
-
-    // A per-test pipe name that does not collide with concurrent tests or the real app.
-    fn test_endpoint() -> PipeEndpoint {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let user = UserSid::current().unwrap();
-        let name = format!(
-            r"\\.\pipe\pxlspool-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst)
-        );
-        PipeEndpoint { user, name }
-    }
-
-    #[test]
-    fn pipe_created_for_the_user_is_owned_by_that_user_and_its_name_is_held() {
-        tauri::async_runtime::block_on(async {
-            let endpoint = test_endpoint();
-            let first = endpoint.create(true).unwrap();
-            // Trying to create another first instance with the same name shows that the name is in use.
-            let error = endpoint.create(true).unwrap_err();
-            assert!(is_name_taken(&error), "{error:?}");
-            // Second and later instances can be created with the same descriptor.
-            let next = endpoint.create(false).unwrap();
-
-            let client = ClientOptions::new()
-                .security_qos_flags(SECURITY_IDENTIFICATION)
-                .open(&endpoint.name)
-                .unwrap();
-            assert!(pipe_owned_by(&client, &endpoint.user).unwrap());
-            let system = UserSid::parse("S-1-5-18").unwrap();
-            assert!(!pipe_owned_by(&client, &system).unwrap());
-            drop((client, first, next));
-        });
-    }
-
-    #[test]
-    fn show_request_reaches_the_running_instance_and_reports_its_reply() {
-        for (reply, expected) in [
-            (Ok(json!({})), Handoff::Shown),
-            (Err("x".to_string()), Handoff::Failed("x".to_string())),
-        ] {
-            let endpoint = test_endpoint();
-            let server =
-                tauri::async_runtime::block_on(async { endpoint.create(true) }).unwrap();
-            let task = tauri::async_runtime::spawn(async move {
-                server.connect().await?;
-                let deadlines = Deadlines {
-                    read_request: GUARD / 2,
-                    write_response: GUARD / 2,
-                    drain: GUARD / 2,
-                };
-                exchange(server, &deadlines, |request| async move {
-                    if request != Request::Show {
-                        return Err(format!("Unexpected request: {request:?}"));
-                    }
-                    reply
-                })
-                .await
-            });
-            // Called from outside the async runtime, as at the very start of launch.
-            assert_eq!(show_running_instance(&endpoint), expected);
-            tauri::async_runtime::block_on(async { tokio::time::timeout(GUARD, task).await })
-                .unwrap()
-                .unwrap()
-                .unwrap();
-        }
     }
 
     #[test]

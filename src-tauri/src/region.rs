@@ -12,7 +12,11 @@ use tauri::{
 use tokio::sync::oneshot;
 
 use crate::i18n::{self, Locale};
-use crate::recording::{find_monitor, CaptureRegion};
+#[cfg(target_os = "linux")]
+use crate::ipc_protocol::CaptureTarget;
+use crate::recording::CaptureRegion;
+#[cfg(target_os = "windows")]
+use crate::recording::find_monitor;
 use crate::settings::SettingsState;
 
 // Prefix of the overlay labels. capabilities/region.json also matches on this name.
@@ -136,6 +140,7 @@ pub fn finish_region_select(region: Option<CaptureRegion>, state: tauri::State<'
 
 // From a windows-capture monitor index, find the same monitor as Tauri handles it and its
 // position and dimensions in physical pixels. Both have the same device name (\\.\DISPLAYn).
+#[cfg(target_os = "windows")]
 fn monitor_rect(
     app: &AppHandle,
     monitor_index: usize,
@@ -152,6 +157,18 @@ fn monitor_rect(
         .ok_or_else(|| "Could not get the position of the selected monitor".to_string())
 }
 
+#[cfg(target_os = "linux")]
+fn monitor_rect(
+    _app: &AppHandle,
+    monitor_index: usize,
+) -> Result<(PhysicalPosition<i32>, PhysicalSize<u32>), String> {
+    let source = crate::x11::resolve(Some(&CaptureTarget::Monitor { monitor_index }))?;
+    Ok((
+        PhysicalPosition::new(source.x as i32, source.y as i32),
+        PhysicalSize::new(source.width, source.height),
+    ))
+}
+
 async fn open_and_wait(
     app: &AppHandle,
     label: &str,
@@ -161,7 +178,7 @@ async fn open_and_wait(
 ) -> Result<Option<CaptureRegion>, String> {
     let open_error = |error: tauri::Error| format!("Could not open the region selection: {error}");
     let language = app.state::<SettingsState>().lock().language;
-    let locale = language.resolve(i18n::windows_locale());
+    let locale = language.resolve(i18n::os_locale());
     let url = region_url(size, locale);
     let overlay = WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
         .title(locale.region_title())

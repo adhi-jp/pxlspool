@@ -23,6 +23,8 @@ export const en = {
   windowToRecord: "Window to record",
   noMonitors: "No monitors found",
   noWindows: "No windows found",
+  x11WindowsOnly: "This session can record X11 windows.",
+  noX11WindowsHint: "Open an X11 app, then refresh the window list.",
   refreshWindows: "Refresh window list",
   selectTarget: {
     monitor: "Select a monitor to record",

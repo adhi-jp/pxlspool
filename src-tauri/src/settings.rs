@@ -223,11 +223,22 @@ fn default_fps() -> u32 {
     60
 }
 
+#[cfg(windows)]
 fn default_save_dir() -> String {
     env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .unwrap_or_default()
         .join("Videos")
+        .join("pxlspool")
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(target_os = "linux")]
+fn default_save_dir() -> String {
+    dirs::video_dir()
+        .or_else(|| dirs::home_dir().map(|dir| dir.join("Videos")))
+        .unwrap_or_else(env::temp_dir)
         .join("pxlspool")
         .to_string_lossy()
         .into_owned()
@@ -282,6 +293,20 @@ mod tests {
 
             assert_eq!(restored, settings);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_save_directory_uses_a_native_absolute_path() {
+        let settings = Settings::default();
+        let path = Path::new(&settings.save_dir);
+        assert!(path.is_absolute(), "{path:?}");
+        assert!(path.ends_with("pxlspool"), "{path:?}");
+        let base = dirs::video_dir().or_else(|| dirs::home_dir().map(|dir| dir.join("Videos")));
+        if let Some(base) = base {
+            assert_eq!(path, base.join("pxlspool"));
+        }
+        assert!(validate(&settings).is_ok());
     }
 
     #[test]

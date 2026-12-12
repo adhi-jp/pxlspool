@@ -1,18 +1,23 @@
+#[cfg(windows)]
 mod audio;
 mod hotkey;
 mod i18n;
 mod ipc;
 mod ipc_protocol;
+#[cfg(windows)]
 mod lossless;
 mod recording;
 mod region;
 mod settings;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use std::ffi::OsStr;
 
 use recording::RecordingState;
 use tauri::{Manager, RunEvent};
 use tauri_plugin_global_shortcut::{Shortcut, ShortcutEvent, ShortcutState};
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, ShowWindow, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
     SW_SHOWMINNOACTIVE,
@@ -52,8 +57,7 @@ fn create_main_window(app: &tauri::App, background: bool) -> tauri::Result<()> {
         builder.build()?;
         return Ok(());
     }
-    // The no-focus setting remains until the window closes, and later visibility changes do not
-    // activate the window either. So it is used only for launches from the CLI.
+    // Begin hidden without focus so setup can apply the platform's minimized state before activation.
     let window = builder.visible(false).focused(false).build()?;
     show_minimized_without_activation(&window);
     Ok(())
@@ -61,6 +65,7 @@ fn create_main_window(app: &tauri::App, background: bool) -> tauri::Result<()> {
 
 // Shows a window created hidden and not focused on creation, without activating it,
 // in the minimized state. On failure, logs it and continues the launch.
+#[cfg(windows)]
 fn show_minimized_without_activation(window: &tauri::WebviewWindow) {
     // show on a window with this setting does not activate it.
     if let Err(error) = window.show() {
@@ -86,6 +91,22 @@ fn show_minimized_without_activation(window: &tauri::WebviewWindow) {
     // does nothing to a window that is already minimized.
     if let Err(error) = window.minimize() {
         eprintln!("Could not sync the state of the minimized main window: {error}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn show_minimized_without_activation(window: &tauri::WebviewWindow) {
+    use gtk::prelude::{GtkWindowExt, WidgetExt};
+
+    // Setup is on the UI thread. Apply the minimize and focus hints before mapping the window.
+    match window.gtk_window() {
+        Ok(window) => {
+            window.set_focus_on_map(false);
+            window.set_accept_focus(true);
+            window.iconify();
+            window.show();
+        }
+        Err(error) => eprintln!("Could not get the main window: {error}"),
     }
 }
 
@@ -115,14 +136,40 @@ fn finalize_and_exit(app: &tauri::AppHandle) {
     if let Err(error) = recording::finalize_on_exit(state.inner()) {
         eprintln!("Failed to finalize the recording: {error}");
         let language = app.state::<settings::SettingsState>().lock().language;
-        let locale = language.resolve(i18n::windows_locale());
-        show_error_message(&locale.finalize_failed(&error));
+        let locale = language.resolve(i18n::os_locale());
+        show_finalization_error(app, locale.finalize_failed(&error));
+    } else {
+        app.exit(0);
     }
+}
+
+#[cfg(windows)]
+fn show_finalization_error(app: &tauri::AppHandle, message: String) {
+    show_error_message(&message);
     app.exit(0);
+}
+
+#[cfg(target_os = "linux")]
+fn show_finalization_error(app: &tauri::AppHandle, message: String) {
+    use gtk::prelude::{DialogExt, GtkWindowExt, WidgetExt};
+
+    let app_handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        let dialog = error_dialog(&message);
+        dialog.connect_response(move |dialog, _| {
+            dialog.hide();
+            app_handle.exit(0);
+        });
+        dialog.present();
+    }) {
+        eprintln!("Could not show the finalization error: {error}");
+        app.exit(0);
+    }
 }
 
 // Every window is hidden or not yet created, so show an ownerless message box
 // topmost and wait until it is closed.
+#[cfg(windows)]
 fn show_error_message(text: &str) {
     let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let caption: Vec<u16> = "pxlspool".encode_utf16().chain(std::iter::once(0)).collect();
@@ -136,6 +183,35 @@ fn show_error_message(text: &str) {
             MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST,
         )
     };
+}
+
+#[cfg(target_os = "linux")]
+fn show_error_message(text: &str) {
+    use gtk::prelude::{DialogExt, GtkWindowExt, WidgetExt};
+
+    if let Err(error) = gtk::init() {
+        eprintln!("{text}\nCould not display the error dialog: {error}");
+        return;
+    }
+    let dialog = error_dialog(text);
+    dialog.present();
+    dialog.run();
+    dialog.hide();
+}
+
+#[cfg(target_os = "linux")]
+fn error_dialog(text: &str) -> gtk::MessageDialog {
+    use gtk::prelude::GtkWindowExt;
+
+    let dialog = gtk::MessageDialog::builder()
+        .title("pxlspool")
+        .modal(true)
+        .message_type(gtk::MessageType::Error)
+        .buttons(gtk::ButtonsType::Ok)
+        .text(text)
+        .build();
+    dialog.set_keep_above(true);
+    dialog
 }
 
 fn hotkey_handler(app: &tauri::AppHandle, shortcut: &Shortcut, event: ShortcutEvent) {
@@ -158,18 +234,23 @@ fn hotkey_handler(app: &tauri::AppHandle, shortcut: &Shortcut, event: ShortcutEv
     }
 }
 
-// Creates the first instance of the CLI pipe, making this process the only pxlspool for this user.
-// Returns the pipe for the pipe server; with None, the launch continues without a pipe (no CLI control).
-// If the same user's pxlspool is running, leaves things to it and exits this process (does not return).
-fn claim_instance(background: bool, identifier: &str) -> Option<ipc::PipeListener> {
+// Claims the CLI endpoint before Tauri and settings start. A second launch hands off to the owner.
+// On Windows, endpoint failures allow the existing fallback launch without CLI control.
+fn claim_instance(background: bool, identifier: &str) -> Option<ipc::Listener> {
     let endpoint = match ipc::listen() {
         Ok(listener) => return Some(listener),
         Err(ipc::ListenError::NameTaken(endpoint)) => endpoint,
+        #[cfg(windows)]
         Err(ipc::ListenError::Failed(error)) => {
             eprintln!(
                 "Could not create the named pipe for the CLI. The app cannot be controlled from the CLI: {error}"
             );
             return None;
+        }
+        #[cfg(target_os = "linux")]
+        Err(ipc::ListenError::Failed(error)) => {
+            eprintln!("Could not claim the pxlspool CLI socket: {error}");
+            std::process::exit(1);
         }
     };
     // For a launch from the CLI, the CLI only needs to connect to the running app, so exit showing nothing.
@@ -178,6 +259,7 @@ fn claim_instance(background: bool, identifier: &str) -> Option<ipc::PipeListene
     }
     match ipc::show_running_instance(&endpoint) {
         ipc::Handoff::Shown => std::process::exit(0),
+        #[cfg(windows)]
         ipc::Handoff::OtherOwner => {
             eprintln!(
                 "Did not connect because the pxlspool pipe belongs to another user. \
@@ -185,6 +267,13 @@ fn claim_instance(background: bool, identifier: &str) -> Option<ipc::PipeListene
             );
             None
         }
+        #[cfg(target_os = "linux")]
+        ipc::Handoff::OtherOwner => {
+            let locale = i18n::launch_locale(identifier);
+            show_error_message(&locale.handoff_failed("The pxlspool socket belongs to another user"));
+            std::process::exit(1);
+        }
+        #[cfg(windows)]
         ipc::Handoff::OtherSession => {
             let locale = i18n::launch_locale(identifier);
             show_error_message(locale.other_session());
@@ -193,7 +282,10 @@ fn claim_instance(background: bool, identifier: &str) -> Option<ipc::PipeListene
         ipc::Handoff::Failed(reason) => {
             let locale = i18n::launch_locale(identifier);
             show_error_message(&locale.handoff_failed(&reason));
+            #[cfg(windows)]
             std::process::exit(0);
+            #[cfg(target_os = "linux")]
+            std::process::exit(1);
         }
     }
 }
@@ -236,7 +328,7 @@ pub fn run() {
                     settings.hotkey
                 );
             }
-            // If the pipe could not be created, continue the launch without a pipe.
+            // The Windows fallback can start without CLI control.
             if let Some(listener) = listener {
                 ipc::spawn_server(app.handle().clone(), listener);
             }

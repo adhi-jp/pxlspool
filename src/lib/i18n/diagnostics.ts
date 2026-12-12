@@ -4,9 +4,14 @@ import { ja } from "./ja";
 // Keys match messages returned by the Rust commands and recording status.
 const exactMessages = new Map([
   ["Already recording", "すでに録画中です。"],
+  ["Only X11 windows can be recorded on XWayland", "XWayland では X11 ウィンドウを録画できます。"],
+  ["DISPLAY is not set. Start the app in an X11 session", "DISPLAY が設定されていません。X11 セッションでアプリを起動してください。"],
+  ["The selected X11 monitor is unavailable. Select a monitor again", "選択した X11 モニターを利用できません。モニターを選び直してください。"],
+  ["The selected X11 window is unavailable. Refresh the window list and select again", "選択した X11 ウィンドウを利用できません。一覧を更新して選び直してください。"],
   ["Not recording", "録画中ではありません。"],
   ["Cannot start recording because the app is closing", "アプリの終了処理中のため、録画を開始できません。"],
   ["No region is selected. Select a region before recording", "録画範囲が選択されていません。録画前に範囲を選択してください。"],
+  ["Select a recording target before using the hotkey", "ホットキーを使う前に録画対象を選択してください。"],
   ["The region width and height must be even numbers of 2 or more", "録画範囲の幅と高さは、2 以上の偶数にしてください。"],
   ["The selected region is outside the screen. Select the region again", "選択した範囲が画面の外にあります。範囲を選び直してください。"],
   ["The screen resolution changed and the region no longer fits on the screen, so the recording ended", "画面の解像度が変わり、録画範囲が画面に収まらなくなったため、録画を終了しました。"],
@@ -51,6 +56,8 @@ const detailLabels = new Map([
   ["Invalid hotkey format", "ホットキーの形式が無効です"],
   ["Could not register the hotkey", "ホットキーを登録できませんでした"],
   ["Could not unregister the hotkey", "ホットキーの登録を解除できませんでした"],
+  ["Could not connect to X11", "X11 に接続できませんでした"],
+  ["Could not query X11 extensions", "X11 の拡張機能を確認できませんでした"],
   ["Could not get the monitor list", "モニターの一覧を取得できませんでした"],
   ["Could not get the monitor index", "モニター番号を取得できませんでした"],
   ["Could not get the monitor name", "モニター名を取得できませんでした"],
@@ -66,6 +73,11 @@ const detailLabels = new Map([
   ["Could not open the save folder", "保存先フォルダーを開けませんでした"],
   ["Could not create the output file", "出力ファイルを作成できませんでした"],
   ["The output file already exists", "出力ファイルはすでに存在します"],
+  ["Could not run FFmpeg. Install ffmpeg on PATH", "FFmpeg を実行できませんでした。ffmpeg をインストールして PATH に追加してください"],
+  ["FFmpeg failed. Check X11 capture, fd output and the selected codec", "FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください"],
+  ["FFmpeg failed. Check X11 capture, fd output and the selected codec. For audio, check the PulseAudio playback monitor or use --audio off", "FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください。音声については PulseAudio の再生モニターを確認してください。音声が不要な場合は --audio off を指定してください"],
+  ["The recording output is empty or has been replaced", "録画の出力ファイルが空か、置き換えられています"],
+  ["Output reserved. Check the file and retry with another name", "出力ファイルを確保しました。ファイルを確認し、別のファイル名でやり直してください"],
   ["Could not start the video keep-alive thread", "映像の維持処理スレッドを開始できませんでした"],
   ["Failed to initialize the encoder", "エンコーダーを初期化できませんでした"],
   ["Failed to encode the frame", "フレームをエンコードできませんでした"],
@@ -171,6 +183,13 @@ function localizeMessage(message: string, unwrap = true): string {
 }
 
 function localizeRecordingFailure(details: string): string {
+  const reservedOutput = / \/ Output reserved\. Check the file and retry with another name: (\/[\s\S]*)$/.exec(details);
+  if (reservedOutput) {
+    const cause = localizeMessage(details.slice(0, reservedOutput.index));
+    const output = localizeMessage(reservedOutput[0].slice(3));
+    return `録画に失敗しました: ${cause} / ${output}`;
+  }
+
   // Rust joins causes with " / " and appends recovery paths after a named field.
   const recovery = / \/ (Video saved|Temporary files kept): ((?:[a-zA-Z]:[\\/]|[\\/]{2})[\s\S]*)$/.exec(details);
   const causes = recovery ? details.slice(0, recovery.index) : details;

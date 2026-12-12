@@ -1,0 +1,21 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeBuildCommand": "pnpm build && node scripts/notices.mjs"
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "externalBin": ["binaries/ffmpeg"],
+    "resources": {
+      "licenses/application/": "licenses/application/",
+      "../LICENSE": "licenses/pxlspool/LICENSE",
+      "vendor/windows-capture/LICENCE": "licenses/windows-capture/LICENCE",
+      "licenses/ffmpeg/COPYING.LGPLv3": "licenses/ffmpeg/COPYING.LGPLv3",
+      "licenses/ffmpeg/COPYING.GPLv3": "licenses/ffmpeg/COPYING.GPLv3",
+      "licenses/ffmpeg/NOTICE.txt": "licenses/ffmpeg/NOTICE.txt",
+      "binaries/ffmpeg-notices.txt": "licenses/ffmpeg/ffmpeg-notices.txt",
+      "../src/lib/LICENSE-fluentui-system-icons.txt": "licenses/fluentui-system-icons/LICENSE.txt"
+    }
+  }
+}

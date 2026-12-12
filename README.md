@@ -1,15 +1,27 @@
 # pxlspool
 
-A screen and app recorder for Windows. Select a monitor, an app window, or a
-rectangular region of the screen,
-and it records with GPU hardware encoding (H.264 / HEVC → MP4) or lossless compression
-(Ut Video, RGB, no quality loss → MKV).
+A screen and app recorder for Windows and Linux. Save H.264 or HEVC video
+as MP4, or lossless RGB video (Ut Video) as MKV.
 Built with TAURI® 2 + SvelteKit + Rust.
+
+| Environment | What you can record |
+| --- | --- |
+| Windows | A monitor, a window or a region of one monitor |
+| Linux on X11 | A monitor, an X11 window or a region of one monitor |
+| WSLg and other XWayland sessions | Individual Linux X11 windows |
+
+In WSL, choose the edition based on what you want to record. Run the
+[Linux build](#linux-and-wslg) for Linux apps on WSLg. Use the Windows
+edition for the Windows desktop and Windows apps. The Linux build cannot
+capture native Wayland windows or desktops.
 
 ## Usage
 
 1. Launch the app and choose the recording target (Monitor / Window / Region).
-   The "Refresh window list" button gets the window list again.
+   WSLg and other XWayland sessions offer only Window capture.
+   If an app is missing, open a visible window with a title and press
+   "Refresh window list". For a GTK app that starts on Wayland, try
+   launching the target with `GDK_BACKEND=x11`, then refresh the list.
    - **Region**: choose a monitor and press "Select region", and the screen of that monitor
      dims. Drag to draw a region, drag inside it to move it, and use the corner and edge
      handles to resize it (arrow keys move it by 1px, with Shift by 10px, and
@@ -17,36 +29,45 @@ Built with TAURI® 2 + SvelteKit + Rust.
      Esc cancels. The region width and height are made even (in physical pixels).
      The selected region is kept until the app exits.
 2. If needed, change settings in "Settings" (changes are saved immediately and kept after a restart):
-   - **Language** defaults to System, which follows the Windows display language and
-     falls back to English. You can select English or Japanese directly.
+   - **Language** defaults to System, which follows the Windows display language
+     or the Linux message locale, with English as the fallback. You can select
+     English or Japanese directly.
    - **Codec**: H.264 (MP4) / HEVC (MP4) / Lossless (MKV)
    - **Quality preset** (H.264/HEVC only): Low / Standard / High
      - H.264: 8 / 15 / 30 Mbps, HEVC: 5 / 10 / 20 Mbps
    - **Frame rate**: 30 / 60 fps
    - **Save folder**: by default, `pxlspool` in the `Videos` folder (created automatically if missing)
-   - **Include cursor** / **Record system audio** (WASAPI loopback)
+   - **Include cursor** / **Record system audio** (WASAPI loopback on Windows,
+     a PulseAudio playback monitor on Linux)
    - **Minimize when recording starts** / **Enable hotkey**
    - **Start/stop recording hotkey**: Ctrl+Shift+F9 by default. Press the key button, then
      press new keys to change it, and "Reset to default" changes it back
 3. "Start recording" or the hotkey (**Ctrl+Shift+F9** by default; it can be changed in the settings)
    starts and stops recording.
-   After stopping, the saved path is shown, and "Open folder" opens File Explorer.
+   After stopping, the saved path is shown, and "Open folder" opens the file manager.
+   Linux shortcuts depend on X11 key delivery. When a Windows or native Wayland
+   app has focus, use the GUI button or CLI because the shortcut may never reach X11.
 4. File names are `pxlspool_YYYYMMDD_HHMMSS.mp4` or `pxlspool_YYYYMMDD_HHMMSS.mkv`.
-   A collision adds `_2`, `_3`, and so on before the extension. For lossless recordings
-   this also skips names with temporary files left by an earlier recording.
+   A collision adds `_2`, `_3`, and so on before the extension. On Windows,
+   lossless recordings also skip names with temporary files from an earlier recording.
 
-pxlspool runs as a single instance per Windows user. Launching it again while it is running
-for the same user brings the running window to the front, and the new process exits
-(a `--background` launch from the CLI exits without showing anything).
+pxlspool runs once per Windows user or per Linux user and installation.
+Launching it again in the same session asks the running app to come to the
+front. A second `--background` launch from the CLI exits without showing anything.
 
-While recording, pxlspool requests that the system not enter idle sleep (the display may
-still turn off; manual sleep and closing the lid are not prevented).
+On Windows, pxlspool requests that the system stay awake during recording.
+The display may still turn off, and manual sleep and closing the lid still work.
+On Linux, check your desktop's sleep settings before a long recording.
 
-Audio is 48kHz stereo, recorded as AAC in MP4 and as FLAC (lossless) in MKV,
-in the same file. In a lossless recording with audio ON, the audio mux runs after the
-stop, so there is a "Processing…" time of a few seconds or more, depending on the recording length.
+Audio is 48 kHz stereo, recorded as AAC in MP4 and as FLAC (lossless) in MKV.
+On Windows, combining audio and video for a lossless recording happens after
+stopping, so "Processing…" may take a few seconds or more.
 
-Settings changes are saved immediately (only the save folder is applied with the "Apply" button).
+Settings changes are saved immediately except for the save folder, which
+has an "Apply" button. The Linux edition keeps its own settings in
+`$XDG_CONFIG_HOME/jp.adhi.pxlspool/settings.json` (normally
+`~/.config/jp.adhi.pxlspool/settings.json`). Its default output directory
+is `pxlspool` under the configured videos folder or `~/Videos`.
 
 Recordings can also be started and stopped from the command line (for AI agents and scripts;
 see "CLI" below). A recording started from the CLI can also
@@ -54,9 +75,9 @@ be stopped with the record button in the app or the hotkey.
 
 ## CLI (for AI agents and scripts)
 
-`pxlspool-cli.exe` is a console app that tells the running pxlspool to start and stop
-recording, among other things. The recording itself is always done by the pxlspool app, and
-the CLI only returns the result as JSON. It works from bash in WSL and from PowerShell.
+The CLI controls the GUI app and returns JSON. The GUI owns the recording.
+Use `pxlspool-cli` for the Linux app and `pxlspool-cli.exe` for the Windows
+app. Both can be run from bash in WSL. The Windows CLI also works from PowerShell.
 
 `pxlspool-cli.exe` is built in the same folder as `pxlspool.exe` and is included in the
 installer together with the GUI. It is not added to PATH, so take its location in the install folder and
@@ -78,7 +99,9 @@ pxlspool-cli --help
 ```
 
 - `start`: starts recording. `--max-duration` (an integer of 1 or more, in seconds) is required and
-  specifies "the maximum recording time for this task". Without a target, the primary monitor is recorded.
+  specifies the recording time limit. With no target, recording uses the primary
+  monitor on Windows or native X11 (the first active output if X11 has no primary).
+  On XWayland, including WSLg, `list monitors` is empty and you must select a window.
   `--monitor` and `--window` cannot be given together.
   Use the values that `list` returns.
   ```
@@ -110,20 +133,25 @@ pxlspool-cli --help
     - The extension must match the codec actually used (`.mp4` for H.264 / HEVC,
       `.mkv` for lossless; case-insensitive). Otherwise the result is `ok:false`.
     - If the output file already exists, the result is `ok:false` and
-      recording does not start. For a lossless recording, temporary files in the same place
+      recording does not start. For a lossless recording on Windows, temporary files in the same place
       (`<FILE>.video.tmp.mkv` / `<FILE>.audio.tmp.wav` /
       `<FILE>.finalizing.tmp.mkv`; for example: `demo.mkv.audio.tmp.wav`) that are left over also give `ok:false`.
       Leave the output and temporary paths alone until finalization completes.
       Creating or replacing files there during recording can cause data loss.
     - Missing folders are created.
-    - A relative path is resolved against the folder the CLI was run from. A path with no drive
-      letter and no UNC prefix that starts with `/` or `\` (such as `/home/u/x.mp4`) is a usage error
-      (exit code 2).
-    - **Pass a Windows path**. From WSL, convert absolute paths with `wslpath -w`,
+    - A relative path is resolved against the folder where you ran the CLI.
+    - **Linux** accepts UTF-8 paths such as `./demo.mp4` and `/home/me/Videos/demo.mp4`.
+      FFmpeg writes directly to the file reserved by the app. Keep its name and location
+      unchanged until `stop` finishes. If startup or finalization fails, check the output
+      before retrying. Even an empty reservation is kept to protect any replacement
+      file. Choose another filename for the retry.
+    - **Windows** requires a Windows path. A path with no drive letter and no UNC
+      prefix that starts with `/` or `\` (such as `/home/u/x.mp4`) is a usage error
+      (exit code 2). From WSL, convert absolute paths with `wslpath -w`,
       as in `--output "$(wslpath -w /mnt/c/Users/<you>/Videos/demo.mp4)"`.
       `wslpath -w` does not convert relative paths (`./demo.mp4` is printed as plain `demo.mp4`,
       without conversion).
-    - Lossless can save to locations on the WSL side such as `\\wsl.localhost\...`.
+    - On Windows, lossless can save to locations on the WSL side such as `\\wsl.localhost\...`.
       H.264 / HEVC, because of a limitation of the current encoder, also cannot save directly to a regular
       network share (`\\server\share\...`), an extended UNC path (`\\?\UNC\...`),
       a mapped network drive, or a link that resolves to
@@ -133,9 +161,10 @@ pxlspool-cli --help
       Save on a local drive, or use lossless. When the CLI runs in a folder on the Linux side, a relative
       `--output` resolves to `\\wsl.localhost\...`, so with H.264 / HEVC it is
       rejected.
-    - A successful `start` means capture has started. The MP4 encoder is initialized
-      on the first frame, so it can still fail (for example, if HEVC is unavailable).
-      Check `status` or `stop` for the recording result. On startup failure the app
+    - On Linux, `start` waits for FFmpeg to report video frames and write a nonempty
+      file. On Windows, the MP4 encoder initializes on the first frame and can still
+      fail after `start` succeeds (for example, if HEVC is unavailable).
+      Check `status` or `stop` for the recording result. On Windows startup failure the app
       tries to remove the reserved MP4 only if it can verify that the file is still
       the same empty file. A file with content is kept.
     - It does not wait for a window that is not open yet. Run `start` again after
@@ -159,10 +188,14 @@ pxlspool-cli --help
   {"ok":true,"monitors":[{"index":1,"name":"...","width":1920,"height":1080}]}
   {"ok":true,"windows":[{"hwnd":1234567,"title":"...","process":"notepad.exe"}]}
   ```
-  `process` is the executable name of the process of the window. For a window whose process
-  cannot be opened (such as an app running as administrator), it is `null`.
-  The monitor `index` is the Windows display number (it starts at 1, and
-  numbers can be skipped). Pass the value shown to `--monitor` as is.
+  `process` is the executable name or `null` if unavailable (for example, a
+  Windows app running as administrator or an X11 window without a process ID).
+  The monitor `index` is the Windows display number (starting at 1) or the
+  Linux X11 output identifier. Numbers can be skipped. Pass the value shown
+  to `--monitor` as is. On Linux, pass the numeric `hwnd` from `list windows`
+  to `--window`. The running GUI assigns this handle to a particular window
+  because X11 can reuse a window ID. List the windows again after reopening
+  the target or restarting pxlspool.
 - `--help` or no arguments: prints the usage to stderr and exits with code 2.
 
 ### Output and exit codes
@@ -186,7 +219,23 @@ pxlspool-cli --help
 When that time has passed, the app stops and saves the recording by itself (even if `stop` is forgotten,
 the recording does not keep running).
 
-The examples below use the Windows x64 release build from [AGENTS.md](AGENTS.md).
+On **Linux and WSLg**, run the CLI from the checkout root after the
+[Linux build](#linux-and-wslg). List windows and replace `5123456789123456` with
+the `hwnd` of your target. This example uses a relative output path and
+turns off audio for this recording.
+
+```bash
+CLI=./src-tauri/target/debug/pxlspool-cli
+"$CLI" list windows
+if "$CLI" start --max-duration 120 --window 5123456789123456 --codec h264 --audio off --output ./demo.mp4
+then
+  "$CLI" status
+  # Perform the task in the selected window.
+  "$CLI" stop
+fi
+```
+
+The **Windows** examples below use the x64 release build from [AGENTS.md](AGENTS.md).
 For an installed copy,
 set `CLI` or `$cli` to the full path of the installed `pxlspool-cli.exe`.
 Replace the sample HWND with one from `list windows`.
@@ -222,12 +271,16 @@ $r.saved_path
 
 ### Things to know
 
-- **Automatic app launch**: if pxlspool is not running, `start` and `list`
-  launch `pxlspool.exe` (from the same folder as the CLI) and wait up to about 10 seconds
-  before running the command. `stop` and `status` do not launch it; if the app is not running, they
-  return `ok:false` with exit code 1. If the app is already running,
-  they use it (and do not launch a new one).
-- **No focus stealing**: operating through the CLI does not move focus away from the window
+- `start` and `list` **launch the GUI automatically** if it is closed. They run
+  `pxlspool` or `pxlspool.exe` next to the CLI and wait up to about 10 seconds to
+  connect. `stop` and `status` require a running app. Otherwise they return
+  `ok:false` with exit code 1.
+- On **Linux**, use the same `DISPLAY` as the running GUI. A different
+  supplied value prevents listing targets, starting a recording or bringing
+  the GUI to the front. You can still use `status` and `stop`. The CLI asks the
+  window manager to start the GUI minimized without taking focus. The window
+  manager decides how to apply these requests.
+- On **Windows**, operating through the CLI does not move focus away from the window
   you are working in. An app launched by the CLI opens minimized without being
   activated (it can be opened from the taskbar). For a recording started from the CLI,
   if "Minimize when recording starts" is ON, the window is minimized without activating another
@@ -245,9 +298,9 @@ $r.saved_path
   both are `false`). The saved path is available from `status` or
   from a later `stop` (`stop` returns the same path, and
   `stopped_by_time_limit` has the same value too).
-- **When ok:false still leaves a file**: if saving succeeded but a problem occurred along the way,
-  `stop` returns `ok:false` (in `status` it is in `error`), and
-  the error text contains `Video saved: <path>`. When the lossless
+- **When ok:false still leaves a file** on Windows, check `error` in the
+  `stop` or `status` result. If the app saved the video despite an error,
+  the message contains `Video saved: <path>`. When the lossless
   audio mux failed, it also contains `Audio left as WAV: <path>`.
   This applies to a failure to capture system audio during an MP4 or lossless recording (the audio device
   was removed, for example), a failed lossless audio mux, and lossless encoding that could not keep up
@@ -262,7 +315,7 @@ $r.saved_path
   (exit code 1).
 - **Size warning**: if, at `start`, the estimated file size for recording the full `--max-duration`
   exceeds 4 GiB, recording starts, but the JSON includes `warning`.
-  The warning also appears in the app, and the taskbar button flashes.
+  The warning also appears in the app. On Windows the taskbar button flashes.
   For H.264/HEVC the size is estimated from the configured bitrate (+192kbps with audio),
   and for lossless from about 0.46 bytes/pixel/frame (about 75 seconds at 1080p60 as a rule of thumb).
   The lossless estimate is a rough figure that depends on the screen content. After seeing the warning,
@@ -273,7 +326,10 @@ $r.saved_path
   use the saved settings of the app. An override applies only to that recording,
   and the settings are not changed. Use `--output` to specify the complete file path
   for one recording.
-- **Security**: the CLI and the app communicate over the local named pipe
+- The **Linux CLI** uses an abstract Unix domain socket named for the
+  effective user ID and root filesystem identity. The CLI and GUI both check
+  the peer's user ID. Other processes running as your Linux user can control recording.
+- The **Windows CLI** communicates with the app over the local named pipe
   `\\.\pipe\pxlspool-<user SID>`. The pipe is owned by that Windows
   user, and only that user can access it. The CLI does not communicate with a pipe owned
   by another user. Any process running as the same Windows user
@@ -281,6 +337,27 @@ $r.saved_path
   other machines.
 
 ## Build and run
+
+### Linux and WSLg
+
+Install Rust, Node.js, pnpm and the
+[Linux prerequisites for Tauri](https://v2.tauri.app/start/prerequisites/),
+including GTK 3 and WebKitGTK 4.1 development files. Check the
+[Linux recording requirements](#linux-recording-requirements) below.
+Use Linux tools from the checkout root in a graphical Linux or WSLg session.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm tauri build --debug --no-bundle
+./src-tauri/target/debug/pxlspool
+```
+
+Keep `pxlspool-cli` next to `pxlspool` for [CLI startup](#typical-workflow).
+For development, use `pnpm tauri dev` after installing dependencies.
+See [AGENTS.md](AGENTS.md#native-linux-and-wslg) for Linux build checks.
+Linux builds use the system FFmpeg. No Linux installer is provided.
+
+### Windows
 
 Clone the repository into the WSL file system and install the Windows toolchain.
 Set up the FFmpeg sidecar before building, including for `cargo check`. See
@@ -298,6 +375,28 @@ If Edge is not in its standard location, set `EDGE_PATH` to the path of its exec
 
 ## Requirements
 
+### Linux recording requirements
+
+- A graphical X11 session with `DISPLAY` set, or XWayland for individual
+  X11 windows. The GUI and recording target must share an X display.
+- System `ffmpeg` on the GUI's `PATH` (tested with FFmpeg 6.1.1), with
+  `x11grab` including `window_id`, the seekable `fd` output protocol,
+  and the encoder for your chosen format. H.264 and HEVC use the software
+  encoders `libx264` and `libx265` respectively. Lossless uses `utvideo`
+  with the `gbrp` pixel format.
+- "Record system audio" is on by default. It requires FFmpeg with PulseAudio
+  input and an AAC (MP4) or FLAC (MKV) encoder. pxlspool requests only the
+  Linux playback monitor `@DEFAULT_MONITOR@`. If your PulseAudio-compatible
+  server has no usable monitor, recording fails. Disable "Record system audio"
+  or pass `--audio off` to record video alone. The recorder never falls back
+  to a microphone.
+
+Check local FFmpeg support with `ffmpeg -hide_banner -h demuxer=x11grab`,
+`ffmpeg -hide_banner -h protocol=fd`, `ffmpeg -hide_banner -devices`
+and `ffmpeg -hide_banner -encoders`.
+
+### Windows recording requirements
+
 - Windows 11 (tested on the development machine, build 26200; other environments are untested)
 - A GPU with hardware encoding (verified on one development machine only;
   without an H.264/HEVC encoder, starting a recording fails with an error)
@@ -307,6 +406,28 @@ If Edge is not in its standard location, set `EDGE_PATH` to the path of its exec
 - The Windows installers include `ffmpeg.exe` for lossless recording.
 
 ## Known constraints
+
+Neither platform supports recovery after a crash, pause/resume or microphone recording.
+
+### Linux capture
+
+Keep the target window visible, unobscured and at its original size.
+X11 window capture depends on the display server and compositor. Covering,
+minimizing, resizing or closing the window can affect the image or end
+capture. A region must fit within one monitor. To see the desktop through
+the selection overlay, enable compositing in your X11 session. H.264 and HEVC pad odd
+window dimensions to the next even size. Check `status` or `stop` for
+errors before using the output.
+
+Stop recording before closing the target. pxlspool watches for the window's
+destruction and reports an error if it disappears during capture. If another
+window receives the same X11 ID immediately, a partial file may contain frames
+from that window before the recorder receives the notification.
+
+Closing the GUI waits for FFmpeg to finish. A failed recording can leave a
+partial or empty file.
+
+### Windows capture
 
 - **Yellow border**: while recording, by Windows design (Windows Graphics Capture),
   a yellow border is shown around the recording target. Unpackaged apps cannot remove it.
@@ -343,8 +464,6 @@ If Edge is not in its standard location, set `EDGE_PATH` to the path of its exec
   may not finish before Windows ends the process.
 - **Audio device**: system audio is recorded from the default output device at the start of recording.
   If the default output device is switched during recording, the audio after that is silent.
-- Recovering recording files after a crash, pause/resume, and microphone recording are
-  not supported.
 
 ## License
 

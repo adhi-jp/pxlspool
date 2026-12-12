@@ -2731,6 +2731,9 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "dirs",
+ "gtk",
+ "libc",
+ "rustix",
  "serde",
  "serde_json",
  "tauri",
@@ -2741,6 +2744,7 @@ dependencies = [
  "wasapi",
  "windows-capture",
  "windows-sys 0.61.2",
+ "x11rb",
 ]
 
 [[package]]

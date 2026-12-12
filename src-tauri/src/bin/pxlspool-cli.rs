@@ -1,30 +1,48 @@
-// Console client that sends requests to the running pxlspool app over a named pipe.
+// Console client that sends requests to the running pxlspool app.
 // Prints exactly one JSON object (ASCII only) on stdout; exit codes are 0 success / 1 failure / 2 usage error.
 
 #[path = "../ipc_protocol.rs"]
 mod ipc_protocol;
 
 use std::env;
+#[cfg(windows)]
 use std::ffi::{OsStr, OsString};
 use std::fmt::{Display, Write as _};
+#[cfg(windows)]
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+#[cfg(windows)]
+use std::io;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+#[cfg(windows)]
 use std::mem;
+#[cfg(target_os = "linux")]
+use std::os::unix::{net::UnixStream, process::CommandExt};
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
-use std::path::{Component, Path, PathBuf};
+#[cfg(windows)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::process;
+#[cfg(windows)]
 use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ipc_protocol::{pipe_name, pipe_owned_by, CaptureTarget, Codec, Preset, Request, UserSid};
+#[cfg(target_os = "linux")]
+use ipc_protocol::linux::{encode_request, Endpoint};
+#[cfg(windows)]
+use ipc_protocol::windows::{pipe_name, pipe_owned_by, UserSid};
+use ipc_protocol::{CaptureTarget, Codec, Preset, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW};
 
-const USAGE: &str = "\
+const USAGE_COMMANDS: &str = "\
 Usage:
   pxlspool-cli start --max-duration <SECONDS> [TARGET] [OPTIONS]
   pxlspool-cli stop
@@ -33,13 +51,28 @@ Usage:
   pxlspool-cli list windows
 
 Controls the running pxlspool app and prints one JSON object on stdout.
-start and list launch pxlspool.exe from this folder when it is not running.
+";
 
+#[cfg(windows)]
+const USAGE_LAUNCH: &str =
+    "start and list launch pxlspool.exe from this folder when it is not running.\n";
+#[cfg(target_os = "linux")]
+const USAGE_LAUNCH: &str = "start and list launch pxlspool next to the CLI when it is not running.\n";
+
+const USAGE_START: &str = "
   start   Starts recording. --max-duration is required: the recording stops by
           itself after that many seconds. Options that are not given use the
           settings saved in the app; the saved settings are never changed.
-          Without a target it records the primary monitor.
-  stop    Stops recording, waits until the file is saved, and prints saved_path
+";
+
+#[cfg(windows)]
+const USAGE_DEFAULT_TARGET: &str = "          Without a target it records the primary monitor.\n";
+#[cfg(target_os = "linux")]
+const USAGE_DEFAULT_TARGET: &str = "          Without a target it records the primary monitor on native X11.
+          Select an X11 window on XWayland, including WSLg.
+";
+
+const USAGE_OPTIONS: &str = "  stop    Stops recording, waits until the file is saved, and prints saved_path
           and stopped_by_time_limit.
   status  Prints recording, saved_path, error, saved_by_hotkey,
           stopped_by_time_limit, and warning.
@@ -65,22 +98,30 @@ start options (for this recording only):
   --output <FILE>         The exact file to create: .mp4 for h264 and hevc, .mkv
                           for lossless. Missing folders are created, and an
                           existing file is never overwritten. A relative path is
-                          resolved against the current folder. Give a path on a
+                          resolved against the current folder.";
+
+#[cfg(windows)]
+const USAGE_OUTPUT: &str = " Give a path on a
                           Windows drive or share, e.g. C:\\Videos\\demo.mp4. From
                           WSL, convert an absolute Windows-drive path such as
                           `wslpath -w /mnt/c/Users/<you>/Videos/demo.mp4`.
                           h264/hevc must be saved on a local Windows drive: not to
                           a share, \\\\wsl.localhost, or a mapped network drive
-                          (use --codec lossless there).
+                          (use --codec lossless there).\n";
+#[cfg(target_os = "linux")]
+const USAGE_OUTPUT: &str = "\n";
 
+const USAGE_EXIT_CODES: &str = "
 Exit codes: 0 ok, 1 failed or app not reachable, 2 usage error.
 ";
 
 const EXIT_USAGE: i32 = 2;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+#[cfg(windows)]
 const ERROR_PIPE_BUSY: i32 = 231;
 // Keep a server that took the pipe name first from acting with the caller's privileges.
+#[cfg(windows)]
 const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -131,17 +172,23 @@ struct WindowCandidate {
 }
 
 fn main() {
-    let args: Vec<String> = env::args_os()
+    #[cfg(windows)]
+    let args = Ok(env::args_os()
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    let invocation = match parse_args(&args) {
+        .collect::<Vec<_>>());
+    #[cfg(target_os = "linux")]
+    let args = env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().map_err(|_| invalid("Command arguments must be valid UTF-8")))
+        .collect::<Result<Vec<_>, _>>();
+    let invocation = match args.and_then(|args| parse_args(&args)) {
         Ok(invocation) => invocation,
         Err(error) => {
             if let UsageError::Invalid(reason) = error {
                 eprintln!("error: {reason}\n");
             }
-            eprint!("{USAGE}");
+            eprint!("{USAGE_COMMANDS}{USAGE_LAUNCH}{USAGE_START}{USAGE_DEFAULT_TARGET}{USAGE_OPTIONS}{USAGE_OUTPUT}{USAGE_EXIT_CODES}");
             process::exit(EXIT_USAGE);
         }
     };
@@ -298,6 +345,7 @@ fn switch_value<'a>(
 // The app runs in a different working folder, so a relative path is made absolute here before sending.
 fn output_path(value: &str) -> Result<PathBuf, UsageError> {
     let path = Path::new(value);
+    #[cfg(windows)]
     if is_rooted_without_drive(path) {
         return Err(invalid(
             "--output needs a Windows path with a drive or share, such as C:\\Videos\\demo.mp4; \
@@ -313,6 +361,7 @@ fn output_path(value: &str) -> Result<PathBuf, UsageError> {
 
 // /x and \x are rooted paths with neither a drive nor a share name, and Windows reads them as
 // paths rooted on the current drive (such as C:\x). Reject these forms because WSL paths (/home/...) would point elsewhere.
+#[cfg(windows)]
 fn is_rooted_without_drive(path: &Path) -> bool {
     matches!(path.components().next(), Some(Component::RootDir))
 }
@@ -395,13 +444,16 @@ fn send_request(request: &Request) -> Result<Value, String> {
         request,
         Request::Start { .. } | Request::ListMonitors | Request::ListWindows
     );
-    let mut pipe = connect(may_launch)?;
+    let mut stream = connect(may_launch)?;
+    #[cfg(windows)]
     let mut line = serde_json::to_string(request)
         .map_err(|error| format!("Could not create the request: {error}"))?;
+    #[cfg(target_os = "linux")]
+    let mut line = encode_request(request)?;
     line.push('\n');
-    pipe.write_all(line.as_bytes()).map_err(connection_lost)?;
+    stream.write_all(line.as_bytes()).map_err(connection_lost)?;
     let mut response = String::new();
-    BufReader::new(pipe)
+    BufReader::new(stream)
         .read_line(&mut response)
         .map_err(connection_lost)?;
     if !response.ends_with('\n') {
@@ -415,22 +467,78 @@ fn connection_lost(detail: impl Display) -> String {
     format!("Lost the connection to pxlspool. Check the recording status with status: {detail}")
 }
 
+enum ConnectError {
+    Unavailable,
+    Busy,
+    Failed(String),
+}
+
+#[cfg(windows)]
 fn connect(may_launch: bool) -> Result<File, String> {
-    // There is one pipe per user, and its name comes from the SID of the current Windows user.
     let user = UserSid::current()
         .map_err(|error| format!("Could not identify the current Windows user: {error}"))?;
     let name = pipe_name(&user);
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let mut launched = false;
-    loop {
+    connect_before_request(may_launch, || {
         match OpenOptions::new()
             .read(true)
             .write(true)
             .security_qos_flags(SECURITY_IDENTIFICATION)
             .open(&name)
         {
-            Ok(pipe) => return check_owner(pipe, &user),
-            Err(error) if error.kind() == ErrorKind::NotFound => {
+            Ok(pipe) => check_owner(pipe, &user).map_err(ConnectError::Failed),
+            Err(error) if error.kind() == ErrorKind::NotFound => Err(ConnectError::Unavailable),
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => Err(ConnectError::Busy),
+            Err(error) => Err(ConnectError::Failed(format!("Could not connect to pxlspool: {error}"))),
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn connect(may_launch: bool) -> Result<UnixStream, String> {
+    let endpoint = Endpoint::current()
+        .map_err(|error| format!("Could not identify the pxlspool socket: {error}"))?;
+    connect_before_request(may_launch, || {
+        let stream = match endpoint.connect() {
+            Ok(stream) => stream,
+            Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+                return Err(ConnectError::Unavailable);
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return Err(ConnectError::Busy),
+            Err(error) => {
+                return Err(ConnectError::Failed(format!("Could not connect to pxlspool: {error}")));
+            }
+        };
+        match endpoint.peer_is_owner(&stream) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(ConnectError::Failed(
+                    "Did not connect because the pxlspool socket belongs to another user".to_string(),
+                ));
+            }
+            Err(error) => {
+                return Err(ConnectError::Failed(format!(
+                    "Could not verify the owner of the pxlspool socket: {error}"
+                )));
+            }
+        }
+        stream.set_nonblocking(false).map_err(|error| {
+            ConnectError::Failed(format!("Could not configure the pxlspool socket: {error}"))
+        })?;
+        Ok(stream)
+    })
+}
+
+// Retry only before sending a request, so a failure never repeats the operation.
+fn connect_before_request<S>(
+    may_launch: bool,
+    open: impl Fn() -> Result<S, ConnectError>,
+) -> Result<S, String> {
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let mut launched = false;
+    loop {
+        match open() {
+            Ok(stream) => return Ok(stream),
+            Err(ConnectError::Unavailable) => {
                 if !may_launch {
                     return Err("pxlspool is not running".to_string());
                 }
@@ -439,9 +547,8 @@ fn connect(may_launch: bool) -> Result<File, String> {
                     launched = true;
                 }
             }
-            // Busy with another request. Wait until it is free.
-            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {}
-            Err(error) => return Err(format!("Could not connect to pxlspool: {error}")),
+            Err(ConnectError::Busy) => {}
+            Err(ConnectError::Failed(error)) => return Err(error),
         }
         if Instant::now() >= deadline {
             return Err(if launched {
@@ -456,6 +563,7 @@ fn connect(may_launch: bool) -> Result<File, String> {
 }
 
 // Requests are never sent to a pipe of another user who created the name first.
+#[cfg(windows)]
 fn check_owner(pipe: File, user: &UserSid) -> Result<File, String> {
     match pipe_owned_by(&pipe, user) {
         Ok(true) => Ok(pipe),
@@ -468,6 +576,7 @@ fn check_owner(pipe: File, user: &UserSid) -> Result<File, String> {
     }
 }
 
+#[cfg(windows)]
 fn launch_app() -> Result<(), String> {
     let executable = env::current_exe()
         .map_err(|error| format!("Could not determine the location of pxlspool.exe: {error}"))?;
@@ -514,6 +623,7 @@ fn launch_app() -> Result<(), String> {
 }
 
 // With --background, the app opens minimized so that it does not take focus.
+#[cfg(windows)]
 fn launch_command_line(app: &Path) -> OsString {
     let mut command_line = OsString::from("\"");
     command_line.push(app);
@@ -521,8 +631,32 @@ fn launch_command_line(app: &Path) -> OsString {
     command_line
 }
 
+#[cfg(windows)]
 fn wide_nul(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain([0]).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn launch_app() -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    let executable = env::current_exe()
+        .map_err(|error| format!("Could not determine the location of pxlspool: {error}"))?;
+    let Some(directory) = executable.parent() else {
+        return Err("Could not determine the location of pxlspool".to_string());
+    };
+    let app = directory.join("pxlspool");
+    // The GUI must not hold the caller's standard streams open or share the CLI's process group.
+    Command::new(&app)
+        .arg("--background")
+        .current_dir(directory)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("Could not launch {}: {error}", app.display()))?;
+    Ok(())
 }
 
 // So that a shell with any code page gets back the same string, non-ASCII characters become \uXXXX
@@ -614,6 +748,10 @@ mod tests {
 
     #[test]
     fn start_options_map_to_overrides_output_and_window_filters() {
+        #[cfg(windows)]
+        let (mp4, mkv) = (r"C:\Rec\nested\demo.mp4", r"\\server\share\demo.mkv");
+        #[cfg(target_os = "linux")]
+        let (mp4, mkv) = ("/tmp/Rec/nested/demo.mp4", "/tmp/録画/demo.mkv");
         let cases: [(&[&str], Invocation); 5] = [
             (
                 &[
@@ -631,7 +769,7 @@ mod tests {
                     "--cursor",
                     "on",
                     "--output",
-                    r"C:\Rec\nested\demo.mp4",
+                    mp4,
                     "--monitor",
                     "1",
                 ],
@@ -643,7 +781,7 @@ mod tests {
                     fps: Some(30),
                     with_audio: Some(false),
                     with_cursor: Some(true),
-                    output: Some(PathBuf::from(r"C:\Rec\nested\demo.mp4")),
+                    output: Some(PathBuf::from(mp4)),
                 }),
             ),
             (
@@ -662,7 +800,7 @@ mod tests {
                     "--cursor",
                     "off",
                     "--output",
-                    r"\\server\share\demo.mkv",
+                    mkv,
                 ],
                 Invocation::Send(Request::Start {
                     target: None,
@@ -672,7 +810,7 @@ mod tests {
                     fps: Some(60),
                     with_audio: Some(true),
                     with_cursor: Some(false),
-                    output: Some(PathBuf::from(r"\\server\share\demo.mkv")),
+                    output: Some(PathBuf::from(mkv)),
                 }),
             ),
             (
@@ -732,7 +870,7 @@ mod tests {
 
     #[test]
     fn invalid_usage_is_rejected_before_any_request() {
-        let cases: [&[&str]; 30] = [
+        let cases: &[&[&str]] = &[
             &[],
             &["--help"],
             &["start"],
@@ -756,7 +894,9 @@ mod tests {
             &["start", "--max-duration", "5", "--codec", "h264", "--codec", "hevc"],
             &["start", "--max-duration", "5", "--window-title", "x", "--monitor", "1"],
             &["start", "--max-duration", "5", "--window", "42", "--process", "notepad"],
+            #[cfg(windows)]
             &["start", "--max-duration", "5", "--output", "/tmp/x.mp4"],
+            #[cfg(windows)]
             &["start", "--max-duration", "5", "--output", r"\x.mp4"],
             &["record"],
             &["stop", "now"],
@@ -770,6 +910,7 @@ mod tests {
         assert_eq!(parse_args::<&str>(&[]), Err(UsageError::Help));
     }
 
+    #[cfg(windows)]
     #[test]
     fn output_paths_without_a_drive_or_share_are_rejected() {
         for path in ["/x", r"\x", "/home/user/demo.mp4"] {
@@ -778,6 +919,21 @@ mod tests {
         for path in [r"C:\x", r"\\server\share\x", "C:x", "demo.mp4"] {
             assert!(!is_rooted_without_drive(Path::new(path)), "{path}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn output_paths_resolve_against_the_callers_directory() {
+        let cwd = env::current_dir().unwrap();
+        assert_eq!(
+            output_path("recordings/録画 demo.mkv").unwrap(),
+            cwd.join("recordings/録画 demo.mkv"),
+        );
+        assert_eq!(
+            output_path("/tmp/recordings/録画 demo.mkv").unwrap(),
+            Path::new("/tmp/recordings/録画 demo.mkv"),
+        );
+        assert!(output_path("").is_err());
     }
 
     fn window(hwnd: usize, title: &str, process: Option<&str>) -> WindowCandidate {
@@ -876,6 +1032,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&output).unwrap(), response);
     }
 
+    #[cfg(windows)]
     #[test]
     fn launch_command_line_quotes_the_app_path_and_asks_for_a_background_start() {
         let app = Path::new("C:\\Program Files\\pxlspool\\pxlspool.exe");

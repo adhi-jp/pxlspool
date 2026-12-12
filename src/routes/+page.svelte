@@ -61,6 +61,8 @@
   let monitors = $state<MonitorInfo[]>([]);
   let windows = $state<WindowInfo[]>([]);
   let captureMode = $state<CaptureMode>("monitor");
+  const linux = typeof navigator !== "undefined" && navigator.platform.startsWith("Linux");
+  let windowOnly = $state(false);
   let selectedMonitorIndex = $state<number | undefined>(undefined);
   let selectedWindowHwnd = $state<number | undefined>(undefined);
   let selectedRegion = $state<Region | null>(null);
@@ -244,7 +246,8 @@
     const fallback = wasRegionMode ? lastNonRegionHotkeyTarget ?? null : undefined;
     wasRegionMode = inRegionMode;
     if (target && target.kind !== "region") lastNonRegionHotkeyTarget = target;
-    const next = target ?? (inRegionMode ? null : fallback);
+    // On Linux a missing window must never leave a desktop recording shortcut active.
+    const next = target ?? (inRegionMode || linux ? null : fallback);
     if (next === undefined) return;
     void invoke("set_hotkey_target", { target: next }).catch((error) => {
       errorMessage = formatError(error);
@@ -328,6 +331,11 @@
     try {
       monitors = await invoke<MonitorInfo[]>("list_monitors");
       selectedMonitorIndex = monitors[0]?.index;
+      // Linux returns an empty list when only X11 windows can be recorded.
+      if (monitors.length === 0 && linux) {
+        windowOnly = true;
+        captureMode = "window";
+      }
       await loadWindows();
     } catch (error) {
       errorMessage = formatError(error);
@@ -826,47 +834,49 @@
       <div class="main-view">
         <fieldset class="target" disabled={busy || recording || selectingRegion}>
           <legend class="target-label">{messages.recordingTarget}</legend>
-          <div class="segmented">
-            <label class="segment">
-              <input
-                class="visually-hidden"
-                type="radio"
-                name="capture-mode"
-                value="monitor"
-                bind:group={captureMode}
-              />
-              <span class="segment-face">
-                <Icon name="desktop" />
-                {messages.monitor}
-              </span>
-            </label>
-            <label class="segment">
-              <input
-                class="visually-hidden"
-                type="radio"
-                name="capture-mode"
-                value="window"
-                bind:group={captureMode}
-              />
-              <span class="segment-face">
-                <Icon name="window" />
-                {messages.window}
-              </span>
-            </label>
-            <label class="segment">
-              <input
-                class="visually-hidden"
-                type="radio"
-                name="capture-mode"
-                value="region"
-                bind:group={captureMode}
-              />
-              <span class="segment-face">
-                <Icon name="region" />
-                {messages.region}
-              </span>
-            </label>
-          </div>
+          {#if !windowOnly}
+            <div class="segmented">
+              <label class="segment">
+                <input
+                  class="visually-hidden"
+                  type="radio"
+                  name="capture-mode"
+                  value="monitor"
+                  bind:group={captureMode}
+                />
+                <span class="segment-face">
+                  <Icon name="desktop" />
+                  {messages.monitor}
+                </span>
+              </label>
+              <label class="segment">
+                <input
+                  class="visually-hidden"
+                  type="radio"
+                  name="capture-mode"
+                  value="window"
+                  bind:group={captureMode}
+                />
+                <span class="segment-face">
+                  <Icon name="window" />
+                  {messages.window}
+                </span>
+              </label>
+              <label class="segment">
+                <input
+                  class="visually-hidden"
+                  type="radio"
+                  name="capture-mode"
+                  value="region"
+                  bind:group={captureMode}
+                />
+                <span class="segment-face">
+                  <Icon name="region" />
+                  {messages.region}
+                </span>
+              </label>
+            </div>
+          {/if}
 
           {#if captureMode !== "window"}
             <div class="field">
@@ -948,6 +958,11 @@
                   <Icon name="refresh" />
                 </button>
               </div>
+              {#if windowOnly && initialized}
+                <p class="target-hint" role="status">
+                  {windows.length === 0 ? messages.noX11WindowsHint : messages.x11WindowsOnly}
+                </p>
+              {/if}
             </div>
           {/if}
         </fieldset>
@@ -1359,14 +1374,18 @@
     line-height: 20px;
   }
 
-  .region-summary {
+  .region-summary,
+  .target-hint {
     min-width: 0;
     padding-inline: 2px;
     color: var(--text-muted);
     font-size: 12px;
-    font-variant-numeric: tabular-nums;
     line-height: 18px;
     overflow-wrap: anywhere;
+  }
+
+  .region-summary {
+    font-variant-numeric: tabular-nums;
   }
 
   .segmented {
@@ -2055,7 +2074,8 @@
       gap: 3px;
     }
 
-    .region-summary {
+    .region-summary,
+    .target-hint {
       line-height: 16px;
     }
 

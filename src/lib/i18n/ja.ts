@@ -18,6 +18,8 @@ export const ja: Messages = {
   windowToRecord: "録画するウィンドウ",
   noMonitors: "モニターが見つかりません",
   noWindows: "ウィンドウが見つかりません",
+  x11WindowsOnly: "このセッションでは X11 ウィンドウを録画できます。",
+  noX11WindowsHint: "X11 アプリを開いてから、ウィンドウ一覧を更新してください。",
   refreshWindows: "ウィンドウ一覧を更新",
   selectTarget: {
     monitor: "録画するモニターを選択してください",

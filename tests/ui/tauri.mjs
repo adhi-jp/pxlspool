@@ -11,6 +11,7 @@ export const idle = {
 // calls keeps command names; invocations also keeps each call's arguments.
 export const mock = {
   calls: [], invocations: [], handlers: new Map(), settings: { ...defaults }, status: { ...idle },
+  platform: "Win32",
 };
 export function reset() {
   mock.calls.length = 0;
@@ -18,6 +19,7 @@ export function reset() {
   mock.handlers.clear();
   mock.settings = { ...defaults };
   mock.status = { ...idle };
+  mock.platform = "Win32";
 }
 export async function invoke(command, args) {
   mock.calls.push(command);
