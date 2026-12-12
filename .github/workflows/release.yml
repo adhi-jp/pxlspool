@@ -205,7 +205,7 @@ jobs:
           LINUX_HASH: ${{ needs.linux.outputs.hash }}
         run: |
           set -euo pipefail
-          windows=(ffmpeg-source.zip "pxlspool_${VERSION}_x64-setup.exe" "pxlspool_${VERSION}_x64_en-US.msi")
+          windows=(ffmpeg-source.zip "pxlspool_${VERSION}_windows_x64.exe" "pxlspool_${VERSION}_windows_x64.msi")
           linux="pxlspool_${VERSION}_linux_x64.tar.gz"
           printf '%s  windows/SHA256SUMS\n%s  linux/%s\n' "$WINDOWS_SUMS_HASH" "$LINUX_HASH" "$linux" | sha256sum --check --strict
           (cd windows && sha256sum "${windows[@]}" | sort | cmp <(sort SHA256SUMS) -)
@@ -247,7 +247,7 @@ jobs:
           set -euo pipefail
           tag=$GITHUB_REF_NAME
           version=${tag#v}
-          files=(ffmpeg-source.zip "pxlspool_${version}_x64-setup.exe" "pxlspool_${version}_x64_en-US.msi" "pxlspool_${version}_linux_x64.tar.gz")
+          files=(ffmpeg-source.zip "pxlspool_${version}_windows_x64.exe" "pxlspool_${version}_windows_x64.msi" "pxlspool_${version}_linux_x64.tar.gz")
           printf '%s\n' "${files[@]}" SHA256SUMS | sort | cmp <(find . -mindepth 1 -printf '%P\n' | sort) -
           printf '%s  SHA256SUMS\n' "$SUMS_HASH" | sha256sum --check --strict
           sha256sum "${files[@]}" | sort | cmp <(sort SHA256SUMS) -

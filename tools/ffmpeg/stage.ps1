@@ -6,6 +6,13 @@ $msi = @(Get-ChildItem -LiteralPath "$release/bundle/msi" -File -Filter '*.msi')
 $nsis = @(Get-ChildItem -LiteralPath "$release/bundle/nsis" -File -Filter '*.exe')
 if ($msi.Count -ne 1 -or $nsis.Count -ne 1) { throw 'Expected one MSI and one NSIS installer.' }
 
+# Check Tauri's original names before assigning the public download names.
+$version = (Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json).version
+if ($msi[0].Name -cne "pxlspool_${version}_x64_en-US.msi" -or
+    $nsis[0].Name -cne "pxlspool_${version}_x64-setup.exe") {
+    throw "Unexpected Tauri installer names for pxlspool $version on Windows x64."
+}
+
 $work = Join-Path $env:RUNNER_TEMP 'inspect-ffmpeg'
 New-Item -ItemType Directory -Path $work | Out-Null
 function Expand-Payload($archive, $destination) {
@@ -77,7 +84,10 @@ foreach ($installer in ($msi + $nsis)) {
 
 $output = Join-Path $env:RUNNER_TEMP 'release-prep'
 New-Item -ItemType Directory -Path $output | Out-Null
-Copy-Item -LiteralPath $msi[0].FullName, $nsis[0].FullName, "$binaries/ffmpeg-source.zip" -Destination $output
+$base = "pxlspool_${version}_windows_x64"
+Copy-Item -LiteralPath $msi[0].FullName -Destination "$output/$base.msi"
+Copy-Item -LiteralPath $nsis[0].FullName -Destination "$output/$base.exe"
+Copy-Item -LiteralPath "$binaries/ffmpeg-source.zip" -Destination $output
 $checksums = Get-ChildItem -LiteralPath $output -File | ForEach-Object {
     (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant() + '  ' + $_.Name
 }
