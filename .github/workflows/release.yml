@@ -1,19 +1,58 @@
-name: Prepare Windows release
+name: Build and release Windows
 
 on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  validate:
+    if: >-
+      !github.event.deleted &&
+      (github.ref == 'refs/heads/main' ||
+       (github.event_name == 'push' && github.ref_type == 'tag' &&
+        github.event.created && !github.event.forced))
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check release commit
+        if: github.ref_type == 'tag'
+        run: git merge-base --is-ancestor HEAD refs/remotes/origin/main
+      - name: Check application versions and tag
+        shell: python3 {0}
+        run: |
+          import json, os, re, tomllib
+          from pathlib import Path
+
+          app = json.loads(Path("package.json").read_text())
+          tauri = json.loads(Path("src-tauri/tauri.conf.json").read_text())
+          crate = tomllib.loads(Path("src-tauri/Cargo.toml").read_text())["package"]
+          lock = tomllib.loads(Path("src-tauri/Cargo.lock").read_text())["package"]
+          version = app["version"]
+          if (tauri["version"] != version or crate["version"] != version or
+              [p["version"] for p in lock if p["name"] == crate["name"]] != [version]):
+              raise SystemExit("Version mismatch in package.json, tauri.conf.json, Cargo.toml or Cargo.lock")
+          if os.environ["GITHUB_REF_TYPE"] == "tag":
+              tag = os.environ["GITHUB_REF_NAME"]
+              if not re.fullmatch(r"v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}", tag) or tag != "v" + version:
+                  raise SystemExit(f"Expected a stable release tag matching v{version}")
+
   ffmpeg:
-    if: github.ref == 'refs/heads/main'
+    needs: validate
     uses: ./.github/workflows/build-ffmpeg.yml
 
   prepare:
     needs: ffmpeg
     runs-on: windows-2025
+    outputs:
+      sums-hash: ${{ steps.stage.outputs.sums-hash }}
     env:
       RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
     steps:
@@ -41,6 +80,9 @@ jobs:
         run: pnpm.cmd install --frozen-lockfile
       - name: Check frontend
         run: pnpm.cmd check
+      - name: Test UI in headless Edge
+        timeout-minutes: 5
+        run: pnpm.cmd test:ui
       - name: Check and test Rust
         working-directory: src-tauri
         run: |
@@ -53,9 +95,58 @@ jobs:
       - name: Build MSI and NSIS installers
         run: pnpm.cmd tauri build --target x86_64-pc-windows-msvc
       - name: Verify and stage release files
-        run: ./tools/ffmpeg/stage.ps1
+        id: stage
+        run: |
+          ./tools/ffmpeg/stage.ps1
+          $hash = (Get-FileHash -LiteralPath "$env:RUNNER_TEMP/release-prep/SHA256SUMS").Hash.ToLowerInvariant()
+          "sums-hash=$hash" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-prep
           path: ${{ runner.temp }}/release-prep/
           if-no-files-found: error
+
+  publish:
+    needs: prepare
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      github.event.created && !github.event.forced && !github.event.deleted
+    runs-on: ubuntu-24.04
+    concurrency: release-${{ github.ref }}
+    permissions:
+      contents: write
+    steps:
+      # Do not check out or execute project code with the release token.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-prep
+          path: release-prep
+      - name: Publish the verified installers and corresponding source
+        working-directory: release-prep
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          SUMS_HASH: ${{ needs.prepare.outputs.sums-hash }}
+        run: |
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          version=${tag#v}
+          files=(ffmpeg-source.zip "pxlspool_${version}_x64-setup.exe" "pxlspool_${version}_x64_en-US.msi")
+          printf '%s  SHA256SUMS\n' "$SUMS_HASH" | sha256sum --check --strict
+          sha256sum "${files[@]}" | sort | cmp <(sort SHA256SUMS) -
+
+          # The list also includes drafts left by interrupted uploads.
+          releases=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$tag" <<< "$releases"; then
+            echo "A release or draft already exists for $tag. Inspect it before retrying." >&2
+            exit 1
+          fi
+          current=$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)
+          if [[ $current != "$GITHUB_SHA" ]]; then
+            echo "Tag $tag no longer points to the tested commit." >&2
+            exit 1
+          fi
+          gh release create "$tag" --verify-tag --generate-notes --title "pxlspool $tag" \
+            --notes 'Choose the Windows x64 setup EXE or MSI. The matching FFmpeg source and build instructions are in **ffmpeg-source.zip**. Verify downloads with **SHA256SUMS**.' \
+            "${files[@]}" SHA256SUMS

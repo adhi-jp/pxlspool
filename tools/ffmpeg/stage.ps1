@@ -23,20 +23,54 @@ if ((Get-Content tools/ffmpeg/versions.env) -notcontains "FFMPEG_SHA256=$sourceH
     throw 'Source archive does not contain the pinned FFmpeg tarball.'
 }
 
-$notices = @("$binaries/ffmpeg-notices.txt", 'src-tauri/licenses/ffmpeg/NOTICE.txt',
-             'src-tauri/licenses/ffmpeg/COPYING.GPLv3', 'src-tauri/licenses/ffmpeg/COPYING.LGPLv3')
+# Tauri changes exactly three bytes in the GUI for each installer and
+# restores UNK in the build directory. Compare against that same patch.
+$gui = [IO.File]::ReadAllBytes("$release/pxlspool.exe")
+$prefix = '__TAURI_BUNDLE_TYPE_VAR_'
+$offset = [Text.Encoding]::ASCII.GetString($gui).IndexOf($prefix + 'UNK', [StringComparison]::Ordinal)
+if ($offset -lt 0) { throw 'Missing Tauri bundle type marker in pxlspool.exe.' }
+
+$application = 'src-tauri/licenses/application'
+$expectedFiles = @(
+    "$release/pxlspool-cli.exe"
+    "$application/Dependencies.txt"
+    "$application/Rust.html"
+    "$application/SOURCES.txt"
+    "$application/WebView2-LICENSE.txt"
+    "$application/WebView2-NOTICE.txt"
+    "$application/NSIS.txt"
+    "$application/WiX.txt"
+    "$binaries/ffmpeg-notices.txt"
+    'src-tauri/licenses/ffmpeg/NOTICE.txt'
+    'src-tauri/licenses/ffmpeg/COPYING.GPLv3'
+    'src-tauri/licenses/ffmpeg/COPYING.LGPLv3'
+    'LICENSE'
+    'src-tauri/vendor/windows-capture/LICENCE'
+    'src/lib/LICENSE-fluentui-system-icons.txt'
+)
+$expectedHashes = Get-FileHash -LiteralPath $expectedFiles
 foreach ($installer in ($msi + $nsis)) {
     $dir = Join-Path $work $installer.BaseName
     Expand-Payload $installer.FullName $dir
     # WiX cabinets use file IDs instead of the installed filenames.
-    $name = if ($installer.Extension -eq '.msi') { 'Bin_ffmpeg.exe' } else { 'ffmpeg.exe' }
+    $isMsi = $installer.Extension -eq '.msi'
+    $name = if ($isMsi) { 'Bin_ffmpeg.exe' } else { 'ffmpeg.exe' }
     if ((Get-FileHash -LiteralPath "$dir/$name").Hash -ne $hash) {
         throw "Wrong FFmpeg in $installer"
     }
-    $found = (Get-ChildItem -LiteralPath $dir -File -Recurse | Get-FileHash).Hash
-    foreach ($notice in $notices) {
-        if ($found -notcontains (Get-FileHash -LiteralPath $notice).Hash) {
-            throw "Missing or outdated $notice in $installer"
+    $type = if ($isMsi) { 'MSI' } else { 'NSS' }
+    $guiName = if ($isMsi) { 'Path' } else { 'pxlspool.exe' }
+    [Text.Encoding]::ASCII.GetBytes($type).CopyTo($gui, $offset + $prefix.Length)
+    $stream = [IO.MemoryStream]::new($gui)
+    try { $guiHash = (Get-FileHash -InputStream $stream).Hash }
+    finally { $stream.Dispose() }
+    if ((Get-FileHash -LiteralPath "$dir/$guiName").Hash -ne $guiHash) {
+        throw "Wrong pxlspool.exe in $installer"
+    }
+    $payloadHashes = (Get-ChildItem -LiteralPath $dir -File -Recurse | Get-FileHash).Hash
+    foreach ($expected in $expectedHashes) {
+        if ($payloadHashes -notcontains $expected.Hash) {
+            throw "Missing or outdated $($expected.Path) in $installer"
         }
     }
 }
@@ -47,4 +81,4 @@ Copy-Item -LiteralPath $msi[0].FullName, $nsis[0].FullName, "$binaries/ffmpeg-so
 $checksums = Get-ChildItem -LiteralPath $output -File | ForEach-Object {
     (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant() + '  ' + $_.Name
 }
-Set-Content -LiteralPath "$output/SHA256SUMS" -Value $checksums -Encoding ascii
+[IO.File]::WriteAllText("$output/SHA256SUMS", ($checksums -join "`n") + "`n", [Text.Encoding]::ASCII)

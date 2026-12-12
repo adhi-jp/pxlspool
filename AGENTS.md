@@ -123,7 +123,8 @@ rsync -a --chmod=F644 /mnt/c/Development/tools/pxlspool/src-tauri/Cargo.lock ./s
 
 Tauri needs the Windows x64 FFmpeg sidecar and its notices even for
 `cargo check`. Get the `ffmpeg-windows-x64` artifact from a trusted,
-successful **Build Windows FFmpeg** run on `main`. Extract its contents
+successful **Build and release Windows** run on `main`, or run
+**Build Windows FFmpeg** manually for just the sidecar. Extract its contents
 directly into `src-tauri/binaries/` in WSL. Before the first workflow run,
 use the [local build instructions](tools/ffmpeg/README.md).
 

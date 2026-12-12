@@ -10,9 +10,10 @@ decoding for H.264 and HEVC. Windows handles MP4 encoding.
 ## Get the sidecar
 
 For normal development, use the [prebuilt artifact](../../AGENTS.md#sidecar-binaries).
-**Build Windows FFmpeg** runs on changes to the recipe, workflow or licenses
-on `main`. You can also run it manually. Use artifacts from successful runs
-you trust. The manifest detects mismatches and assumes a trusted producer.
+**Build and release Windows** calls **Build Windows FFmpeg** on pushes to
+`main` and on release tags. You can also run the sidecar workflow manually.
+Use artifacts from successful runs you trust. The manifest detects
+mismatches and assumes a trusted producer.
 
 To build from the repository root with Docker BuildKit on Linux x64, run
 the following command. The output replaces any previous sidecar in the
@@ -42,10 +43,10 @@ notices and source ZIP. The second tests the recording and finalization
 commands with synthetic pixels and samples. It compares RGB bytes, frame
 timestamps and decoded PCM.
 
-[Prepare Windows release](../../.github/workflows/release.yml) builds and
+[Build and release Windows](../../.github/workflows/release.yml) builds and
 tests the sidecar in the same run as the installers. It checks both payloads
-with 7-Zip. Follow the [distribution instructions](../../README.md#distribution-notes)
-to offer the matching source ZIP with the installers.
+with 7-Zip. A [new stable tag](../../README.md#automated-windows-releases)
+publishes both installers with their matching source ZIP and checksums.
 
 ## Rebuild from ffmpeg-source.zip
 

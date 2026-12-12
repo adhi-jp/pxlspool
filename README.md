@@ -376,10 +376,34 @@ The [Windows build](AGENTS.md#canonical-builddev-commands-run-from-wsl)
 generates the application notices. See [SOURCES.txt](src-tauri/licenses/application/SOURCES.txt)
 for their scope and the source of the unmodified MPL 2.0 component.
 
-Run **Prepare Windows release** manually on `main` to build and test the
-[FFmpeg sidecar](tools/ffmpeg/README.md) and produce both installers.
-The workflow checks their contents and saves a `release-prep` artifact.
-It does not publish a release.
+### Automated Windows releases
+
+[Build and release Windows](.github/workflows/release.yml) runs on every
+push to `main`. You can also run it manually on `main`. Both paths build
+and test the [FFmpeg sidecar](tools/ffmpeg/README.md) and the app, check
+both installers and save a `release-prep` artifact without publishing.
+
+**Pushing a new stable tag such as `v0.1.0` publishes a GitHub Release
+automatically after all checks pass.** Restrict who can create `v*` tags
+and block tag updates and deletions in the repository rulesets. Only
+the publish job requests `contents: write`.
+
+1. Match the version in `package.json`, `src-tauri/tauri.conf.json`,
+   `src-tauri/Cargo.toml` and the pxlspool entry in `src-tauri/Cargo.lock`.
+2. Push to `main` and check the build and installers for that commit.
+3. When ready to publish, tag that commit and push just the new tag.
+   For example, use `git tag -a v0.1.0 <commit> -m "pxlspool 0.1.0"`
+   followed by `git push origin refs/tags/v0.1.0`.
+
+The tag must be `vMAJOR.MINOR.PATCH` and point to a commit on `main`'s
+history. The tag run rebuilds and verifies the MSI, NSIS installer,
+`ffmpeg-source.zip` and `SHA256SUMS` together. It generates release notes
+and uploads all four files. The workflow stops if a draft or release
+already exists for the tag. If a failed upload left an incomplete draft,
+review and discard that draft before retrying the failed job. Use a new
+version for corrections to an already published release.
+
+### Redistributing binaries
 
 When distributing either installer or a portable copy, offer the matching
 **ffmpeg-source.zip** alongside the download at no extra charge. Keep the

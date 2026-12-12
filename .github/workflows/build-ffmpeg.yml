@@ -1,13 +1,6 @@
 name: Build Windows FFmpeg
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - tools/ffmpeg/**
-      - src-tauri/licenses/ffmpeg/**
-      - LICENSE
-      - .github/workflows/build-ffmpeg.yml
   workflow_dispatch:
   workflow_call:
 
