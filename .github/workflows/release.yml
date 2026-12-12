@@ -142,7 +142,7 @@ jobs:
             echo "A release or draft already exists for $tag. Inspect it before retrying." >&2
             exit 1
           fi
-          current=$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)
+          current=$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)
           if [[ $current != "$GITHUB_SHA" ]]; then
             echo "Tag $tag no longer points to the tested commit." >&2
             exit 1
