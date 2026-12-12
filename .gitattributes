@@ -2,6 +2,11 @@
 # both WSL and Windows toolchains)
 * text=auto
 
+# The sidecar manifest covers identical input bytes on Linux and Windows.
+/LICENSE text eol=lf
+/src-tauri/licenses/ffmpeg/* text eol=lf
+/tools/ffmpeg/* text eol=lf
+
 # Binary assets
 *.png binary
 *.ico binary

@@ -1,0 +1,61 @@
+name: Prepare Windows release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ffmpeg:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/build-ffmpeg.yml
+
+  prepare:
+    needs: ffmpeg
+    runs-on: windows-2025
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ffmpeg-windows-x64
+          path: src-tauri/binaries
+      - name: Verify FFmpeg artifact
+        run: node tools/ffmpeg/verify.mjs
+      - name: Install Windows toolchain and pnpm
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy --component rust-docs
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
+          npm.cmd install --global pnpm@12.23.0
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm installation failed.' }
+          "CARGO_TARGET_DIR=$env:RUNNER_TEMP\pxlspool-target" >> $env:GITHUB_ENV
+          "CARGO_ENCODED_RUSTFLAGS=--remap-path-prefix=$env:USERPROFILE=." >> $env:GITHUB_ENV
+      - name: Install frontend dependencies
+        run: pnpm.cmd install --frozen-lockfile
+      - name: Check frontend
+        run: pnpm.cmd check
+      - name: Check and test Rust
+        working-directory: src-tauri
+        run: |
+          cargo check --locked
+          if ($LASTEXITCODE -ne 0) { throw 'cargo check failed.' }
+          cargo clippy --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'cargo clippy failed.' }
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { throw 'cargo test failed.' }
+      - name: Build MSI and NSIS installers
+        run: pnpm.cmd tauri build --target x86_64-pc-windows-msvc
+      - name: Verify and stage release files
+        run: ./tools/ffmpeg/stage.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-prep
+          path: ${{ runner.temp }}/release-prep/
+          if-no-files-found: error

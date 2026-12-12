@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import "../tools/ffmpeg/verify.mjs";
 
 const output = "src-tauri/licenses/application";
 const extras = "src-tauri/licenses/supplements";

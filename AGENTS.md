@@ -1,8 +1,9 @@
 # pxlspool — development notes
 
 pxlspool is a Windows screen/app recorder (TAURI® 2 + SvelteKit + Rust).
-Keep the checkout on the WSL file system. All
-builds and the app itself run on **Windows** through WSL interop. Do not use
+Keep the checkout on the WSL file system. The app
+and its builds run on **Windows** through WSL interop. Only the FFmpeg
+sidecar is cross-compiled on Linux. Do not use
 Linux cargo/node for this project.
 
 ## Canonical build/dev commands (run from WSL)
@@ -80,7 +81,8 @@ checks locked Windows x64 crates and browser modules and generates
 Inspect the generated files when changing dependencies, features or targets.
 Check [SOURCES.txt](src-tauri/licenses/application/SOURCES.txt) and refresh
 the SDK, installer and supplemental texts when upgrading the tools.
-Build success does not clear the FFmpeg redistribution checks.
+The same step verifies the FFmpeg binary, corresponding source archive,
+notices and build inputs against the sidecar manifest.
 
 The command assumes the default Cargo home and sets one Rust flag to keep
 the Windows profile path out of Rust source locations. If you use a custom
@@ -119,24 +121,23 @@ rsync -a --chmod=F644 /mnt/c/Development/tools/pxlspool/src-tauri/Cargo.lock ./s
 
 ## Sidecar binaries
 
-`src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe` is required to
-build at all (`bundle.externalBin` in `tauri.conf.json` makes `tauri-build`
-fail in `cargo check`/`clippy`/`build` when it is missing), not only for
-lossless recording, and is not committed (~130 MB). For the reviewed build:
+Tauri needs the Windows x64 FFmpeg sidecar and its notices even for
+`cargo check`. Get the `ffmpeg-windows-x64` artifact from a trusted,
+successful **Build Windows FFmpeg** run on `main`. Extract its contents
+directly into `src-tauri/binaries/` in WSL. Before the first workflow run,
+use the [local build instructions](tools/ffmpeg/README.md).
 
-1. Download the Windows x64 LGPL archive named in
-   [NOTICE.txt](src-tauri/licenses/ffmpeg/NOTICE.txt) from the dated release
-   linked there. The release's source archives contain build recipes.
-2. Compare the archive's SHA-256 with the notice. Extract `bin/ffmpeg.exe`
-   and place it in the WSL checkout at the path above, creating
-   `src-tauri/binaries/` if needed.
-3. Run `sha256sum src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe`.
-   Compare it with the **executable** hash in the notice before syncing.
+Check the artifact against your checkout before syncing the mirror.
 
-If that archive is unavailable or you change builds, use a Windows x64 LGPL
-build of FFmpeg 9.1. Follow the replacement checks in the notice, including
-`-L`, `-encoders` (Ut Video and FLAC), and updated provenance. See the
-[distribution notes](README.md#distribution-notes) before sharing binaries.
+```sh
+sha256sum -c src-tauri/binaries/ffmpeg.sha256
+```
+
+Keep the complete artifact there, including `ffmpeg-source.zip`. Reuse it
+while the checksums match. The Tauri release build rejects missing or
+mismatched inputs. Run `node tools/ffmpeg/test.mjs` in the Windows mirror
+to exercise the sidecar directly. See the [distribution notes](README.md#distribution-notes)
+before sharing installers.
 
 ## Vendored dependency: windows-capture
 

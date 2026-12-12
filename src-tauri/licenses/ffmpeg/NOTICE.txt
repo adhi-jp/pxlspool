@@ -1,53 +1,77 @@
-FFmpeg bundled executable
+FFmpeg for pxlspool (Windows x64)
 
-pxlspool includes ffmpeg.exe for lossless recording and finalization.
+pxlspool uses a separate ffmpeg.exe for lossless recording and audio
+finalization. It is built from unmodified FFmpeg 9.1 sources under the GNU
+Lesser General Public License version 3 or later. See COPYING.LGPLv3 and
+COPYING.GPLv3 in this directory. FFmpeg is provided without warranty.
 
-Executable inspected on 2026-12-10:
-  Version: n9.1-16-gc287508b84-20261209
-  SHA-256: c1ad3cc8faef2eb7da7397cb12c6e3e3c84d13461f894a135be62a586dd0d2d6
-  Compiler reported by executable: gcc 16.2.0
-  Observed configuration includes --enable-version3, --disable-libx264 and
-  --disable-libx265; no --enable-gpl or --enable-nonfree flag was reported.
-  `ffmpeg -L` reports the GNU Lesser General Public License version 3.
+Upstream source revision:
+https://github.com/FFmpeg/FFmpeg/commit/c287508b845ffd0a8d1c9a7de4a7b5aeaba9f4d9
+SHA-256 of the source archive:
+79e19e4e8d504d52c1380f85ee1fe712984c4a5c8e2bd2116da6eb188fb2fa7e
 
-COPYING.LGPLv3 contains the GNU Lesser General Public License version 3.
-COPYING.GPLv3 contains the GNU General Public License version 3, incorporated
-by LGPLv3. Both files are byte-for-byte identical to the upstream FFmpeg
-revision identified by this executable's version string (release/9.1 branch):
-  c287508b845ffd0a8d1c9a7de4a7b5aeaba9f4d9
-  https://github.com/FFmpeg/FFmpeg/commit/c287508b845ffd0a8d1c9a7de4a7b5aeaba9f4d9
-  https://github.com/FFmpeg/FFmpeg/tree/c287508b845ffd0a8d1c9a7de4a7b5aeaba9f4d9
+Download ffmpeg-source.zip next to the installer on the same release page.
+It includes the original source archive, the build scripts and the build
+configuration. See ffmpeg-notices.txt for additional notices from FFmpeg
+and the MinGW-w64 and GCC runtime packages.
 
-Upstream license files:
-  https://raw.githubusercontent.com/FFmpeg/FFmpeg/c287508b845ffd0a8d1c9a7de4a7b5aeaba9f4d9/COPYING.LGPLv3
-  https://raw.githubusercontent.com/FFmpeg/FFmpeg/c287508b845ffd0a8d1c9a7de4a7b5aeaba9f4d9/COPYING.GPLv3
+Third-party notices for code credited in the FFmpeg sources
 
-Build origin (FFmpeg-Builds, formerly BtbN/FFmpeg-Builds):
-  Release: autobuild-2026-12-09-12-43
-  https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-09-12-43
-  Archive: ffmpeg-n9.1-16-gc287508b84-win64-lgpl-9.1.zip
-  Archive SHA-256: f3b13075fe36650a7c82bce4ca5a2c7f96cb1932dc84f149a89ffe16bbd5f7b9
-  (matches the release's checksums.sha256 and the published asset digest)
-  The executable is bin/ffmpeg.exe from that archive.
-Build recipes and dependency package scripts, at the release's commit:
-  451e14d68f79cb7aa7916ff7f50961fc306ffb1f
-  https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/451e14d68f79cb7aa7916ff7f50961fc306ffb1f
-  https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/451e14d68f79cb7aa7916ff7f50961fc306ffb1f/scripts.d
-The release page's automatically generated Source code archives are for the
-FFmpeg-Builds recipe repository. The FFmpeg source revision is linked above.
+SHA-2 (libavutil/sha.c and libavutil/sha512.c)
+https://github.com/openbsd/src/blob/master/sys/crypto/sha2.c
 
-The upstream CI run and its temporary download cache:
-  https://github.com/FFmpeg-Builds/FFmpeg-Builds/actions/runs/48298870274
-  Artifact ID: 16282137216 (download-cache)
-  SHA-256: 997d7efbbdacc05e9d1f78a7be732c3ec7786e9e2c05767cbfaaf72c212ad329
-The cache contains build inputs for multiple variants. It is not a list of
-libraries linked into this executable or a permanent source distribution.
-Before binary redistribution, check the linked libraries and their notices
-and make the corresponding sources and build instructions available.
+Copyright (c) 2000-2001, Aaron D. Gifford
+All rights reserved.
 
-When replacing ffmpeg.exe, run the replacement's -version, -L and -encoders;
-verify LGPL licensing plus utvideo and flac availability; record its version,
-hash, exact source revision, release URL, archive checksum and build recipe
-revision in this notice; and refresh both license files from that revision.
-Ship this notice and both license files alongside the replacement. Verify the
-resulting installer includes these files.
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTOR(S) ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTOR(S) BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.
+
+DSD to PCM (libswresample/dsd2pcm.c)
+https://github.com/SqueezeOnArch/dsdplay/blob/master/src/dsd2pcm/dsd2pcm.h
+
+Copyright 2009, 2011 Sebastian Gesemann. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are
+permitted provided that the following conditions are met:
+
+   1. Redistributions of source code must retain the above copyright notice, this list of
+      conditions and the following disclaimer.
+
+   2. Redistributions in binary form must reproduce the above copyright notice, this list
+      of conditions and the following disclaimer in the documentation and/or other materials
+      provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY SEBASTIAN GESEMANN ''AS IS'' AND ANY EXPRESS OR IMPLIED
+WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL SEBASTIAN GESEMANN OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF
+ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+The views and conclusions contained in the software and documentation are those of the
+authors and should not be interpreted as representing official policies, either expressed
+or implied, of Sebastian Gesemann.

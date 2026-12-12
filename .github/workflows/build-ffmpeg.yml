@@ -1,0 +1,49 @@
+name: Build Windows FFmpeg
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - tools/ffmpeg/**
+      - src-tauri/licenses/ffmpeg/**
+      - LICENSE
+      - .github/workflows/build-ffmpeg.yml
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the Windows sidecar and its corresponding source
+        run: docker build --file tools/ffmpeg/Dockerfile --output type=local,dest=src-tauri/binaries .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ffmpeg-windows-x64
+          path: src-tauri/binaries/
+          if-no-files-found: error
+
+  smoke-test:
+    needs: build
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ffmpeg-windows-x64
+          path: src-tauri/binaries
+      - name: Verify FFmpeg artifact
+        run: node tools/ffmpeg/verify.mjs
+      - name: Test FFmpeg on Windows
+        run: node tools/ffmpeg/test.mjs

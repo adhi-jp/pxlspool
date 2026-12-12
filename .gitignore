@@ -14,8 +14,12 @@ src-tauri/target/
 /src-tauri/licenses/application/Dependencies.txt
 /src-tauri/licenses/application/Rust.html
 
-# Fetched sidecar binaries (see AGENTS.md for provenance)
+# FFmpeg build artifacts (see tools/ffmpeg/README.md)
 src-tauri/binaries/*.exe
+/src-tauri/binaries/ffmpeg-source.zip
+/src-tauri/binaries/ffmpeg-notices.txt
+/src-tauri/binaries/ffmpeg.sha256
+/src-tauri/binaries/licenses/
 
 # Environment
 .env

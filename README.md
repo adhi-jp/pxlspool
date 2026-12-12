@@ -282,10 +282,10 @@ $r.saved_path
 
 ## Build and run
 
-Clone the repository into the WSL file system. Install the Windows toolchain
-and place the FFmpeg sidecar in the checkout **before** building, including
-for `cargo check`. See [AGENTS.md](AGENTS.md) for prerequisites, the exact
-sidecar and checksum, and the Windows build, test, and release commands.
+Clone the repository into the WSL file system and install the Windows toolchain.
+Set up the FFmpeg sidecar before building, including for `cargo check`. See
+[AGENTS.md](AGENTS.md#sidecar-binaries) for artifact installation and verification
+or [build FFmpeg locally](tools/ffmpeg/README.md).
 
 Run `./dev.sh` from WSL for development. It syncs the checkout into
 `C:\Development\tools\pxlspool`, installs dependencies, and launches the app.
@@ -304,9 +304,7 @@ If Edge is not in its standard location, set `EDGE_PATH` to the path of its exec
 - H.264 / HEVC recording requires Windows 11 24H2 (build 26100) or later
   (it uses `GraphicsCaptureSession.MinUpdateInterval`; on earlier builds,
   starting an H.264 / HEVC recording fails with an error. Lossless does not use this API)
-- `ffmpeg.exe` (an LGPL build). Used for lossless recording and also required for the build
-  (`bundle.externalBin` in `tauri.conf.json`). For getting and placing it, see
-  Sidecar binaries in [AGENTS.md](AGENTS.md).
+- The Windows installers include `ffmpeg.exe` for lossless recording.
 
 ## Known constraints
 
@@ -371,19 +369,22 @@ The bundle maps the following files into `licenses/`:
   `NSIS.txt` and `WiX.txt` in the same directory
 - `fluentui-system-icons/LICENSE.txt` (NSIS) or
   `fluentui-system-icons/LICENSE-fluentui-system-icons.txt` (MSI)
-- `ffmpeg/NOTICE.txt`, `ffmpeg/COPYING.LGPLv3`, and `ffmpeg/COPYING.GPLv3`
+- `ffmpeg/NOTICE.txt`, `ffmpeg/ffmpeg-notices.txt`, `ffmpeg/COPYING.LGPLv3`,
+  and `ffmpeg/COPYING.GPLv3`
 
-When replacing FFmpeg, update the version, hash, source, and license information
-following the steps in [NOTICE.txt](src-tauri/licenses/ffmpeg/NOTICE.txt), and
-confirm that the distribution includes these documents.
 The [Windows build](AGENTS.md#canonical-builddev-commands-run-from-wsl)
 generates the application notices. See [SOURCES.txt](src-tauri/licenses/application/SOURCES.txt)
 for their scope and the source of the unmodified MPL 2.0 component.
 
-**Before publishing binaries**, complete the check of the libraries linked into
-FFmpeg and provide the corresponding sources and notices for that build.
-The recipe archive and FFmpeg license texts alone do not establish which
-parts of each dependency were included. The repository excludes `ffmpeg.exe`.
+Run **Prepare Windows release** manually on `main` to build and test the
+[FFmpeg sidecar](tools/ffmpeg/README.md) and produce both installers.
+The workflow checks their contents and saves a `release-prep` artifact.
+It does not publish a release.
+
+When distributing either installer or a portable copy, offer the matching
+**ffmpeg-source.zip** alongside the download at no extra charge. Keep the
+source available while distributing the binaries. Use the ZIP and
+`SHA256SUMS` from the same run. GitHub Actions artifacts expire.
 
 Adding to PATH, code signing, and automatic updates are not set up yet.
 
