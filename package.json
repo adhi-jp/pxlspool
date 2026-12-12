@@ -1,6 +1,6 @@
 {
   "name": "pxlspool",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Screen and app recorder",
   "type": "module",
   "scripts": {

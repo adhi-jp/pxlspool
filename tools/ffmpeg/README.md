@@ -10,7 +10,7 @@ decoding for H.264 and HEVC. Windows handles MP4 encoding.
 ## Get the sidecar
 
 For normal development, use the [prebuilt artifact](../../AGENTS.md#sidecar-binaries).
-**Build and release Windows** calls **Build Windows FFmpeg** on pushes to
+**Build and release Windows and Linux** calls **Build Windows FFmpeg** on pushes to
 `main` and on release tags. You can also run the sidecar workflow manually.
 Use artifacts from successful runs you trust. The manifest detects
 mismatches and assumes a trusted producer.
@@ -43,10 +43,11 @@ notices and source ZIP. The second tests the recording and finalization
 commands with synthetic pixels and samples. It compares RGB bytes, frame
 timestamps and decoded PCM.
 
-[Build and release Windows](../../.github/workflows/release.yml) builds and
+[Build and release Windows and Linux](../../.github/workflows/release.yml) builds and
 tests the sidecar in the same run as the installers. It checks both payloads
-with 7-Zip. A [new stable tag](../../README.md#automated-windows-releases)
-publishes both installers with their matching source ZIP and checksums.
+with 7-Zip. A [new stable tag](../../README.md#automated-windows-and-linux-releases)
+publishes both installers, their matching source ZIP, the Linux x64 archive
+and a shared `SHA256SUMS`. Linux uses the system FFmpeg.
 
 ## Rebuild from ffmpeg-source.zip
 

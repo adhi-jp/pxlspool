@@ -1,14 +1,18 @@
-// Run after the client build, from the Windows mirror. No network calls
-// beyond Cargo's normal resolution of the locked packages.
+// Run from the project root after the client build.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import "../tools/ffmpeg/verify.mjs";
 
-const output = "src-tauri/licenses/application";
+const linux = process.argv[2] === "--linux";
+if (process.argv.length !== (linux ? 4 : 2)) {
+  throw new Error("Usage: node scripts/notices.mjs [--linux EMPTY_OUTPUT_DIRECTORY]");
+}
+if (!linux) await import("../tools/ffmpeg/verify.mjs");
+
+const output = linux ? process.argv[3] : "src-tauri/licenses/application";
 const extras = "src-tauri/licenses/supplements";
-const target = "x86_64-pc-windows-msvc";
+const target = linux ? "x86_64-unknown-linux-gnu" : "x86_64-pc-windows-msvc";
 const read = (path) => readFileSync(path, "utf8");
 const json = (path) => JSON.parse(read(path));
 const run = (command, ...args) =>
@@ -22,12 +26,16 @@ function check(condition, message) {
   if (!condition) throw new Error("License review required: " + message);
 }
 
-// Tauri includes this directory recursively. Never ship stray files.
-const files = ["SOURCES.txt", "WebView2-LICENSE.txt", "WebView2-NOTICE.txt", "NSIS.txt", "WiX.txt"];
-for (const file of readdirSync(output, { withFileTypes: true })) {
-  check(file.isFile() && [...files, "Rust.html", "Dependencies.txt"].includes(file.name), file.name);
+if (linux) {
+  check(readdirSync(output).length === 0, "Linux notice output directory must be empty");
+} else {
+  // Tauri includes this directory recursively. Never ship stray files.
+  const files = ["SOURCES.txt", "WebView2-LICENSE.txt", "WebView2-NOTICE.txt", "NSIS.txt", "WiX.txt"];
+  for (const file of readdirSync(output, { withFileTypes: true })) {
+    check(file.isFile() && [...files, "Rust.html", "Dependencies.txt"].includes(file.name), file.name);
+  }
+  for (const file of files) check(read(join(output, file)).trim(), file);
 }
-for (const file of files) check(read(join(output, file)).trim(), file);
 
 const texts = new Map();
 const index = [];
@@ -54,6 +62,8 @@ const selections = {
   "MIT": "MIT",
   "MIT OR Apache-2.0": "MIT",
   "Apache-2.0 OR MIT": "MIT",
+  "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT": "MIT",
+  "(MIT OR Apache-2.0) AND Unicode-3.0": "MIT AND Unicode-3.0",
   "MIT OR Apache-2.0 OR Zlib": "MIT",
   "Unlicense OR MIT": "MIT",
   "BSD-3-Clause OR MIT": "BSD-3-Clause",
@@ -92,12 +102,13 @@ const ids = new Set(tree.split(/\r?\n/).map((line) => line.split(" ").slice(0, 2
 const app = json("package.json");
 check(ids.delete(app.name + " v" + app.version) && ids.size, "application version or dependency graph");
 const sdk = "webview2-com-sys v0.38.2";
-check(ids.has(sdk), "review the WebView2 SDK version");
+if (!linux) check(ids.has(sdk), "review the WebView2 SDK version");
 for (const id of [...ids].sort()) {
   const pkg = crates.get(id);
   check(pkg, id);
   const dir = dirname(pkg.manifest_path);
   const extra = [];
+  if (id === "dlopen2 v0.8.2") extra.push(read(join(extras, "dlopen2.txt")));
   if (id === "alloc-stdlib v0.2.4") extra.push(read(join(extras, "alloc-stdlib.txt")));
   if (/^unic-(char-property|char-range|common|ucd-ident|ucd-version) v0\.9\.0$/.test(id)) {
     extra.push(read(join(extras, "MIT.txt")));
@@ -131,10 +142,12 @@ for (const dir of [...dirs].sort()) {
   const { name, version, license } = json(join(dir, "package.json"));
   addPackage("Client " + name + " " + version, dir, license);
 }
-const cli = resolve("node_modules/@tauri-apps/cli");
-check(json(join(cli, "package.json")).version === "2.11.4", "check the installer tools for this CLI");
-section("Installer templates, Tauri CLI 2.11.4 (MIT)", [read(join(cli, "LICENSE_MIT"))]);
-section("NSIS plug-in nsis-tauri-utils 0.5.3 (MIT)", [read(join(extras, "nsis-tauri-utils.txt"))]);
+if (!linux) {
+  const cli = resolve("node_modules/@tauri-apps/cli");
+  check(json(join(cli, "package.json")).version === "2.11.4", "check the installer tools for this CLI");
+  section("Installer templates, Tauri CLI 2.11.4 (MIT)", [read(join(cli, "LICENSE_MIT"))]);
+  section("NSIS plug-in nsis-tauri-utils 0.5.3 (MIT)", [read(join(extras, "nsis-tauri-utils.txt"))]);
+}
 
 const rust = run("rustc", "--version");
 const library = read(join(run("rustc", "--print", "sysroot"), "share/doc/rust/COPYRIGHT-library.html"));

@@ -47,6 +47,21 @@ The Tauri build embeds the frontend. By default the Linux executables are
 `src-tauri/target/debug/pxlspool` and `src-tauri/target/debug/pxlspool-cli`.
 Keep them together for CLI startup. There is no Linux installer.
 
+For [Linux x64 releases](README.md#download-the-linux-release), use Ubuntu
+24.04 with the Rust `rust-docs` component. After installing dependencies,
+build from the checkout root. Use an empty output directory.
+
+```sh
+export RUSTFLAGS="--remap-path-prefix=$HOME=. --remap-path-prefix=$PWD=."
+pnpm tauri build --ci --no-bundle --target x86_64-unknown-linux-gnu -- --locked
+bash tools/linux/package.sh /tmp/pxlspool-release
+```
+
+The archive contains both executables and Linux-specific notices. The
+[release workflow](.github/workflows/release.yml) tests the extracted
+archive with `tools/linux/test.sh` on a dedicated Xvfb display. Run this
+test only in an isolated session with no other pxlspool instance.
+
 The Linux `hwnd` is a numeric handle from the running GUI. X11 can reuse
 an ID after a window closes. To check that an old handle stays invalid
 when this happens, run the display-dependent test with Xvfb and xauth.
@@ -181,7 +196,7 @@ rsync -a --chmod=F644 /mnt/c/Development/tools/pxlspool/src-tauri/Cargo.lock ./s
 
 The Windows build needs the x64 FFmpeg sidecar and its notices even for
 `cargo check`. Get the `ffmpeg-windows-x64` artifact from a trusted,
-successful **Build and release Windows** run on `main`, or run
+successful **Build and release Windows and Linux** run on `main`, or run
 **Build Windows FFmpeg** manually for just the sidecar. Extract its contents
 directly into `src-tauri/binaries/` in WSL. Before the first workflow run,
 use the [local build instructions](tools/ffmpeg/README.md).

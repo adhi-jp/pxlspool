@@ -1,0 +1,30 @@
+pxlspool for Linux x86_64
+
+The project license is in ../pxlspool/LICENSE. The Fluent UI System
+Icons license is in ../fluentui-system-icons/LICENSE.txt. Each component
+retains its own terms. Linux uses system libraries and the system FFmpeg.
+
+Dependencies.txt lists the locked normal Cargo dependencies for
+x86_64-unknown-linux-gnu (excluding procedural macros) and packages
+contributing browser modules. It records the license selected when a
+package permits a choice. Numbers refer to the full texts below the list.
+Rust.html comes from the Rust toolchain used for the build.
+
+The option-ext crate is unmodified. Its source is available under MPL 2.0
+at https://crates.io/api/v1/crates/option-ext/0.2.0/download.
+
+The following files supplement notices missing from published crates.
+The source revisions come from .cargo_vcs_info.json in the crate archives.
+
+alloc-stdlib 0.2.4 (BSD-3-Clause)
+https://github.com/dropbox/rust-alloc-no-stdlib/blob/ae42d22078b98549e987d2f03d12df7b984fde47/LICENSE
+
+dlopen2 0.8.2 (MIT)
+https://github.com/OpenByteDev/dlopen2/blob/cc80e4a0a90d499b677fdf7743699b4b3a43a989/LICENSE
+
+unic-char-property, unic-char-range, unic-common and unic-ucd-version 0.9.0
+https://github.com/open-i18n/rust-unic/blob/5878605364af97a3358368a6eaef02104af2e016/LICENSE-MIT
+unic-ucd-ident 0.9.0
+https://github.com/open-i18n/rust-unic/blob/8a6ce83063d90b91ae2ce59eddb803edd393fca9/LICENSE-MIT
+Both revisions have the same MIT text. The same permission text accompanies
+the copyright notice and MIT reference in siphasher 1.0.3's COPYING.

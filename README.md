@@ -4,6 +4,9 @@ A screen and app recorder for Windows and Linux. Save H.264 or HEVC video
 as MP4, or lossless RGB video (Ut Video) as MKV.
 Built with TAURI® 2 + SvelteKit + Rust.
 
+Download the [latest release](https://github.com/adhi-jp/pxlspool/releases/latest)
+for Windows x64 (setup EXE or MSI) or [Linux x64](#download-the-linux-release) (tar.gz).
+
 | Environment | What you can record |
 | --- | --- |
 | Windows | A monitor, a window or a region of one monitor |
@@ -354,6 +357,33 @@ $r.saved_path
 
 ### Linux and WSLg
 
+#### Download the Linux release
+
+The Linux x64 build is tested on Ubuntu 24.04. Download
+`pxlspool_0.1.1_linux_x64.tar.gz` and `SHA256SUMS` from the
+[same release](https://github.com/adhi-jp/pxlspool/releases/tag/v0.1.1).
+In the download directory, install the runtime dependencies and check the archive.
+
+```sh
+sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0t64 ffmpeg
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+Once the Linux archive reports `OK`, extract it and start the app.
+
+```sh
+tar -xzf pxlspool_0.1.1_linux_x64.tar.gz
+cd pxlspool_0.1.1_linux_x64
+./pxlspool
+```
+
+Keep both executables and the `licenses/` directory together.
+Use `./pxlspool-cli` in the same directory for the [CLI](#typical-workflow).
+See the [Linux recording requirements](#linux-recording-requirements) for
+X11, XWayland and system audio.
+
+#### Build from source
+
 Install Rust, Node.js, pnpm and the
 [Linux prerequisites for Tauri](https://v2.tauri.app/start/prerequisites/),
 including GTK 3 and WebKitGTK 4.1 development files. Check the
@@ -493,6 +523,11 @@ Third-party components retain their own terms. This repository includes the
 
 ## Distribution notes
 
+The Linux x64 archive includes the GUI, CLI and five documents under
+`licenses/`. These are `pxlspool/LICENSE`, `fluentui-system-icons/LICENSE.txt`,
+and `Dependencies.txt`, `Rust.html` and `SOURCES.txt` under `application/`.
+Linux uses the system FFmpeg.
+
 The Windows installers package the GUI, CLI and FFmpeg. For a portable copy,
 keep `pxlspool.exe`, `pxlspool-cli.exe`, `ffmpeg.exe`, and the complete installed
 `licenses/` directory together. The CLI launches its sibling GUI, which uses
@@ -514,36 +549,38 @@ The [Windows build](AGENTS.md#canonical-builddev-commands-run-from-wsl)
 generates the application notices. See [SOURCES.txt](src-tauri/licenses/application/SOURCES.txt)
 for their scope and the source of the unmodified MPL 2.0 component.
 
-### Automated Windows releases
+### Automated Windows and Linux releases
 
-[Build and release Windows](.github/workflows/release.yml) runs on every
+[Build and release Windows and Linux](.github/workflows/release.yml) runs on every
 push to `main`. You can also run it manually on `main`. Both paths build
-and test the [FFmpeg sidecar](tools/ffmpeg/README.md) and the app, check
-both installers and save a `release-prep` artifact without publishing.
+and test the app and [Windows FFmpeg sidecar](tools/ffmpeg/README.md), verify
+both installers and the extracted Linux archive, and save a `release-prep`
+artifact without publishing.
 
-**Pushing a new stable tag such as `v0.1.0` publishes a GitHub Release
+**Pushing a new stable tag such as `v0.1.1` publishes a GitHub Release
 automatically after all checks pass.** Restrict who can create `v*` tags
 and block tag updates and deletions in the repository rulesets. Only
 the publish job requests `contents: write`.
 
 1. Match the version in `package.json`, `src-tauri/tauri.conf.json`,
    `src-tauri/Cargo.toml` and the pxlspool entry in `src-tauri/Cargo.lock`.
-2. Push to `main` and check the build and installers for that commit.
+2. Push to `main` and check both installers and the Linux archive for that commit.
 3. When ready to publish, tag that commit and push just the new tag.
-   For example, use `git tag -a v0.1.0 <commit> -m "pxlspool 0.1.0"`
-   followed by `git push origin refs/tags/v0.1.0`.
+   For example, use `git tag -a v0.1.1 <commit> -m "pxlspool 0.1.1"`
+   followed by `git push origin refs/tags/v0.1.1`.
 
 The tag must be `vMAJOR.MINOR.PATCH` and point to a commit on `main`'s
-history. The tag run rebuilds and verifies the MSI, NSIS installer,
-`ffmpeg-source.zip` and `SHA256SUMS` together. It generates release notes
-and uploads all four files. The workflow stops if a draft or release
+history. The tag run rebuilds and verifies the Windows MSI and NSIS installer,
+the Linux x64 archive and `ffmpeg-source.zip`. It generates release notes
+and uploads those four files with a shared `SHA256SUMS`.
+The workflow stops if a draft or release
 already exists for the tag. If a failed upload left an incomplete draft,
 review and discard that draft before retrying the failed job. Use a new
 version for corrections to an already published release.
 
 ### Redistributing binaries
 
-When distributing either installer or a portable copy, offer the matching
+When distributing either Windows installer or a portable Windows copy, offer the matching
 **ffmpeg-source.zip** alongside the download at no extra charge. Keep the
 source available while distributing the binaries. Use the ZIP and
 `SHA256SUMS` from the same run. GitHub Actions artifacts expire.
