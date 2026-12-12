@@ -1,7 +1,7 @@
 # pxlspool — development notes
 
 pxlspool is a Windows screen/app recorder (Tauri 2 + SvelteKit + Rust).
-The repository lives in WSL, but all
+Keep the checkout on the WSL file system. All
 builds and the app itself run on **Windows** through WSL interop. Do not use
 Linux cargo/node for this project.
 
@@ -14,12 +14,23 @@ fails to create `node_modules/.bin` shims (verified on pnpm 10.30.1 and
 Builds therefore run in a **Windows-side build mirror**:
 
 - Mirror: `C:\Development\tools\pxlspool` (same layout as the WSL repo).
-- The WSL repo is the single source of truth. Never edit the mirror; it is
-  overwritten by sync (`rsync -a --delete`, excluding `node_modules`, `.git`,
-  `.claude`, `.agents`, `build`, `.svelte-kit`, `src-tauri/target`, `docs`).
+- The WSL repo is the single source of truth. **The mirror is disposable.**
+  Sync uses `rsync --delete` and overwrites local edits. Never put a checkout
+  or unrelated files there. See `dev.sh` for exclusions.
+- The first sync marks an empty mirror with `.pxlspool-build-mirror`.
+  For a mirror created by an older version, inspect its contents first.
+  Only if it is already a dedicated, disposable copy, run
+  `touch /mnt/c/Development/tools/pxlspool/.pxlspool-build-mirror` once.
+  Never mark a checkout or a directory containing work you need to keep.
 - `CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target` keeps Rust build output
   out of the mirror (and preserves the build cache across mirror re-syncs).
   `CARGO_INCREMENTAL=0` is no longer needed — that was a 9P-share limitation.
+
+Before the first sync, install `rsync` in WSL, set up the
+[Windows prerequisites for Tauri](https://v2.tauri.app/start/prerequisites/)
+(C++ Build Tools and Windows SDK, WebView2, Rust MSVC), and install Windows
+Node.js and pnpm (tested with Node 24 and pnpm 12). Place the FFmpeg
+sidecar as described below. Run the following from the WSL checkout root.
 
 Dev (syncs the mirror, installs deps, starts vite + builds and launches the
 app; keeps re-syncing WSL edits every 2 s while running so vite HMR works):
@@ -34,17 +45,36 @@ quit the app and re-run `./dev.sh`.
 Build gates (run before every commit; run against the mirror after a sync):
 
 ```
-rsync -a --delete --exclude node_modules --exclude .git --exclude .claude --exclude .agents --exclude build --exclude .svelte-kit --exclude src-tauri/target --exclude docs "${REPO_ROOT:?Set REPO_ROOT to the WSL checkout}"/ /mnt/c/Development/tools/pxlspool/
+./dev.sh --sync-only
+cmd.exe /c 'cd /d C:\Development\tools\pxlspool && pnpm install --frozen-lockfile'
 cmd.exe /c 'cd /d C:\Development\tools\pxlspool\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe check'
 cmd.exe /c 'cd /d C:\Development\tools\pxlspool\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe clippy -- -D warnings'
 cmd.exe /c 'cd /d C:\Development\tools\pxlspool && pnpm check'
 ```
 
-Release build:
+Tests (after the same sync and install):
 
 ```
-cmd.exe /c 'cd /d C:\Development\tools\pxlspool && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& pnpm tauri build'
+cmd.exe /c 'cd /d C:\Development\tools\pxlspool\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe test --locked'
+cmd.exe /c 'cd /d C:\Development\tools\pxlspool && pnpm test:ui'
 ```
+
+Release build (Windows x64, after the same sync and install):
+
+```
+cmd.exe /d /c 'cd /d C:\Development\tools\pxlspool && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& set CARGO_ENCODED_RUSTFLAGS=--remap-path-prefix=%USERPROFILE%=.&& pnpm tauri build --target x86_64-pc-windows-msvc'
+```
+
+Use `%LOCALAPPDATA%\pxlspool-target\x86_64-pc-windows-msvc\release\bundle`
+for installers. Reserve this target-specific release directory for packaging.
+The MSI bundler can pick up old DLLs such as `pxlspool_lib.dll` left by other
+builds. Inspect both packages for the files in [Distribution notes](README.md#distribution-notes)
+and unexpected DLLs before publishing.
+
+The command assumes the default Cargo home and sets one Rust flag to keep
+the Windows profile path out of Rust source locations. If you use a custom
+Cargo home or other Rust flags, adjust the mapping and preserve any required
+flags. Check the packaged executables for local paths after building.
 
 The build produces two binaries next to each other in the cargo target dir:
 the GUI `pxlspool.exe` and the console `pxlspool-cli.exe` (built from
@@ -56,13 +86,13 @@ WSL repo (the repo is the source of truth, and the next sync would overwrite
 the mirror's copy):
 
 ```
-rsync -a /mnt/c/Development/tools/pxlspool/src-tauri/Cargo.lock "${REPO_ROOT:?Set REPO_ROOT to the WSL checkout}"/src-tauri/Cargo.lock
+rsync -a --chmod=F644 /mnt/c/Development/tools/pxlspool/src-tauri/Cargo.lock ./src-tauri/Cargo.lock
 ```
 
 ## Known interop constraints
 
 - Toolchain: Windows-side `cargo` (`stable-x86_64-pc-windows-msvc`),
-  `node.exe` / `pnpm` (11.x installed globally via npm). All reachable from
+  `node.exe` / `pnpm` (12.x). All reachable from
   WSL via interop.
 - In bash, quote Windows command strings with **single quotes** — double
   quotes collapse `\\` to `\` and break UNC paths.
@@ -81,17 +111,21 @@ rsync -a /mnt/c/Development/tools/pxlspool/src-tauri/Cargo.lock "${REPO_ROOT:?Se
 `src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe` is required to
 build at all (`bundle.externalBin` in `tauri.conf.json` makes `tauri-build`
 fail in `cargo check`/`clippy`/`build` when it is missing), not only for
-lossless recording, and is not committed (~130MB). Use an **LGPL** build of
-the FFmpeg 9.1 release branch so the app can be distributed without GPL
-obligations: download `ffmpeg-n9.1-<version>-win64-lgpl-9.1.zip` from a dated
-`autobuild-*` release at https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases
-(formerly BtbN/FFmpeg-Builds) and place `bin/ffmpeg.exe` from the archive at
-that path. pxlspool only needs ffmpeg-native components (Ut Video, FLAC,
-rawvideo, MKV mux); the LGPL build was verified to include them
-(`ffmpeg -encoders` shows `utvideo` and `flac`, `ffmpeg -L` reports LGPL v3).
-Re-verify those two commands when switching builds, and follow the
-replacement steps in `src-tauri/licenses/ffmpeg/NOTICE.txt`, which records the
-bundled version, hashes, source revision and build origin.
+lossless recording, and is not committed (~130 MB). For the reviewed build:
+
+1. Download the Windows x64 LGPL archive named in
+   [NOTICE.txt](src-tauri/licenses/ffmpeg/NOTICE.txt) from the dated release
+   linked there. The release's source archives contain build recipes.
+2. Compare the archive's SHA-256 with the notice. Extract `bin/ffmpeg.exe`
+   and place it in the WSL checkout at the path above, creating
+   `src-tauri/binaries/` if needed.
+3. Run `sha256sum src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe`.
+   Compare it with the **executable** hash in the notice before syncing.
+
+If that archive is unavailable or you change builds, use a Windows x64 LGPL
+build of FFmpeg 9.1. Follow the replacement checks in the notice, including
+`-L`, `-encoders` (Ut Video and FLAC), and updated provenance. See the
+[distribution notes](README.md#distribution-notes) before sharing binaries.
 
 ## Vendored dependency: windows-capture
 

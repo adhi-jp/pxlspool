@@ -31,7 +31,9 @@ Built with Tauri 2 + SvelteKit + Rust.
 3. "Start recording" or the hotkey (**Ctrl+Shift+F9** by default; it can be changed in the settings)
    starts and stops recording.
    After stopping, the saved path is shown, and "Open folder" opens File Explorer.
-4. File names are `pxlspool_YYYYMMDD_HHMMSS.mp4/.mkv`.
+4. File names are `pxlspool_YYYYMMDD_HHMMSS.mp4` or `pxlspool_YYYYMMDD_HHMMSS.mkv`.
+   A collision adds `_2`, `_3`, and so on before the extension. For lossless recordings
+   this also skips names with temporary files left by an earlier recording.
 
 pxlspool runs as a single instance per Windows user. Launching it again while it is running
 for the same user brings the running window to the front, and the new process exits
@@ -107,10 +109,12 @@ pxlspool-cli --help
     as before.
     - The extension must match the codec actually used (`.mp4` for H.264 / HEVC,
       `.mkv` for lossless; case-insensitive). Otherwise the result is `ok:false`.
-    - An existing file is never overwritten. If it already exists, the result is `ok:false` and
+    - If the output file already exists, the result is `ok:false` and
       recording does not start. For a lossless recording, temporary files in the same place
       (`<FILE>.video.tmp.mkv` / `<FILE>.audio.tmp.wav` /
       `<FILE>.finalizing.tmp.mkv`; for example: `demo.mkv.audio.tmp.wav`) that are left over also give `ok:false`.
+      Leave the output and temporary paths alone until finalization completes.
+      Creating or replacing files there during recording can cause data loss.
     - Missing folders are created.
     - A relative path is resolved against the folder the CLI was run from. A path with no drive
       letter and no UNC prefix that starts with `/` or `\` (such as `/home/u/x.mp4`) is a usage error
@@ -129,11 +133,11 @@ pxlspool-cli --help
       Save on a local drive, or use lossless. When the CLI runs in a folder on the Linux side, a relative
       `--output` resolves to `\\wsl.localhost\...`, so with H.264 / HEVC it is
       rejected.
-    - Even where the encoder cannot start (for example, HEVC is unavailable), `start`
-      returns `ok:true`. The encoder is created at the first frame, so the recording
-      ends right away, and the error is returned by `status` / `stop` (or once by the next `start`).
-      The app deletes the empty file it claimed (only if it is still empty and still the same
-      file), so you can retry with the same name. A file with content is kept.
+    - A successful `start` means capture has started. The MP4 encoder is initialized
+      on the first frame, so it can still fail (for example, if HEVC is unavailable).
+      Check `status` or `stop` for the recording result. On startup failure the app
+      tries to remove the reserved MP4 only if it can verify that the file is still
+      the same empty file. A file with content is kept.
     - It does not wait for a window that is not open yet. Run `start` again after
       the window appears.
 - `stop`: stops recording, waits for the file to be finalized, and returns the saved path.
@@ -182,10 +186,15 @@ pxlspool-cli --help
 When that time has passed, the app stops and saves the recording by itself (even if `stop` is forgotten,
 the recording does not keep running).
 
-Example of calling the `.exe` through interop from bash in WSL:
+The examples below use the Windows x64 release build from [AGENTS.md](AGENTS.md).
+For an installed copy,
+set `CLI` or `$cli` to the full path of the installed `pxlspool-cli.exe`.
+Replace the sample HWND with one from `list windows`.
+
+From bash in WSL:
 
 ```bash
-CLI="$(wslpath -u "$(cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')")/pxlspool-target/release/pxlspool-cli.exe"
+CLI="$(wslpath -u "$(cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')")/pxlspool-target/x86_64-pc-windows-msvc/release/pxlspool-cli.exe"
 
 "$CLI" list windows | jq -r '.windows[] | "\(.hwnd)\t\(.title)"'
 
@@ -202,7 +211,7 @@ wslpath -u "$saved"                         # convert to a path that WSL can ope
 PowerShell example:
 
 ```powershell
-$cli = "$env:LOCALAPPDATA\pxlspool-target\release\pxlspool-cli.exe"
+$cli = "$env:LOCALAPPDATA\pxlspool-target\x86_64-pc-windows-msvc\release\pxlspool-cli.exe"
 $r = & $cli start --max-duration 120 --window 1234567 | ConvertFrom-Json
 if (-not $r.ok) { throw $r.error }
 # ... the task you want to record ...
@@ -242,14 +251,17 @@ $r.saved_path
   audio mux failed, it also contains `Audio left as WAV: <path>`.
   This applies to a failure to capture system audio during an MP4 or lossless recording (the audio device
   was removed, for example), a failed lossless audio mux, and lossless encoding that could not keep up
-  (the text starts with `Lossless encoding could not keep up with the recording`).
+  (the message contains `Lossless encoding could not keep up with the recording`).
   Even on `ok:false`, check whether a file exists at this path.
-- **When a naturally ended recording failed**: the next `start` returns that failure
-  once. Running `start` again starts the recording.
+- **When a recording ends on its own**, the first operation to finalize it reports
+  any error. If that operation is `start`, it returns the failure once. If the GUI,
+  `status`, or `stop` already finalized the recording, the next `start` can proceed.
+  A successful `status` request returns `ok:true` and exits with code 0 even if
+  the recording failed. Check its `error` field before starting another recording.
 - **One recording at a time**: `start` while recording gives `{"ok":false,"error":"Already recording"}`
   (exit code 1).
 - **Size warning**: if, at `start`, the estimated file size for recording the full `--max-duration`
-  exceeds 4GB, recording starts, but the JSON includes `warning`.
+  exceeds 4 GiB, recording starts, but the JSON includes `warning`.
   The warning also appears in the app, and the taskbar button flashes.
   For H.264/HEVC the size is estimated from the configured bitrate (+192kbps with audio),
   and for lossless from about 0.46 bytes/pixel/frame (about 75 seconds at 1080p60 as a rule of thumb).
@@ -259,8 +271,8 @@ $r.saved_path
 - **Settings come from the saved GUI settings**: the codec, preset, frame rate,
   audio, cursor, save folder, and others, unless overridden with `start` options,
   use the saved settings of the app. An override applies only to that recording,
-  and the settings are not changed. With `--output`, the save folder can be specified
-  per recording.
+  and the settings are not changed. Use `--output` to specify the complete file path
+  for one recording.
 - **Security**: the CLI and the app communicate over the local named pipe
   `\\.\pipe\pxlspool-<user SID>`. The pipe is owned by that Windows
   user, and only that user can access it. The CLI does not communicate with a pipe owned
@@ -270,16 +282,17 @@ $r.saved_path
 
 ## Build and run
 
-The repository lives in WSL, and builds use the Windows-side toolchain through WSL
-interop. See [AGENTS.md](AGENTS.md) for the canonical commands and constraints.
+Clone the repository into the WSL file system. Install the Windows toolchain
+and place the FFmpeg sidecar in the checkout **before** building, including
+for `cargo check`. See [AGENTS.md](AGENTS.md) for prerequisites, the exact
+sidecar and checksum, and the Windows build, test, and release commands.
 
-Run the browser tests for recording controls and the settings page after following AGENTS.md to sync the
-Windows-side build mirror and install the dependencies:
+Run `./dev.sh` from WSL for development. It syncs the checkout into
+`C:\Development\tools\pxlspool`, installs dependencies, and launches the app.
+**Reserve that Windows folder for the build mirror.** Sync overwrites files
+and removes files that have disappeared from the checkout.
 
-```bash
-cmd.exe /c 'cd /d C:\Development\tools\pxlspool && pnpm test:ui'
-```
-
+Run the browser tests with `pnpm test:ui` in the Windows build mirror.
 They use Node and Microsoft Edge on Windows, and mock the actual recording.
 If Edge is not in its standard location, set `EDGE_PATH` to the path of its executable.
 
@@ -309,6 +322,9 @@ If Edge is not in its standard location, set `EDGE_PATH` to the path of its exec
   Resolutions and refresh rates well beyond that are untested. If encoding
   cannot keep up (high resolution or frame rate), the video stays saved and
   the problem is reported as an error at stop (see "When ok:false still leaves a file" above).
+- **Long lossless recordings with audio** use a temporary 48 kHz, 16-bit stereo
+  PCM WAV. Its 4 GiB limit is reached after about 6 hours and 13 minutes. Video continues, but
+  no more audio is written and stopping reports the audio error.
 - **Audio at recording boundaries**: about 0.4 seconds at the start and about 0.3 seconds at the end
   of a recording may have silent audio (the sync between video and audio itself is preserved).
 - **Resizing the recording target**: if the target window is resized during a lossless recording,
@@ -332,19 +348,33 @@ If Edge is not in its standard location, set `EDGE_PATH` to the path of its exec
 - Recovering recording files after a crash, pause/resume, and microphone recording are
   not supported.
 
+## License
+
+pxlspool is distributed under the [MIT License](LICENSE).
+Third-party code and assets, including windows-capture, Fluent UI System Icons,
+and the Tauri, Svelte and Vite logos, retain their own terms.
+
 ## Distribution notes
 
-For a portable distribution, put `pxlspool.exe`, `pxlspool-cli.exe`, `ffmpeg.exe`, and the
-`licenses/` directory in the same folder. Lossless recording uses the
-`ffmpeg.exe` next to the GUI, and the CLI connects to the GUI to control recording.
+The Windows installers package the GUI, CLI and FFmpeg. For a portable copy,
+keep `pxlspool.exe`, `pxlspool-cli.exe`, `ffmpeg.exe`, and the complete installed
+`licenses/` directory together. The CLI launches its sibling GUI, which uses
+the adjacent FFmpeg for lossless recording.
 
-The Tauri bundle settings include `licenses/ffmpeg/NOTICE.txt`, `COPYING.LGPLv3`,
-`COPYING.GPLv3`, and `licenses/fluentui-system-icons/LICENSE.txt`.
+The bundle maps the following files into `licenses/`:
+
+- `pxlspool/LICENSE` and `windows-capture/LICENCE`
+- `fluentui-system-icons/LICENSE.txt` (NSIS) or
+  `fluentui-system-icons/LICENSE-fluentui-system-icons.txt` (MSI)
+- `ffmpeg/NOTICE.txt`, `ffmpeg/COPYING.LGPLv3`, and `ffmpeg/COPYING.GPLv3`
+
 When replacing FFmpeg, update the version, hash, source, and license information
 following the steps in [NOTICE.txt](src-tauri/licenses/ffmpeg/NOTICE.txt), and
 confirm that the distribution includes these documents.
-For the current FFmpeg, NOTICE.txt records the versions of the original distribution archive, build recipe,
-and FFmpeg source, but the source versions and license texts of dependency libraries statically linked into
-the build have not been checked, so license compliance for distribution cannot be called complete with this bundle alone.
+Before publishing binaries, review the notices for the remaining Rust and
+frontend dependencies and the corresponding sources for the FFmpeg build.
+The notice identifies FFmpeg and its build recipe. The exact source versions
+and license texts of libraries linked into that executable have not all been
+verified.
 
 Adding to PATH, code signing, and automatic updates are not set up yet.

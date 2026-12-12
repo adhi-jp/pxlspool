@@ -1,6 +1,7 @@
 [package]
 name = "pxlspool"
 version = "0.1.0"
+license = "MIT"
 description = "Windows screen and app recorder"
 edition = "2021"
 default-run = "pxlspool"

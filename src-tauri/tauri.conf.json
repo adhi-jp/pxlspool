@@ -32,6 +32,8 @@
     "targets": "all",
     "externalBin": ["binaries/ffmpeg"],
     "resources": {
+      "../LICENSE": "licenses/pxlspool/LICENSE",
+      "vendor/windows-capture/LICENCE": "licenses/windows-capture/LICENCE",
       "licenses/ffmpeg/COPYING.LGPLv3": "licenses/ffmpeg/COPYING.LGPLv3",
       "licenses/ffmpeg/COPYING.GPLv3": "licenses/ffmpeg/COPYING.GPLv3",
       "licenses/ffmpeg/NOTICE.txt": "licenses/ffmpeg/NOTICE.txt",

@@ -10,30 +10,59 @@
 # CARGO_TARGET_DIR is %LOCALAPPDATA%\pxlspool-target (local NTFS).
 # This preserves the build cache and keeps the mirror sync light.
 set -eu
-src=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case ${1-} in
+  ''|--sync-only) ;;
+  *) echo "Usage: ./dev.sh [--sync-only]" >&2; exit 2 ;;
+esac
+src=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd -P)
 mirror=/mnt/c/Development/tools/pxlspool
+marker=.pxlspool-build-mirror
 
-sync_mirror() {
-  rsync -a --delete \
-    --exclude node_modules --exclude .git --exclude .claude \
-    --exclude .agents --exclude build --exclude .svelte-kit \
-    --exclude src-tauri/target --exclude docs \
-    "$src/" "$mirror/"
+fail() {
+  echo "$*" >&2
+  exit 1
 }
 
-mkdir -p "$mirror"
-sync_mirror
+# rsync --delete is safe only in a dedicated, disposable mirror. Check
+# again on each pass in case the directory was moved while Vite ran.
+sync_mirror() (
+  case "$src/" in "$mirror/"*) fail "Source is inside the build mirror." ;; esac
+  case "$mirror/" in "$src/"*) fail "Build mirror is inside the source." ;; esac
+  if [ "$1" = init ]; then
+    mkdir -p "$mirror" || fail "Cannot create $mirror"
+  fi
+  CDPATH= cd -P "$mirror" || fail "Cannot enter $mirror"
+  [ "$(pwd -P)" = "$mirror" ] || fail "Refusing a symlinked build mirror."
+  [ ! -e .git ] && [ ! -L .git ] || fail "Refusing to sync into a Git checkout."
+
+  if [ "$1" = init ] && [ ! -e "$marker" ] && [ ! -L "$marker" ]; then
+    entry=$(find . -mindepth 1 -print -quit) || fail "Cannot inspect $mirror"
+    [ -z "$entry" ] || fail "Refusing to overwrite $mirror without $marker. See AGENTS.md."
+    (set -C; : > "$marker") || fail "Cannot mark $mirror"
+  fi
+  [ -f "$marker" ] && [ ! -L "$marker" ] || fail "Missing or invalid mirror marker."
+  rsync -a --delete --exclude "/$marker" \
+    --exclude node_modules --exclude .git --exclude .claude \
+    --exclude .agents --exclude .codex --exclude .aws --exclude '.env*' \
+    --exclude build --exclude .svelte-kit --exclude src-tauri/target --exclude docs \
+    "$src/" ./
+)
+
+sync_mirror init
+if [ "${1-}" = --sync-only ]; then exit 0; fi
 
 # Bring dependencies up to date (takes a few seconds when the lockfile is current).
 # If the lockfile was updated, copy it back to the WSL side (the source of truth).
 /mnt/c/Windows/System32/cmd.exe /c 'cd /d C:\Development\tools\pxlspool && pnpm install'
-rsync -a "$mirror/pnpm-lock.yaml" "$src/pnpm-lock.yaml"
+rsync -a --chmod=F644 "$mirror/pnpm-lock.yaml" "$src/pnpm-lock.yaml"
 
 # While dev runs, keep syncing WSL-side edits to the mirror (for vite HMR).
 # Rust changes are synced but do not trigger an automatic rebuild, so re-run dev.sh.
 (
   while sleep 2; do
-    sync_mirror || true
+    # A source file may disappear during rsync. Recheck the mirror and
+    # retry on the next pass without stopping the development watcher.
+    sync_mirror reuse || true
   done
 ) &
 sync_loop=$!
