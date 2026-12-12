@@ -55,7 +55,8 @@ try {
       "@tauri-apps/api/core": resolve("tests/ui/tauri.mjs"),
       "@tauri-apps/api/window": resolve("tests/ui/tauri.mjs"),
     } },
-    server: { host: "127.0.0.1", port: 0, watch: { ignored: ["**/src-tauri/**"] } },
+    // Vite's WebSocket ping can start after the fixture begins tracking page intervals.
+    server: { host: "127.0.0.1", port: 0, ws: false, watch: { ignored: ["**/src-tauri/**"] } },
   });
   await server.listen();
   const url = `${server.resolvedUrls.local[0]}tests/ui/fixture.html`;
