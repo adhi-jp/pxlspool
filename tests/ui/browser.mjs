@@ -631,6 +631,132 @@ function assertEvenWithin(region, maxX, maxY, label) {
 
 const japaneseSettings = () => { mock.settings.language = "ja"; };
 
+async function atAppSize(width, height, run) {
+  const app = find("#app");
+  const style = app.getAttribute("style");
+  Object.assign(app.style, { width: `${width}px`, height: `${height}px` });
+  try {
+    await run(app);
+  } finally {
+    if (style === null) app.removeAttribute("style");
+    else app.setAttribute("style", style);
+  }
+}
+
+function visibleBox(element, bounds, label) {
+  assert(element, `${label} is missing`);
+  const box = element.getBoundingClientRect();
+  const fits = box.left >= bounds.left && box.right <= bounds.right && box.top >= bounds.top && box.bottom <= bounds.bottom;
+  assert(box.width > 0 && box.height > 0 && fits && getComputedStyle(element).visibility === "visible",
+    `${label} is clipped: ${JSON.stringify(box)} within ${JSON.stringify(bounds)}`);
+  return box;
+}
+
+const overlap = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+const belowCaption = (app) => {
+  const bounds = app.getBoundingClientRect();
+  const { left, right, bottom } = bounds;
+  const caption = visibleBox(find(".titlebar"), bounds, "Window caption");
+  return { left, right, top: caption.bottom, bottom };
+};
+
+for (const [width, height] of [[320, 200], [420, 336]]) {
+  await test(`the selected region details fit at ${width} × ${height}`, () => atAppSize(width, height, async (app) => {
+    await click(modeRadio("region"));
+    mock.handlers.set("select_region", () => firstRegion);
+    await click(regionButton());
+    const content = find(".content");
+    const summary = find(".region-summary");
+    assert(summary?.textContent.includes("1280 × 720"), "Selected region details missing");
+    summary.scrollIntoView({ block: "nearest" });
+    visibleBox(summary, content.getBoundingClientRect(), "Selected region details");
+    assert(summary.scrollWidth <= summary.clientWidth && summary.scrollHeight <= summary.clientHeight,
+      "Selected region details are truncated");
+    assert(app.scrollWidth === app.clientWidth && content.scrollWidth === content.clientWidth, "Recorder scrolls sideways");
+  }));
+}
+
+await test("a focused target fits and recording controls stay visible while content scrolls", () =>
+  atAppSize(320, 200, async (app) => {
+    await click(modeRadio("region"));
+    mock.handlers.set("select_region", () => firstRegion);
+    await click(regionButton());
+    const content = find(".content");
+    const picker = find("#monitor");
+    content.scrollTop = content.scrollHeight;
+    picker.focus();
+    await frame();
+    assert(document.activeElement === picker, "Target picker did not take focus");
+    const area = belowCaption(app);
+    const target = visibleBox(picker, content.getBoundingClientRect(), "Focused target picker");
+    const start = visibleBox(find(".record-button"), area, "Start recording button");
+    assert(!overlap(target, start), "Start button covers the focused target picker");
+    await click(find(".record-button"));
+    mock.status = { ...idle, recording: true, warning: "The recording is expected to exceed 4 GB (about 5.2 GB at the limit of 3600 seconds). Review --max-duration" };
+    await poll();
+    const assertRecordingVisible = () => {
+      const stop = visibleBox(find(".record-button"), area, "Stop recording button");
+      const timer = visibleBox(find(".recording"), area, "Elapsed time");
+      assert(!overlap(stop, timer), "Stop button covers the elapsed time");
+    };
+    content.scrollTop = 0;
+    assertRecordingVisible();
+    content.scrollTop = content.scrollHeight;
+    assert(content.scrollTop > 0, "Recording content did not scroll");
+    assertRecordingVisible();
+  }));
+
+for (const language of ["en", "ja"]) {
+  await test(`target and recording controls fit the default window in ${language}`, () => atAppSize(640, 336, async (app) => {
+    assert(document.documentElement.lang === language, "Recorder language was not applied");
+    const area = belowCaption(app);
+    const button = find(".record-button");
+    const initial = visibleBox(button, area, "Start recording button");
+    const assertActionPosition = () => {
+      const box = visibleBox(button, area, "Recording button");
+      assert(Math.abs(box.left - initial.left) < 1 && Math.abs(box.top - initial.top) < 1,
+        "Recording button moved when the target or recording state changed");
+    };
+    const modes = [...document.querySelectorAll(".segment-face")];
+    assert(modes.length === 3, "Capture mode controls missing");
+    for (const mode of modes) {
+      visibleBox(mode, area, "Capture mode label");
+      visibleBox(mode.querySelector("svg"), area, "Capture mode icon");
+    }
+    mock.handlers.set("select_region", () => firstRegion);
+    mock.handlers.set("stop_recording", () => savedFile);
+    for (const mode of ["monitor", "window", "region"]) {
+      await click(modeRadio(mode));
+      if (mode === "region") await click(regionButton());
+      assertActionPosition();
+      await click(button);
+      assertActionPosition();
+      const content = visibleBox(find(".content"), area, "Recorder content");
+      visibleBox(find(mode === "window" ? "#window" : "#monitor"), content, "Target picker");
+      const summary = visibleBox(find(".summary"), area, "Saved settings summary");
+      const timer = visibleBox(find(".recording"), area, "Elapsed time");
+      const action = button.getBoundingClientRect();
+      assert(!overlap(summary, action) && !overlap(timer, action) && !overlap(summary, timer),
+        "Settings, timer and recording button must stay clear of one another");
+      await click(button);
+    }
+  }), { setup: () => { mock.settings.language = language; } });
+}
+
+for (const ratio of [1, 1.5]) {
+  await overlayTest(`the bottom-edge dimensions stay visible beside the toolbar at ${ratio * 100}% scale`, async () => {
+    await drag([innerWidth - 84, innerHeight - 6], [innerWidth, innerHeight]);
+    await frame(); // Let the measured badge and toolbar sizes update their positions.
+    const bounds = surface().getBoundingClientRect();
+    const badge = find(".badge");
+    const dimensions = visibleBox(badge, bounds, "Region dimensions badge");
+    const toolbar = visibleBox(find(".toolbar"), bounds, "Region toolbar");
+    assert(!overlap(dimensions, toolbar), "Dimensions overlap the region toolbar");
+    const hit = document.elementFromPoint(dimensions.left + dimensions.width / 2, dimensions.top + dimensions.height / 2);
+    assert(surface().contains(hit) && !badge.contains(hit), "Pointer hit the dimensions badge instead of the overlay");
+  }, ratio);
+}
+
 await test("localized diagnostics match Rust messages and preserve file details", () => checkDiagnostics(assert));
 
 await test("Japanese recording status preserves the warning values, save path and announcement", async () => {

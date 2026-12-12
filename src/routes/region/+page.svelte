@@ -54,15 +54,6 @@
   let toolbarAbove = $derived(
     !!box && box.top + box.height + gap + toolbarHeight > innerHeight - margin,
   );
-  // The badge goes outside the selection top-left; inside if there is no room above or the toolbar is above.
-  let badgePosition = $derived.by(() => {
-    if (!box) return undefined;
-    const above = box.top - gap - badgeHeight;
-    return {
-      left: clamp(box.left, margin, innerWidth - badgeWidth - margin),
-      top: above >= margin && !toolbarAbove ? above : box.top + gap,
-    };
-  });
   // The toolbar goes outside the bottom-right; above if it does not fit below; inside bottom-right if not above either.
   let toolbarPosition = $derived.by(() => {
     if (!box) return undefined;
@@ -73,6 +64,26 @@
       left: clamp(box.left + box.width - toolbarWidth, margin, innerWidth - toolbarWidth - margin),
       top: clamp(top, margin, innerHeight - toolbarHeight - margin),
     };
+  });
+  let badgePosition = $derived.by(() => {
+    if (!box || !toolbarPosition) return undefined;
+    const left = clamp(box.left, margin, innerWidth - badgeWidth - margin);
+    const maxTop = innerHeight - badgeHeight - margin;
+    const above = box.top - gap - badgeHeight;
+    let top = clamp(!toolbarAbove && above >= margin ? above : box.top + gap, margin, maxTop);
+    const toolbarBottom = toolbarPosition.top + toolbarHeight;
+
+    // When both elements run out of room below the selection, clear the toolbar first.
+    if (
+      left < toolbarPosition.left + toolbarWidth + gap &&
+      left + badgeWidth + gap > toolbarPosition.left &&
+      top < toolbarBottom + gap &&
+      top + badgeHeight + gap > toolbarPosition.top
+    ) {
+      const aboveToolbar = toolbarPosition.top - gap - badgeHeight;
+      top = clamp(aboveToolbar >= margin ? aboveToolbar : toolbarBottom + gap, margin, maxTop);
+    }
+    return { left, top };
   });
 
   // Focus the drag surface for screen readers. Key input is handled for the whole window, so
@@ -326,25 +337,27 @@
   /* Put color-scheme here, not on :root (on the root it can make the backdrop opaque) */
   .overlay {
     --dim: rgb(8 12 18 / 50%);
-    --edge: #0f6cbd;
-    --accent: #0f6cbd;
-    --accent-hover: #115ea3;
-    --accent-pressed: #0c3b5e;
-    --accent-text: #0f6cbd;
-    --focus: #005fb8;
+    --edge: #7191ff;
+    --edge-halo: rgb(14 22 42 / 85%);
+    --accent: #3453c7;
+    --accent-hover: #2945b5;
+    --accent-pressed: #21388f;
+    --accent-text: #2846b5;
+    --focus: #3453c7;
     --surface: #ffffff;
-    --surface-subtle: #f8fafc;
-    --panel-border: #d7dde5;
-    --control-border: #808a99;
-    --text: #18202b;
-    --text-muted: #566274;
-    --shadow: 0 12px 32px rgb(16 24 40 / 22%), 0 2px 8px rgb(16 24 40 / 14%);
+    --surface-subtle: #eef0f5;
+    --panel-border: #dce1e9;
+    --control-border: #838b9c;
+    --text: #192133;
+    --text-muted: #505c70;
+    --shadow: 0 8px 24px rgb(16 24 40 / 22%), 0 1px 4px rgb(16 24 40 / 16%);
+    --font: "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", Meiryo, sans-serif;
     color-scheme: light;
     position: fixed;
     inset: 0;
     overflow: hidden;
     color: var(--text);
-    font-family: "Yu Gothic UI", "Segoe UI", Meiryo, sans-serif;
+    font-family: var(--font);
     font-size: 13px;
     line-height: 1.5;
     cursor: crosshair;
@@ -364,6 +377,7 @@
     position: absolute;
     box-shadow:
       0 0 0 1px var(--edge),
+      0 0 0 2px var(--edge-halo),
       0 0 0 100vmax var(--dim);
     cursor: move;
   }
@@ -458,13 +472,10 @@
   .hint,
   .badge {
     position: absolute;
-    border: 1px solid color-mix(in srgb, var(--panel-border) 70%, transparent);
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--surface) 88%, transparent);
+    border: 1px solid var(--panel-border);
+    background: var(--surface);
     box-shadow: var(--shadow);
-    backdrop-filter: blur(12px);
     pointer-events: none;
-    white-space: nowrap;
   }
 
   .hint {
@@ -472,12 +483,10 @@
     top: 24px;
     left: 50%;
     max-width: calc(100% - 32px);
-    padding: 8px 16px;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: center;
-    gap: 4px 12px;
+    padding: 9px 16px;
+    border-radius: 10px;
+    display: grid;
+    gap: 3px;
     overflow: hidden;
     text-align: center;
     white-space: normal;
@@ -486,20 +495,24 @@
   }
 
   .hint-title {
+    font-size: 14px;
     font-weight: 600;
   }
 
   .hint-keys {
     color: var(--text-muted);
+    font-size: 12px;
   }
 
   /* Keep the badge shadow small so it does not bleed onto the bright screen inside */
   .badge {
-    padding: 2px 10px;
+    padding: 3px 8px;
+    border-radius: 6px;
     box-shadow: 0 1px 4px rgb(0 0 0 / 24%);
     font-size: 12px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
   .toolbar {
@@ -537,7 +550,7 @@
     border-radius: 6px;
     color: white;
     background: var(--accent);
-    font: 600 13px/1.5 "Yu Gothic UI", "Segoe UI", Meiryo, sans-serif;
+    font: 600 13px/1.5 var(--font);
     cursor: pointer;
     transition:
       background-color 120ms ease-out,
@@ -583,16 +596,18 @@
   @media (prefers-color-scheme: dark) {
     .overlay {
       --dim: rgb(0 0 0 / 55%);
-      --edge: #60a5fa;
-      --accent-text: #60a5fa;
-      --focus: #60a5fa;
-      --surface: #202327;
-      --surface-subtle: #282c31;
-      --panel-border: #3d434c;
-      --control-border: #6f7884;
-      --text: #f3f5f7;
-      --text-muted: #b6bec9;
-      --shadow: 0 14px 36px rgb(0 0 0 / 52%), 0 2px 10px rgb(0 0 0 / 36%);
+      --accent: #3b5bd5;
+      --accent-hover: #4765dc;
+      --accent-pressed: #3651bf;
+      --accent-text: #b0c0ff;
+      --focus: #a8baff;
+      --surface: #20242e;
+      --surface-subtle: #292f3d;
+      --panel-border: #393f4f;
+      --control-border: #7a8499;
+      --text: #f0f3fa;
+      --text-muted: #b9c1d2;
+      --shadow: 0 8px 24px rgb(0 0 0 / 50%), 0 1px 4px rgb(0 0 0 / 36%);
       color-scheme: dark;
     }
   }

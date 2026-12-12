@@ -825,55 +825,47 @@
     {#if page === "main"}
       <div class="main-view">
         <fieldset class="target" disabled={busy || recording || selectingRegion}>
-          <legend class="visually-hidden">{messages.recordingTarget}</legend>
-          <div class="target-head">
-            <div class="segmented">
-              <label class="segment">
-                <input
-                  class="visually-hidden"
-                  type="radio"
-                  name="capture-mode"
-                  value="monitor"
-                  bind:group={captureMode}
-                />
-                <span class="segment-face">
-                  <Icon name="desktop" />
-                  {messages.monitor}
-                </span>
-              </label>
-              <label class="segment">
-                <input
-                  class="visually-hidden"
-                  type="radio"
-                  name="capture-mode"
-                  value="window"
-                  bind:group={captureMode}
-                />
-                <span class="segment-face">
-                  <Icon name="window" />
-                  {messages.window}
-                </span>
-              </label>
-              <label class="segment">
-                <input
-                  class="visually-hidden"
-                  type="radio"
-                  name="capture-mode"
-                  value="region"
-                  bind:group={captureMode}
-                />
-                <span class="segment-face">
-                  <Icon name="region" />
-                  {messages.region}
-                </span>
-              </label>
-            </div>
-            {#if captureMode === "region"}
-              {@const summary = currentRegion
-                ? messages.regionSummary(currentRegion)
-                : messages.noRegion}
-              <p class="region-summary" id="region-summary" title={summary}>{summary}</p>
-            {/if}
+          <legend class="target-label">{messages.recordingTarget}</legend>
+          <div class="segmented">
+            <label class="segment">
+              <input
+                class="visually-hidden"
+                type="radio"
+                name="capture-mode"
+                value="monitor"
+                bind:group={captureMode}
+              />
+              <span class="segment-face">
+                <Icon name="desktop" />
+                {messages.monitor}
+              </span>
+            </label>
+            <label class="segment">
+              <input
+                class="visually-hidden"
+                type="radio"
+                name="capture-mode"
+                value="window"
+                bind:group={captureMode}
+              />
+              <span class="segment-face">
+                <Icon name="window" />
+                {messages.window}
+              </span>
+            </label>
+            <label class="segment">
+              <input
+                class="visually-hidden"
+                type="radio"
+                name="capture-mode"
+                value="region"
+                bind:group={captureMode}
+              />
+              <span class="segment-face">
+                <Icon name="region" />
+                {messages.region}
+              </span>
+            </label>
           </div>
 
           {#if captureMode !== "window"}
@@ -915,6 +907,12 @@
                   </button>
                 {/if}
               </div>
+              {#if captureMode === "region"}
+                {@const summary = currentRegion
+                  ? messages.regionSummary(currentRegion)
+                  : messages.noRegion}
+                <p class="region-summary" id="region-summary" title={summary}>{summary}</p>
+              {/if}
             </div>
           {:else}
             <div class="field">
@@ -941,7 +939,7 @@
                 </select>
                 <button
                   type="button"
-                  class="ghost refresh"
+                  class="secondary refresh"
                   bind:this={refreshButton}
                   aria-label={messages.refreshWindows}
                   title={messages.refreshWindows}
@@ -954,56 +952,36 @@
           {/if}
         </fieldset>
 
-        <button
-          class="record-button"
-          class:stop={recording}
-          bind:this={recordButton}
-          disabled={busy || selectingRegion || (!recording && !targetIsSelected())}
-          onclick={toggleRecording}
-        >
-          <Icon name={recording ? "stop" : "record"} />
-          {busy ? messages.processing : recording ? messages.stopRecording : messages.startRecording}
-        </button>
+        {#if savedPath || displayedWarning || displayedError}
+          <div class="status">
+            {#if savedPath}
+              <div class="saved-row">
+                <p class="saved" title={savedPath}>
+                  {savedPrefix}
+                  {savedPath}
+                </p>
+                <button
+                  type="button"
+                  class="secondary"
+                  bind:this={revealButton}
+                  disabled={busy || recording}
+                  onclick={revealSavedFile}
+                >
+                  <Icon name="folderOpen" />
+                  {messages.openFolder}
+                </button>
+              </div>
+            {/if}
 
-        <div class="status">
-          {#if settingsLoaded}
-            <p class="summary">{settingsSummary}</p>
-          {/if}
+            {#if displayedWarning}
+              <p class="warning">{displayedWarning}</p>
+            {/if}
 
-          {#if recording && !busy}
-            <p class="recording">
-              <span class="dot" aria-hidden="true"></span>
-              {messages.recording} {formatElapsed(elapsedSeconds)}
-            </p>
-          {/if}
-
-          {#if savedPath}
-            <div class="saved-row">
-              <p class="saved" title={savedPath}>
-                {savedPrefix}
-                {savedPath}
-              </p>
-              <button
-                type="button"
-                class="secondary"
-                bind:this={revealButton}
-                disabled={busy || recording}
-                onclick={revealSavedFile}
-              >
-                <Icon name="folderOpen" />
-                {messages.openFolder}
-              </button>
-            </div>
-          {/if}
-
-          {#if displayedWarning}
-            <p class="warning">{displayedWarning}</p>
-          {/if}
-
-          {#if displayedError}
-            <p class="error" role="alert">{displayedError}</p>
-          {/if}
-        </div>
+            {#if displayedError}
+              <p class="error" role="alert">{displayedError}</p>
+            {/if}
+          </div>
+        {/if}
       </div>
     {:else}
       <section
@@ -1029,7 +1007,7 @@
           aria-labelledby="settings-heading"
           disabled={busy || recording || !settingsLoaded}
         >
-          <div class="field field-wide">
+          <div class="field">
             <label for="language">{messages.language}</label>
             <select
               id="language"
@@ -1049,67 +1027,69 @@
             </select>
           </div>
 
-          <div class="field">
-            <label for="codec">{messages.codec}</label>
-            <select
-              id="codec"
-              value={settings.codec}
-              onchange={(event) =>
-                void changeSetting("codec", event.currentTarget.value as Codec)}
-            >
-              {#if supportsBaseSelect}
-                <button type="button">
-                  <selectedcontent></selectedcontent>
-                  <Icon name="chevronDown" />
-                </button>
-              {/if}
-              <option value="h264">{messages.codecLabels.h264} (MP4)</option>
-              <option value="hevc">{messages.codecLabels.hevc} (MP4)</option>
-              <option value="lossless">{messages.codecLabels.lossless} (MKV)</option>
-            </select>
+          <div class="encoding-fields">
+            <div class="field">
+              <label for="codec">{messages.codec}</label>
+              <select
+                id="codec"
+                value={settings.codec}
+                onchange={(event) =>
+                  void changeSetting("codec", event.currentTarget.value as Codec)}
+              >
+                {#if supportsBaseSelect}
+                  <button type="button">
+                    <selectedcontent></selectedcontent>
+                    <Icon name="chevronDown" />
+                  </button>
+                {/if}
+                <option value="h264">{messages.codecLabels.h264} (MP4)</option>
+                <option value="hevc">{messages.codecLabels.hevc} (MP4)</option>
+                <option value="lossless">{messages.codecLabels.lossless} (MKV)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="preset">{messages.qualityPreset}</label>
+              <select
+                id="preset"
+                value={settings.preset}
+                disabled={settings.codec === "lossless"}
+                onchange={(event) =>
+                  void changeSetting("preset", event.currentTarget.value as Preset)}
+              >
+                {#if supportsBaseSelect}
+                  <button type="button">
+                    <selectedcontent></selectedcontent>
+                    <Icon name="chevronDown" />
+                  </button>
+                {/if}
+                <option value="low">{messages.presetLabels.low}</option>
+                <option value="standard">{messages.presetLabels.standard}</option>
+                <option value="high">{messages.presetLabels.high}</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="fps">{messages.frameRate}</label>
+              <select
+                id="fps"
+                value={settings.fps}
+                onchange={(event) =>
+                  void changeSetting("fps", Number(event.currentTarget.value))}
+              >
+                {#if supportsBaseSelect}
+                  <button type="button">
+                    <selectedcontent></selectedcontent>
+                    <Icon name="chevronDown" />
+                  </button>
+                {/if}
+                <option value={30}>30 fps</option>
+                <option value={60}>60 fps</option>
+              </select>
+            </div>
           </div>
 
           <div class="field">
-            <label for="preset">{messages.qualityPreset}</label>
-            <select
-              id="preset"
-              value={settings.preset}
-              disabled={settings.codec === "lossless"}
-              onchange={(event) =>
-                void changeSetting("preset", event.currentTarget.value as Preset)}
-            >
-              {#if supportsBaseSelect}
-                <button type="button">
-                  <selectedcontent></selectedcontent>
-                  <Icon name="chevronDown" />
-                </button>
-              {/if}
-              <option value="low">{messages.presetLabels.low}</option>
-              <option value="standard">{messages.presetLabels.standard}</option>
-              <option value="high">{messages.presetLabels.high}</option>
-            </select>
-          </div>
-
-          <div class="field">
-            <label for="fps">{messages.frameRate}</label>
-            <select
-              id="fps"
-              value={settings.fps}
-              onchange={(event) =>
-                void changeSetting("fps", Number(event.currentTarget.value))}
-            >
-              {#if supportsBaseSelect}
-                <button type="button">
-                  <selectedcontent></selectedcontent>
-                  <Icon name="chevronDown" />
-                </button>
-              {/if}
-              <option value={30}>30 fps</option>
-              <option value={60}>60 fps</option>
-            </select>
-          </div>
-
-          <div class="field field-wide">
             <label for="save-dir">{messages.saveFolder}</label>
             <form class="inline" onsubmit={submitSaveDir}>
               <input id="save-dir" type="text" bind:value={saveDirDraft} />
@@ -1159,7 +1139,7 @@
             </label>
           </div>
 
-          <div class="field field-wide">
+          <div class="field">
             <span class="field-label" id="hotkey-label">{messages.recordingHotkey}</span>
             <div class="inline">
               <button
@@ -1208,39 +1188,67 @@
       </section>
     {/if}
   </main>
+  {#if page === "main"}
+    <div class="action-bar">
+      <div class="action-details">
+        {#if recording && !busy}
+          <p class="recording">
+            <span class="dot" aria-hidden="true"></span>
+            {messages.recording}
+            <span class="elapsed">{formatElapsed(elapsedSeconds)}</span>
+          </p>
+        {/if}
+        {#if settingsLoaded}
+          <p class="summary">{settingsSummary}</p>
+        {/if}
+      </div>
+
+      <button
+        type="button"
+        class="record-button"
+        class:stop={recording}
+        bind:this={recordButton}
+        disabled={busy || selectingRegion || (!recording && !targetIsSelected())}
+        onclick={toggleRecording}
+      >
+        <Icon name={recording ? "stop" : "record"} />
+        {busy ? messages.processing : recording ? messages.stopRecording : messages.startRecording}
+      </button>
+    </div>
+  {/if}
   <p class="visually-hidden" role="status">{announcement}</p>
 </div>
 
 <style>
   :global(:root) {
-    --canvas: #f3f5f8;
+    --canvas: #f6f7fa;
     --surface: #ffffff;
-    --surface-subtle: #f8fafc;
-    --panel-border: #d7dde5;
-    --control-border: #808a99;
-    --text: #18202b;
-    --text-muted: #566274;
-    --accent: #0f6cbd;
-    --accent-text: #0f6cbd;
-    --accent-soft: #e5f1fb;
-    --accent-hover: #115ea3;
-    --accent-pressed: #0c3b5e;
-    --danger: #c42b1c;
-    --danger-solid: #c42b1c;
-    --danger-hover: #a82315;
-    --danger-ring: rgb(196 43 28 / 28%);
-    --success: #107c10;
-    --error-bg: #fde7e9;
-    --success-bg: #eaf6ea;
-    --warning: #7a4b00;
-    --warning-border: #b87400;
-    --warning-bg: #fff4ce;
-    --focus: #005fb8;
+    --surface-subtle: #eef0f5;
+    --panel-border: #dce1e9;
+    --control-border: #838b9c;
+    --text: #192133;
+    --text-muted: #505c70;
+    --accent: #3453c7;
+    --accent-text: #2846b5;
+    --accent-soft: #e7edff;
+    --accent-hover: #2945b5;
+    --accent-pressed: #21388f;
+    --danger: #a32338;
+    --danger-solid: #b5253e;
+    --danger-hover: #992139;
+    --success: #247150;
+    --error-bg: #fff0f2;
+    --success-bg: #e9f5ee;
+    --warning: #755015;
+    --warning-border: #996320;
+    --warning-bg: #fff4db;
+    --focus: #3453c7;
+    --font: "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", Meiryo, sans-serif;
     --picker-surface: var(--surface);
     --picker-shadow:
       0 12px 32px rgb(16 24 40 / 16%), 0 2px 8px rgb(16 24 40 / 10%);
     color-scheme: light;
-    font-family: "Yu Gothic UI", "Segoe UI", Meiryo, sans-serif;
+    font-family: var(--font);
     color: var(--text);
     background: var(--canvas);
     font-synthesis: none;
@@ -1257,14 +1265,16 @@
     margin: 0;
     color: var(--text);
     background: var(--canvas);
-    font-family: "Yu Gothic UI", "Segoe UI", Meiryo, sans-serif;
     font-size: 13px;
     font-weight: 400;
     line-height: 1.5;
   }
 
-  /* Keep the title bar fixed and scroll only the area below it */
+  /* Keep the caption and recording action outside the scrolling content. */
   .app {
+    --gutter: clamp(12px, 4cqi, 24px);
+    --control-height: 36px;
+    container: recorder / size;
     height: 100%;
     display: flex;
     flex-direction: column;
@@ -1278,22 +1288,26 @@
     min-height: 0;
     flex: 1 1 auto;
     overflow: auto;
+    scroll-padding-block: 4px;
+    scrollbar-width: thin;
   }
 
   .main-view {
-    padding: 16px;
+    padding: 16px var(--gutter) 6px;
     display: grid;
-    gap: 12px;
+    gap: 8px;
   }
 
   .settings-page {
-    padding: 8px 16px 16px;
+    padding: 14px var(--gutter) 18px;
     display: grid;
     gap: 12px;
   }
 
   .page-header {
     min-width: 0;
+    padding-bottom: 9px;
+    border-bottom: 1px solid var(--panel-border);
     display: flex;
     align-items: center;
     gap: 8px;
@@ -1302,7 +1316,7 @@
   h1 {
     min-width: 0;
     margin: 0;
-    font-size: 16px;
+    font-size: 18px;
     font-weight: 600;
     line-height: 1.5;
   }
@@ -1337,78 +1351,92 @@
     gap: 8px;
   }
 
-  /* Put the region summary beside the mode switch so region mode does not change the height */
-  .target-head {
-    min-width: 0;
-    display: flex;
-    align-items: center;
-    gap: 12px;
+  .target-label {
+    margin-bottom: 8px;
+    padding: 0;
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 20px;
   }
 
   .region-summary {
     min-width: 0;
-    overflow: hidden;
+    padding-inline: 2px;
     color: var(--text-muted);
+    font-size: 12px;
     font-variant-numeric: tabular-nums;
-    line-height: 20px;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    line-height: 18px;
+    overflow-wrap: anywhere;
   }
 
   .segmented {
-    flex: none;
-    box-sizing: border-box;
-    height: 32px;
-    padding: 2px;
-    border: 1px solid var(--control-border);
-    border-radius: 6px;
-    display: flex;
-    gap: 2px;
-    background: var(--surface);
+    min-width: 0;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
   }
 
   .segment {
     position: relative;
+    min-width: 0;
     display: flex;
     cursor: pointer;
   }
 
   .segment-face {
-    height: 26px;
-    padding: 0 12px;
-    border-radius: 4px;
+    box-sizing: border-box;
+    min-width: 0;
+    min-height: 60px;
+    padding: 4px;
+    border: 1px solid var(--control-border);
+    border-radius: 8px;
     display: flex;
+    flex: 1;
+    flex-direction: column;
     align-items: center;
-    gap: 6px;
+    justify-content: center;
+    gap: 4px;
     color: var(--text);
-    line-height: 1;
+    background: var(--surface);
+    line-height: 16px;
     white-space: nowrap;
     transition:
       background-color 120ms ease-out,
+      border-color 120ms ease-out,
       color 120ms ease-out;
   }
 
+  .segment-face :global(svg) {
+    width: 20px;
+    height: 20px;
+    flex: none;
+  }
+
   .segment input:not(:checked, :disabled) + .segment-face:hover {
-    background: color-mix(in srgb, var(--text) 6%, transparent);
+    border-color: var(--accent-text);
+    background: var(--surface-subtle);
   }
 
   .segment input:checked + .segment-face {
+    border-color: currentColor;
     color: var(--accent-text);
     background: var(--accent-soft);
+    box-shadow: inset 0 0 0 1px currentColor;
     font-weight: 600;
   }
 
   .segment input:disabled + .segment-face {
     color: var(--text-muted);
+    background: var(--surface-subtle);
   }
 
-  .segment input:checked:disabled + .segment-face {
-    background: color-mix(in srgb, var(--text) 8%, transparent);
+  .segment input:disabled:not(:checked) + .segment-face {
+    border-color: var(--panel-border);
   }
 
   .segment input:focus-visible + .segment-face {
     outline: 2px solid var(--focus);
-    outline-offset: 0;
+    outline-offset: 2px;
   }
 
   .checkbox {
@@ -1437,21 +1465,30 @@
 
   .settings {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    column-gap: 16px;
-    row-gap: 12px;
+    gap: 14px;
   }
 
-  .field-wide {
-    grid-column: 1 / -1;
+  .encoding-fields {
+    min-width: 0;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    align-items: end;
+    gap: 12px;
+  }
+
+  .settings .field > label,
+  .settings .field-label {
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
   }
 
   .checkbox-grid {
-    grid-column: 1 / -1;
     min-width: 0;
+    padding-block: 6px;
+    border-block: 1px solid var(--panel-border);
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 4px 16px;
+    gap: 2px 16px;
   }
 
   .inline {
@@ -1466,13 +1503,13 @@
     box-sizing: border-box;
     width: 100%;
     min-width: 0;
-    height: 32px;
-    padding: 0 10px;
+    height: var(--control-height);
+    padding: 0 11px;
     border: 1px solid var(--control-border);
-    border-radius: 6px;
+    border-radius: 7px;
     color: var(--text);
     background: var(--surface);
-    font: 400 13px/1.5 "Yu Gothic UI", "Segoe UI", Meiryo, sans-serif;
+    font: 400 13px/1.5 var(--font);
     transition:
       background-color 120ms ease-out,
       border-color 120ms ease-out,
@@ -1550,8 +1587,7 @@
       /* Up to 5 items: rows 34px × 5 + row gaps 2px × 4 + top and bottom padding 4px × 2
          + top and bottom border 1px × 2 = 188px. With position-area set, the containing block is
          the area from below the select to the window bottom, so fitting in 100% minus top/bottom margin
-         4px × 2 keeps it inside the window. It always opens below the select and
-         never flips upward to cover the title bar or the select */
+         4px × 2 keeps it inside the window. Target lists always open below the select. */
       position-area: block-end span-inline-end;
       position-try-fallbacks: none;
       max-block-size: min(188px, calc(100% - 8px));
@@ -1574,6 +1610,18 @@
         display 120ms allow-discrete;
     }
 
+    /* Exclude the caption when comparing available space and sizing the list above a setting. */
+    @position-try --settings-above {
+      position-area: block-start span-inline-end;
+      inset-block: 32px 0;
+      max-block-size: min(188px, calc(100% - 32px - 8px));
+    }
+
+    .settings select::picker(select) {
+      position-try-fallbacks: --settings-above;
+      position-try-order: most-height;
+    }
+
     ::picker(select):popover-open {
       opacity: 1;
       transform: translateY(0);
@@ -1592,7 +1640,7 @@
       gap: 8px;
       color: var(--text);
       background: transparent;
-      font: 400 13px/1.35 "Yu Gothic UI", "Segoe UI", Meiryo, sans-serif;
+      font: 400 13px/1.35 var(--font);
       white-space: normal;
       overflow-wrap: anywhere;
       transition:
@@ -1652,10 +1700,10 @@
   button {
     box-sizing: border-box;
     border: 1px solid var(--accent);
-    border-radius: 6px;
+    border-radius: 7px;
     color: white;
     background: var(--accent);
-    font: 600 13px/1.5 "Yu Gothic UI", "Segoe UI", Meiryo, sans-serif;
+    font: 600 13px/1.5 var(--font);
     cursor: pointer;
     transition:
       background-color 120ms ease-out,
@@ -1677,8 +1725,8 @@
 
   button.secondary {
     flex: none;
-    height: 32px;
-    padding: 0 12px;
+    height: var(--control-height);
+    padding: 0 11px;
     border-color: var(--control-border);
     display: inline-flex;
     align-items: center;
@@ -1725,9 +1773,9 @@
     background: transparent;
   }
 
-  .refresh,
+  button.refresh,
   .icon-button {
-    width: 32px;
+    width: var(--control-height);
     padding: 0;
     flex: none;
     justify-content: center;
@@ -1771,21 +1819,44 @@
     flex: 1;
   }
 
+  .action-bar {
+    box-sizing: border-box;
+    flex: none;
+    padding: 10px var(--gutter);
+    border-top: 1px solid var(--panel-border);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(148px, 30cqi, 176px);
+    align-items: end;
+    gap: 12px;
+    background: var(--surface);
+  }
+
+  .action-details {
+    min-width: 0;
+    display: grid;
+    align-self: center;
+    gap: 3px;
+  }
+
   .record-button {
     width: 100%;
     height: 44px;
-    padding: 0 16px;
+    padding: 0 8px;
+    border-radius: 8px;
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 8px;
+    gap: 7px;
     font-size: 14px;
+  }
+
+  .record-button :global(svg) {
+    flex: none;
   }
 
   button.stop {
     border-color: var(--danger-solid);
     background: var(--danger-solid);
-    box-shadow: 0 0 0 2px var(--danger-ring);
   }
 
   button.stop:hover:not(:disabled) {
@@ -1796,9 +1867,6 @@
   button.stop:active:not(:disabled) {
     border-color: var(--danger-hover);
     background: var(--danger-hover);
-    box-shadow:
-      0 0 0 2px var(--danger-ring),
-      inset 0 1px 2px rgb(0 0 0 / 20%);
   }
 
   button:disabled,
@@ -1809,10 +1877,6 @@
     background: var(--surface-subtle);
     cursor: default;
     opacity: 1;
-  }
-
-  button.stop:disabled {
-    box-shadow: none;
   }
 
   fieldset:disabled,
@@ -1837,54 +1901,51 @@
     margin: 0;
   }
 
-  /* Reserve height for the status area so the layout does not shift when its content changes */
   .status {
-    min-height: 80px;
+    min-width: 0;
     display: grid;
     align-content: start;
     gap: 8px;
   }
 
   .summary {
-    overflow: hidden;
     color: var(--text-muted);
-    line-height: 20px;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    font-size: 12px;
+    line-height: 16px;
+    text-wrap: balance;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
   }
 
   .recording {
-    box-sizing: border-box;
-    width: fit-content;
-    height: 32px;
-    padding: 0 12px;
-    border: 1px solid var(--danger);
-    border-radius: 999px;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     color: var(--danger);
-    background: var(--error-bg);
-    font-size: 15px;
+    font-size: 13px;
     font-weight: 600;
-    line-height: 1;
+    line-height: 18px;
+  }
+
+  .elapsed {
+    font-size: 16px;
     font-variant-numeric: tabular-nums;
   }
 
   .dot {
-    width: 9px;
-    height: 9px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
-    flex: 0 0 9px;
+    flex: none;
     background: var(--danger);
     animation: recording-pulse 1.2s ease-in-out infinite;
   }
 
   .saved-row {
     min-width: 0;
-    padding: 6px 6px 6px 10px;
-    border-left: 3px solid var(--success);
-    border-radius: 6px;
+    padding: 6px 8px 6px 10px;
+    border-inline-start: 3px solid var(--success);
+    border-radius: 7px;
     display: flex;
     align-items: center;
     flex-wrap: wrap;
@@ -1913,8 +1974,8 @@
 
   .error {
     padding: 6px 10px;
-    border-left: 3px solid var(--danger);
-    border-radius: 6px;
+    border-inline-start: 3px solid var(--danger);
+    border-radius: 7px;
     color: var(--danger);
     background: var(--error-bg);
     line-height: 20px;
@@ -1924,8 +1985,8 @@
 
   .warning {
     padding: 6px 10px;
-    border-left: 3px solid var(--warning-border);
-    border-radius: 6px;
+    border-inline-start: 3px solid var(--warning-border);
+    border-radius: 7px;
     color: var(--warning);
     background: var(--warning-bg);
     line-height: 20px;
@@ -1956,46 +2017,98 @@
     }
   }
 
-  @media (max-width: 519px) {
-    .settings,
+  @container recorder (max-width: 479px) {
+    .encoding-fields {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .encoding-fields > :last-child {
+      grid-column: 1 / -1;
+    }
+
     .checkbox-grid {
       grid-template-columns: minmax(0, 1fr);
     }
-
-    .checkbox-grid {
-      grid-column: auto;
-    }
   }
 
-  /* Keep the mode switch inside its column at the minimum window width */
-  @media (max-width: 359px) {
+  @container recorder (max-height: 240px) {
+    .main-view {
+      --control-height: 32px;
+      padding-block: 6px 4px;
+    }
+
+    .target-label {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      margin: -1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
+    .target {
+      gap: 5px;
+    }
+
+    .target .field {
+      gap: 3px;
+    }
+
+    .region-summary {
+      line-height: 16px;
+    }
+
+    .segmented {
+      gap: 6px;
+    }
+
     .segment-face {
-      padding-inline: 8px;
+      min-height: 32px;
+      padding: 2px;
+      flex-direction: row;
+      gap: 4px;
+      font-size: 12px;
+    }
+
+    .segment-face :global(svg) {
+      width: 16px;
+      height: 16px;
+    }
+
+    .action-bar {
+      padding-block: 8px;
+    }
+
+    .record-button {
+      height: 40px;
     }
   }
 
   @media (prefers-color-scheme: dark) {
     :global(:root) {
-      --canvas: #17191c;
-      --surface: #202327;
-      --surface-subtle: #282c31;
-      --panel-border: #3d434c;
-      --control-border: #6f7884;
-      --text: #f3f5f7;
-      --text-muted: #b6bec9;
-      --accent: #0f6cbd;
-      --accent-text: #60a5fa;
-      --accent-soft: #163a59;
-      --danger: #ff7a70;
-      --danger-solid: #c42b1c;
-      --danger-ring: rgb(255 122 112 / 30%);
-      --success: #54b054;
-      --error-bg: #44211f;
-      --success-bg: #18351e;
-      --warning: #f7c873;
-      --warning-border: #d9a441;
-      --warning-bg: #3d2f12;
-      --focus: #60a5fa;
+      --canvas: #171a22;
+      --surface: #20242e;
+      --surface-subtle: #292f3d;
+      --panel-border: #393f4f;
+      --control-border: #7a8499;
+      --text: #f0f3fa;
+      --text-muted: #b9c1d2;
+      --accent: #3b5bd5;
+      --accent-text: #b0c0ff;
+      --accent-soft: #273656;
+      --accent-hover: #4765dc;
+      --accent-pressed: #3651bf;
+      --danger: #ff9aaa;
+      --danger-solid: #b82e49;
+      --danger-hover: #a22740;
+      --success: #7acaa1;
+      --error-bg: #3c2530;
+      --success-bg: #20382f;
+      --warning: #ffd38a;
+      --warning-border: #c48d45;
+      --warning-bg: #392e22;
+      --focus: #a8baff;
       --picker-surface: var(--surface-subtle);
       --picker-shadow:
         0 14px 36px rgb(0 0 0 / 52%), 0 2px 10px rgb(0 0 0 / 36%);
@@ -2011,10 +2124,16 @@
 
   /* Forced colors remove shadows and color differences, so show the selected mode with system colors */
   @media (forced-colors: active) {
-    .segment input:checked + .segment-face,
-    .segment input:checked:disabled + .segment-face {
+    .segment input:checked + .segment-face {
+      forced-color-adjust: none;
+      border-color: SelectedItem;
       color: SelectedItemText;
       background: SelectedItem;
+      box-shadow: none;
+    }
+
+    .segment input:focus-visible + .segment-face {
+      outline-color: Highlight;
     }
   }
 

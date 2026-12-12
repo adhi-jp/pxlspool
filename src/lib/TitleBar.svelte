@@ -141,6 +141,7 @@
     justify-content: space-between;
     color: var(--text);
     background: var(--canvas);
+    box-shadow: inset 0 -1px var(--panel-border);
     user-select: none;
     cursor: default;
   }
@@ -152,13 +153,14 @@
     align-items: center;
     gap: 8px;
     font-size: 13px;
+    font-weight: 600;
     line-height: 1;
     white-space: nowrap;
   }
 
   .app-mark {
     flex: none;
-    color: var(--accent);
+    color: var(--accent-text);
   }
 
   .caption-buttons {
@@ -187,16 +189,17 @@
       color 120ms ease-out;
   }
 
+  button[aria-pressed="true"] {
+    color: var(--accent-text);
+    background: var(--accent-soft);
+  }
+
   button:hover {
     background: color-mix(in srgb, var(--text) 8%, transparent);
   }
 
   button:active {
     background: color-mix(in srgb, var(--text) 14%, transparent);
-  }
-
-  button[aria-pressed="true"] {
-    color: var(--accent-text);
   }
 
   button.close:hover {
