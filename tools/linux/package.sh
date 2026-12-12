@@ -6,7 +6,7 @@ output=${1:?output directory}
 release=${CARGO_TARGET_DIR:-src-tauri/target}/x86_64-unknown-linux-gnu/release
 version=$(node -p 'require("./package.json").version')
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-name=pxlspool_${version}_linux_x64
+name=pxlspool-${version}-linux-x64
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
 root=$work/$name

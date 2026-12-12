@@ -84,7 +84,7 @@ foreach ($installer in ($msi + $nsis)) {
 
 $output = Join-Path $env:RUNNER_TEMP 'release-prep'
 New-Item -ItemType Directory -Path $output | Out-Null
-$base = "pxlspool_${version}_windows_x64"
+$base = "pxlspool-${version}-windows-x64"
 Copy-Item -LiteralPath $msi[0].FullName -Destination "$output/$base.msi"
 Copy-Item -LiteralPath $nsis[0].FullName -Destination "$output/$base.exe"
 Copy-Item -LiteralPath "$binaries/ffmpeg-source.zip" -Destination $output

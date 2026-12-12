@@ -557,9 +557,10 @@ and test the app and [Windows FFmpeg sidecar](tools/ffmpeg/README.md), verify
 both installers and the extracted Linux archive, and save a `release-prep`
 artifact without publishing.
 
-For releases after `v0.1.1`, the workflow names the Windows installers
-`pxlspool_<version>_windows_x64.exe` and `pxlspool_<version>_windows_x64.msi`.
-The Linux archive keeps the name `pxlspool_<version>_linux_x64.tar.gz`.
+Releases after `v0.1.1` use hyphens in the download names.
+
+- Windows installers — `pxlspool-<version>-windows-x64.exe` and `pxlspool-<version>-windows-x64.msi`
+- Linux archive — `pxlspool-<version>-linux-x64.tar.gz`, which extracts to `pxlspool-<version>-linux-x64/`
 
 **Pushing a new stable tag such as `v0.1.1` publishes a GitHub Release
 automatically after all checks pass.** Restrict who can create `v*` tags

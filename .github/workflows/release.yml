@@ -148,7 +148,7 @@ jobs:
           export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=."$'\x1f'"--remap-path-prefix=$PWD=."$'\x1f'"--remap-path-prefix=$CARGO_TARGET_DIR=./target"
           pnpm tauri build --ci --no-bundle --target x86_64-unknown-linux-gnu -- --locked
           bash tools/linux/package.sh "$RUNNER_TEMP/linux"
-          hash=$(sha256sum "$RUNNER_TEMP/linux/pxlspool_${VERSION}_linux_x64.tar.gz")
+          hash=$(sha256sum "$RUNNER_TEMP/linux/pxlspool-${VERSION}-linux-x64.tar.gz")
           echo "hash=${hash%% *}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -170,7 +170,7 @@ jobs:
       - name: Test the extracted Linux archive on a fresh runner
         timeout-minutes: 5
         env:
-          PACKAGE: pxlspool_${{ needs.validate.outputs.version }}_linux_x64
+          PACKAGE: pxlspool-${{ needs.validate.outputs.version }}-linux-x64
           HASH: ${{ needs.linux.outputs.hash }}
         run: |
           sudo apt-get update
@@ -205,8 +205,8 @@ jobs:
           LINUX_HASH: ${{ needs.linux.outputs.hash }}
         run: |
           set -euo pipefail
-          windows=(ffmpeg-source.zip "pxlspool_${VERSION}_windows_x64.exe" "pxlspool_${VERSION}_windows_x64.msi")
-          linux="pxlspool_${VERSION}_linux_x64.tar.gz"
+          windows=(ffmpeg-source.zip "pxlspool-${VERSION}-windows-x64.exe" "pxlspool-${VERSION}-windows-x64.msi")
+          linux="pxlspool-${VERSION}-linux-x64.tar.gz"
           printf '%s  windows/SHA256SUMS\n%s  linux/%s\n' "$WINDOWS_SUMS_HASH" "$LINUX_HASH" "$linux" | sha256sum --check --strict
           (cd windows && sha256sum "${windows[@]}" | sort | cmp <(sort SHA256SUMS) -)
           mkdir release-prep
@@ -247,7 +247,7 @@ jobs:
           set -euo pipefail
           tag=$GITHUB_REF_NAME
           version=${tag#v}
-          files=(ffmpeg-source.zip "pxlspool_${version}_windows_x64.exe" "pxlspool_${version}_windows_x64.msi" "pxlspool_${version}_linux_x64.tar.gz")
+          files=(ffmpeg-source.zip "pxlspool-${version}-windows-x64.exe" "pxlspool-${version}-windows-x64.msi" "pxlspool-${version}-linux-x64.tar.gz")
           printf '%s\n' "${files[@]}" SHA256SUMS | sort | cmp <(find . -mindepth 1 -printf '%P\n' | sort) -
           printf '%s  SHA256SUMS\n' "$SUMS_HASH" | sha256sum --check --strict
           sha256sum "${files[@]}" | sort | cmp <(sort SHA256SUMS) -
