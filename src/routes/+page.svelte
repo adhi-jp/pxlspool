@@ -3,6 +3,8 @@
   import { onMount, tick, untrack } from "svelte";
   import Icon from "$lib/Icon.svelte";
   import TitleBar from "$lib/TitleBar.svelte";
+  import { catalogs, resolveLocale, type LanguagePreference, type Locale } from "$lib/i18n";
+  import { localizeDiagnostic } from "$lib/i18n/diagnostics";
 
   type MonitorInfo = {
     index: number;
@@ -32,6 +34,7 @@
 
   type Codec = "h264" | "hevc" | "lossless";
   type Preset = "low" | "standard" | "high";
+  type CaptureMode = CaptureTarget["kind"];
 
   type AppSettings = {
     codec: Codec;
@@ -43,6 +46,7 @@
     minimize_on_start: boolean;
     hotkey_enabled: boolean;
     hotkey: string;
+    language: LanguagePreference;
   };
 
   type RecordingStatus = {
@@ -56,7 +60,7 @@
 
   let monitors = $state<MonitorInfo[]>([]);
   let windows = $state<WindowInfo[]>([]);
-  let captureMode = $state<"monitor" | "window" | "region">("monitor");
+  let captureMode = $state<CaptureMode>("monitor");
   let selectedMonitorIndex = $state<number | undefined>(undefined);
   let selectedWindowHwnd = $state<number | undefined>(undefined);
   let selectedRegion = $state<Region | null>(null);
@@ -76,7 +80,12 @@
     minimize_on_start: true,
     hotkey_enabled: true,
     hotkey: "Ctrl+Shift+F9",
+    language: "system",
   });
+  let systemLocale = $state<Locale>("en");
+  let languageReady = $state(false);
+  let locale = $derived(resolveLocale(settings.language, systemLocale));
+  let messages = $derived(catalogs[locale]);
   let saveDirDraft = $state("");
   let settingsLoaded = $state(false);
   let initialized = $state(false);
@@ -86,9 +95,23 @@
   let savedPath = $state("");
   let savedByHotkey = $state(false);
   let savedByTimeLimit = $state(false);
-  let errorMessage = $state("");
+  let errorMessage = $state<string | { selectTarget: CaptureMode }>("");
   let warningMessage = $state("");
-  let settingsError = $state("");
+  let settingsError = $state<string | { saveError: string; reloadError: string }>("");
+  let displayedError = $derived(
+    typeof errorMessage === "string"
+      ? localizeDiagnostic(errorMessage, locale)
+      : messages.selectTarget[errorMessage.selectTarget],
+  );
+  let displayedWarning = $derived(localizeDiagnostic(warningMessage, locale));
+  let displayedSettingsError = $derived(
+    typeof settingsError === "string"
+      ? localizeDiagnostic(settingsError, locale)
+      : messages.settingsRecovery(
+          localizeDiagnostic(settingsError.saveError, locale),
+          localizeDiagnostic(settingsError.reloadError, locale),
+        ),
+  );
 
   // The page being shown. The app always starts on the main page at launch.
   let page = $state<"main" | "settings">("main");
@@ -103,14 +126,12 @@
   const defaultHotkey = "Ctrl+Shift+F9";
   // starting: waiting until the backend has finished stopping the current hotkey.
   let hotkeyCapture = $state<"idle" | "starting" | "capturing" | "applying">("idle");
-  let hotkeyRuleError = $state("");
+  let hotkeyRuleError = $state<"" | "invalidHotkey" | "hotkeyModifierRule">("");
   let hotkeyButton = $state<HTMLButtonElement>();
   // Have the backend process capture start, end, and apply in the order they were issued.
   let hotkeyQueue: Promise<unknown> = Promise.resolve();
   // A number for ignoring a stale start result that arrives after a cancel.
   let hotkeyAttempt = 0;
-  const hotkeyModifierRule =
-    "A hotkey must include Ctrl, Alt, Shift, or Win (F13 to F24 can be used alone)";
   // KeyboardEvent.code key names that global-hotkey accepts (compared in uppercase).
   const hotkeyKeyPattern = /^(KEY[A-Z]|DIGIT[0-9]|NUMPAD[0-9]|F([1-9]|1[0-9]|2[0-4]))$/;
   const hotkeyKeyNames = new Set([
@@ -165,40 +186,29 @@
   let hotkeyDisplay = $derived(formatHotkey(settings.hotkey));
   let savedPrefix = $derived(
     savedByTimeLimit
-      ? "Stopped at the time limit. Saved to:"
+      ? messages.savedByTimeLimit
       : savedByHotkey
-        ? "Stopped by the hotkey. Saved to:"
-        : "Saved to:",
+        ? messages.savedByHotkey
+        : messages.saved,
   );
   // Announce only the recording outcome, in one region that the page switch does not recreate.
   // The elapsed time is not included. Errors are handled by role="alert".
   let announcement = $derived(
     [
-      recording ? "Recording" : savedPath ? `${savedPrefix} ${savedPath}` : "",
-      warningMessage,
+      recording ? messages.recording : savedPath ? `${savedPrefix} ${savedPath}` : "",
+      displayedWarning,
     ]
       .filter(Boolean)
       .join(" "),
   );
 
-  const codecLabels: Record<Codec, string> = {
-    h264: "H.264",
-    hevc: "HEVC",
-    lossless: "Lossless",
-  };
-  const presetLabels: Record<Preset, string> = {
-    low: "Low",
-    standard: "Standard",
-    high: "High",
-  };
-
   // Summarize only the applied settings (the unapplied save folder draft is not included).
   let settingsSummary = $derived(
     [
-      codecLabels[settings.codec],
-      settings.codec === "lossless" ? "No quality loss" : presetLabels[settings.preset],
+      messages.codecLabels[settings.codec],
+      settings.codec === "lossless" ? messages.noQualityLoss : messages.presetLabels[settings.preset],
       `${settings.fps}fps`,
-      settings.with_audio ? "Audio on" : "Audio off",
+      settings.with_audio ? messages.audioOn : messages.audioOff,
     ].join(" · "),
   );
 
@@ -221,6 +231,10 @@
     startStatusPolling();
     void initialize();
     return stopTimers;
+  });
+
+  $effect(() => {
+    document.documentElement.lang = locale;
   });
 
   $effect(() => {
@@ -292,6 +306,7 @@
     const operation = recordingOperation;
     busy = true;
     errorMessage = "";
+    const localeRequest = invoke<Locale>("system_locale").catch(() => "en");
 
     try {
       settings = await invoke<AppSettings>("get_settings");
@@ -300,6 +315,8 @@
     } catch (error) {
       errorMessage = formatError(error);
     }
+    systemLocale = resolveLocale(await localeRequest);
+    languageReady = true;
 
     // Clear any capture state left over from before the reload.
     try {
@@ -356,12 +373,7 @@
     recordingOperation++;
     const target = selectedTarget();
     if (target === undefined) {
-      errorMessage =
-        captureMode === "monitor"
-          ? "Select a monitor to record"
-          : captureMode === "window"
-            ? "Select a window to record"
-            : "Select a region to record";
+      errorMessage = { selectTarget: captureMode };
       return;
     }
 
@@ -477,8 +489,10 @@
     key: K,
     value: AppSettings[K],
   ) {
+    const previousLanguage =
+      key === "language" ? settings.language ?? "system" : undefined;
     settings = { ...settings, [key]: value };
-    await persistSettings();
+    await persistSettings(previousLanguage);
   }
 
   function submitSaveDir(event: SubmitEvent) {
@@ -491,7 +505,7 @@
     await persistSettings();
   }
 
-  async function persistSettings() {
+  async function persistSettings(previousLanguage?: LanguagePreference) {
     const returnFocus = document.activeElement instanceof HTMLElement
       ? document.activeElement
       : undefined;
@@ -501,12 +515,22 @@
     try {
       await invoke("update_settings", { settings: { ...settings } });
     } catch (error) {
-      settingsError = formatError(error);
+      const saveError = formatError(error);
+      settingsError = saveError;
+      if (previousLanguage !== undefined) {
+        // Roll back the language even if reading the saved settings also fails.
+        settings = { ...settings, language: previousLanguage };
+      }
       try {
-        settings = await invoke<AppSettings>("get_settings");
-        saveDirDraft = settings.save_dir;
+        const savedSettings = await invoke<AppSettings>("get_settings");
+        if (previousLanguage === undefined) {
+          settings = savedSettings;
+          saveDirDraft = settings.save_dir;
+        } else {
+          settings = { ...savedSettings, language: previousLanguage };
+        }
       } catch (reloadError) {
-        settingsError = `${settingsError} / ${formatError(reloadError)}`;
+        settingsError = { saveError, reloadError: formatError(reloadError) };
       }
     } finally {
       busy = false;
@@ -778,19 +802,20 @@
     const code = event.code;
     const keyName = code.toUpperCase();
     if (!hotkeyKeyPattern.test(keyName) && !hotkeyKeyNames.has(keyName)) {
-      hotkeyRuleError = "This key cannot be used as a hotkey";
+      hotkeyRuleError = "invalidHotkey";
       return;
     }
     if (modifiers.length === 0 && !/^F(1[3-9]|2[0-4])$/.test(code)) {
-      hotkeyRuleError = hotkeyModifierRule;
+      hotkeyRuleError = "hotkeyModifierRule";
       return;
     }
     void applyHotkey([...modifiers, code].join("+"), hotkeyButton);
   }
 </script>
 
-<div class="app">
+<div class="app" class:localizing={!languageReady}>
   <TitleBar
+    {messages}
     onsettings={toggleSettingsPage}
     settingsActive={page === "settings"}
     bind:settingsButton
@@ -800,7 +825,7 @@
     {#if page === "main"}
       <div class="main-view">
         <fieldset class="target" disabled={busy || recording || selectingRegion}>
-          <legend class="visually-hidden">Recording target</legend>
+          <legend class="visually-hidden">{messages.recordingTarget}</legend>
           <div class="target-head">
             <div class="segmented">
               <label class="segment">
@@ -813,7 +838,7 @@
                 />
                 <span class="segment-face">
                   <Icon name="desktop" />
-                  Monitor
+                  {messages.monitor}
                 </span>
               </label>
               <label class="segment">
@@ -826,7 +851,7 @@
                 />
                 <span class="segment-face">
                   <Icon name="window" />
-                  Window
+                  {messages.window}
                 </span>
               </label>
               <label class="segment">
@@ -839,21 +864,21 @@
                 />
                 <span class="segment-face">
                   <Icon name="region" />
-                  Region
+                  {messages.region}
                 </span>
               </label>
             </div>
             {#if captureMode === "region"}
               {@const summary = currentRegion
-                ? `${currentRegion.width} × ${currentRegion.height} · Position ${currentRegion.x}, ${currentRegion.y}`
-                : "No region selected"}
+                ? messages.regionSummary(currentRegion)
+                : messages.noRegion}
               <p class="region-summary" id="region-summary" title={summary}>{summary}</p>
             {/if}
           </div>
 
           {#if captureMode !== "window"}
             <div class="field">
-              <label class="visually-hidden" for="monitor">Monitor to record</label>
+              <label class="visually-hidden" for="monitor">{messages.monitorToRecord}</label>
               <div class="inline">
                 <select
                   id="monitor"
@@ -867,7 +892,7 @@
                     </button>
                   {/if}
                   {#if monitors.length === 0}
-                    <option value={undefined}>No monitors found</option>
+                    <option value={undefined}>{messages.noMonitors}</option>
                   {:else}
                     {#each monitors as monitor (monitor.index)}
                       <option value={monitor.index}>
@@ -886,14 +911,14 @@
                     onclick={() => void selectRegion()}
                   >
                     <Icon name="region" />
-                    {currentRegion ? "Reselect" : "Select region"}
+                    {currentRegion ? messages.reselectRegion : messages.selectRegion}
                   </button>
                 {/if}
               </div>
             </div>
           {:else}
             <div class="field">
-              <label class="visually-hidden" for="window">Window to record</label>
+              <label class="visually-hidden" for="window">{messages.windowToRecord}</label>
               <div class="inline">
                 <select
                   id="window"
@@ -907,7 +932,7 @@
                     </button>
                   {/if}
                   {#if windows.length === 0}
-                    <option value={undefined}>No windows found</option>
+                    <option value={undefined}>{messages.noWindows}</option>
                   {:else}
                     {#each windows as win (win.hwnd)}
                       <option value={win.hwnd}>{win.title}</option>
@@ -918,8 +943,8 @@
                   type="button"
                   class="ghost refresh"
                   bind:this={refreshButton}
-                  aria-label="Refresh window list"
-                  title="Refresh window list"
+                  aria-label={messages.refreshWindows}
+                  title={messages.refreshWindows}
                   onclick={refreshWindows}
                 >
                   <Icon name="refresh" />
@@ -937,7 +962,7 @@
           onclick={toggleRecording}
         >
           <Icon name={recording ? "stop" : "record"} />
-          {busy ? "Processing…" : recording ? "Stop recording" : "Start recording"}
+          {busy ? messages.processing : recording ? messages.stopRecording : messages.startRecording}
         </button>
 
         <div class="status">
@@ -948,7 +973,7 @@
           {#if recording && !busy}
             <p class="recording">
               <span class="dot" aria-hidden="true"></span>
-              Recording {formatElapsed(elapsedSeconds)}
+              {messages.recording} {formatElapsed(elapsedSeconds)}
             </p>
           {/if}
 
@@ -966,17 +991,17 @@
                 onclick={revealSavedFile}
               >
                 <Icon name="folderOpen" />
-                Open folder
+                {messages.openFolder}
               </button>
             </div>
           {/if}
 
-          {#if warningMessage}
-            <p class="warning">{warningMessage}</p>
+          {#if displayedWarning}
+            <p class="warning">{displayedWarning}</p>
           {/if}
 
-          {#if errorMessage}
-            <p class="error" role="alert">{errorMessage}</p>
+          {#if displayedError}
+            <p class="error" role="alert">{displayedError}</p>
           {/if}
         </div>
       </div>
@@ -990,13 +1015,13 @@
           <button
             type="button"
             class="ghost icon-button"
-            aria-label="Back"
-            title="Back"
+            aria-label={messages.back}
+            title={messages.back}
             onclick={() => void showMainPage(true)}
           >
             <Icon name="back" />
           </button>
-          <h1 id="settings-heading" tabindex="-1" bind:this={settingsHeading}>Settings</h1>
+          <h1 id="settings-heading" tabindex="-1" bind:this={settingsHeading}>{messages.settings}</h1>
         </div>
 
         <fieldset
@@ -1004,8 +1029,28 @@
           aria-labelledby="settings-heading"
           disabled={busy || recording || !settingsLoaded}
         >
+          <div class="field field-wide">
+            <label for="language">{messages.language}</label>
+            <select
+              id="language"
+              value={settings.language ?? "system"}
+              onchange={(event) =>
+                void changeSetting("language", event.currentTarget.value as LanguagePreference)}
+            >
+              {#if supportsBaseSelect}
+                <button type="button">
+                  <selectedcontent></selectedcontent>
+                  <Icon name="chevronDown" />
+                </button>
+              {/if}
+              <option value="system">{messages.systemLanguage}</option>
+              <option value="en" lang="en">{catalogs.en.languageName}</option>
+              <option value="ja" lang="ja">{catalogs.ja.languageName}</option>
+            </select>
+          </div>
+
           <div class="field">
-            <label for="codec">Codec</label>
+            <label for="codec">{messages.codec}</label>
             <select
               id="codec"
               value={settings.codec}
@@ -1018,14 +1063,14 @@
                   <Icon name="chevronDown" />
                 </button>
               {/if}
-              <option value="h264">H.264 (MP4)</option>
-              <option value="hevc">HEVC (MP4)</option>
-              <option value="lossless">Lossless (MKV)</option>
+              <option value="h264">{messages.codecLabels.h264} (MP4)</option>
+              <option value="hevc">{messages.codecLabels.hevc} (MP4)</option>
+              <option value="lossless">{messages.codecLabels.lossless} (MKV)</option>
             </select>
           </div>
 
           <div class="field">
-            <label for="preset">Quality preset</label>
+            <label for="preset">{messages.qualityPreset}</label>
             <select
               id="preset"
               value={settings.preset}
@@ -1039,14 +1084,14 @@
                   <Icon name="chevronDown" />
                 </button>
               {/if}
-              <option value="low">Low</option>
-              <option value="standard">Standard</option>
-              <option value="high">High</option>
+              <option value="low">{messages.presetLabels.low}</option>
+              <option value="standard">{messages.presetLabels.standard}</option>
+              <option value="high">{messages.presetLabels.high}</option>
             </select>
           </div>
 
           <div class="field">
-            <label for="fps">Frame rate</label>
+            <label for="fps">{messages.frameRate}</label>
             <select
               id="fps"
               value={settings.fps}
@@ -1065,10 +1110,10 @@
           </div>
 
           <div class="field field-wide">
-            <label for="save-dir">Save folder</label>
+            <label for="save-dir">{messages.saveFolder}</label>
             <form class="inline" onsubmit={submitSaveDir}>
               <input id="save-dir" type="text" bind:value={saveDirDraft} />
-              <button type="submit" class="secondary">Apply</button>
+              <button type="submit" class="secondary">{messages.apply}</button>
             </form>
           </div>
 
@@ -1080,7 +1125,7 @@
                 onchange={(event) =>
                   void changeSetting("with_cursor", event.currentTarget.checked)}
               />
-              Include cursor
+              {messages.includeCursor}
             </label>
 
             <label class="checkbox">
@@ -1090,7 +1135,7 @@
                 onchange={(event) =>
                   void changeSetting("with_audio", event.currentTarget.checked)}
               />
-              Record system audio
+              {messages.recordSystemAudio}
             </label>
 
             <label class="checkbox">
@@ -1100,7 +1145,7 @@
                 onchange={(event) =>
                   void changeSetting("minimize_on_start", event.currentTarget.checked)}
               />
-              Minimize when recording starts
+              {messages.minimizeOnStart}
             </label>
 
             <label class="checkbox">
@@ -1110,12 +1155,12 @@
                 onchange={(event) =>
                   void changeSetting("hotkey_enabled", event.currentTarget.checked)}
               />
-              Enable hotkey ({hotkeyDisplay})
+              {messages.enableHotkey(hotkeyDisplay)}
             </label>
           </div>
 
           <div class="field field-wide">
-            <span class="field-label" id="hotkey-label">Start/stop recording hotkey</span>
+            <span class="field-label" id="hotkey-label">{messages.recordingHotkey}</span>
             <div class="inline">
               <button
                 type="button"
@@ -1130,9 +1175,9 @@
               >
                 <span id="hotkey-value">
                   {hotkeyCapture === "starting"
-                    ? "Preparing…"
+                    ? messages.preparingHotkey
                     : hotkeyCapture === "capturing"
-                      ? "Press keys…"
+                      ? messages.pressKeys
                       : hotkeyDisplay}
                 </span>
               </button>
@@ -1141,7 +1186,7 @@
                 class="secondary"
                 onclick={(event) => void applyHotkey(defaultHotkey, event.currentTarget)}
               >
-                Reset to default
+                {messages.resetHotkey}
               </button>
             </div>
             <p
@@ -1151,14 +1196,14 @@
               aria-live="polite"
             >
               {#if hotkeyCapture === "capturing"}
-                {hotkeyRuleError || "Press a key combination (Esc to cancel)"}
+                {hotkeyRuleError ? messages[hotkeyRuleError] : messages.pressKeyCombination}
               {/if}
             </p>
           </div>
         </fieldset>
 
-        {#if settingsError}
-          <p class="error" role="alert">{settingsError}</p>
+        {#if displayedSettingsError}
+          <p class="error" role="alert">{displayedSettingsError}</p>
         {/if}
       </section>
     {/if}
@@ -1223,6 +1268,10 @@
     height: 100%;
     display: flex;
     flex-direction: column;
+  }
+
+  .app.localizing {
+    visibility: hidden;
   }
 
   .content {

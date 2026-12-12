@@ -1,0 +1,86 @@
+import audio from "../../src-tauri/src/audio.rs?raw";
+import hotkey from "../../src-tauri/src/hotkey.rs?raw";
+import lossless from "../../src-tauri/src/lossless.rs?raw";
+import recording from "../../src-tauri/src/recording.rs?raw";
+import region from "../../src-tauri/src/region.rs?raw";
+import settings from "../../src-tauri/src/settings.rs?raw";
+import { localizeDiagnostic } from "../../src/lib/i18n/diagnostics.ts";
+
+/** @param {(condition: boolean, message: string) => void} assert */
+export function checkDiagnostics(assert) {
+  // Bind fixtures to the Rust format strings so a producer edit cannot silently lose a translation.
+  /** @param {string} source @param {string} template @param {...string} fields */
+  function fromRust(source, template, ...fields) {
+    const production = source.split("\n#[cfg(test)]", 1)[0];
+    assert(production.includes(`"${template}"`), `Rust no longer emits: ${template}`);
+    let field = 0;
+    const message = template.replace(/\{[^{}]*\}/g, () => fields[field++]);
+    assert(field === fields.length, `Incorrect diagnostic fixture fields: ${template}`);
+    return message;
+  }
+
+  const errorDetail = String.raw`device error (0x80070005): C:\保存先\Could not save the settings`;
+  const failedSave = fromRust(settings, "Could not save the settings: {error}", errorDetail);
+  const register = fromRust(hotkey, "Could not register the hotkey: {error}", "Ctrl+Shift+F9");
+  const unregister = fromRust(hotkey, "Could not unregister the hotkey: {error}", "Ctrl+Alt+R");
+  const hotkeyRecovery = fromRust(
+    hotkey, "{error} / {rollback} / No hotkey is currently registered", unregister, register,
+  );
+  const warning = fromRust(
+    recording,
+    "The recording is expected to exceed 4 GB (about {gigabytes:.1} GB at the limit of {max_duration_secs} seconds). Review --max-duration",
+    "5.2", "3600",
+  );
+  const lagTail = fromRust(lossless, ", and the last {:.1} seconds were not saved", "1.1");
+  /** @param {string} tail */
+  const lag = (tail) => fromRust(
+    lossless,
+    "Lossless encoding could not keep up with the recording ({:.1} seconds behind at stop{tail}). Video and audio may be out of sync",
+    "2.3", tail,
+  );
+  const video = String.raw`\\server\共有\録画.mkv`;
+  const wav = video + ".audio.tmp.wav";
+  const videoTemp = video + ".video.tmp.mkv";
+  const temporary = fromRust(lossless, "{} / {}", videoTemp, wav);
+  const wavNote = fromRust(recording, " / Audio left as WAV: {wav_path}", wav);
+  const temporaryFailure = fromRust(recording, "Recording failed: {} / Temporary files kept: {paths}", errorDetail, temporary);
+  const saved = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", lag(lagTail), video, wavNote);
+  const ffmpegDetail = `${errorDetail}\n[flac] unsupported / additional information`;
+  const losslessFailure = fromRust(lossless, "The audio FLAC mux failed ({}): {}", "exit code: 1", ffmpegDetail);
+  const empty = fromRust(lossless, "ffmpeg stderr is empty");
+  const failedEncode = fromRust(lossless, "The lossless video encode failed ({}): {}", "exit code: 1", empty);
+  const timedOut = fromRust(lossless, "The {operation} timed out, so ffmpeg was terminated: {}", "lossless video encode", empty);
+  const noStatus = fromRust(lossless, "Could not get the exit status of the {operation}: {error}: {}", "audio FLAC mux", "os error 5", empty);
+  const unc = "//server/share/録画.mkv";
+  const uncNote = fromRust(recording, " / Audio left as WAV: {wav_path}", unc + ".audio.tmp.wav");
+  const uncSaved = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", errorDetail, unc, uncNote);
+  const missingAudio = fromRust(audio, "Could not get the default audio output device: {error}", errorDetail);
+  const wrapped = fromRust(recording, "Could not start recording: {audio_error}", missingAudio);
+
+  for (const [message, expected] of [
+    [fromRust(settings, "The save folder must be an absolute path"), "保存先フォルダーを絶対パスで指定してください。"],
+    [fromRust(recording, "Already recording"), "すでに録画中です。"],
+    [fromRust(recording, "The selected window has already been closed. Refresh the window list and select again"), "選択したウィンドウはすでに閉じられています。一覧を更新して選び直してください。"],
+    [fromRust(region, "Could not open the region selection: {error}", errorDetail), `範囲選択を開けませんでした: ${errorDetail}`],
+    [failedSave, `設定を保存できませんでした: ${errorDetail}`],
+    [fromRust(hotkey, "A hotkey must include Ctrl, Alt, Shift, or Win (F13 to F24 can be used alone)"), "Ctrl、Alt、Shift、Win のいずれかが必要です（F13～F24 は単独で使用できます）"],
+    [hotkeyRecovery, "ホットキーの登録を解除できませんでした: Ctrl+Alt+R / ホットキーを登録できませんでした: Ctrl+Shift+F9 / 現在ホットキーは登録されていません。"],
+    [warning, "録画ファイルが 4 GB を超える見込みです（上限の 3600 秒で約 5.2 GB）。--max-duration を見直してください。"],
+    [lag(""), "ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。映像と音声がずれている可能性があります。"],
+    [saved, `録画に失敗しました: ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。末尾の 1.1 秒は保存されませんでした。映像と音声がずれている可能性があります。 / 動画の保存先: ${video} / 音声の WAV ファイル: ${wav}`],
+    [temporaryFailure, `録画に失敗しました: ${errorDetail} / 一時ファイルの保存先: ${temporary}`],
+    [uncSaved, `録画に失敗しました: ${errorDetail} / 動画の保存先: ${unc} / 音声の WAV ファイル: ${unc}.audio.tmp.wav`],
+    [losslessFailure, `FLAC 音声の多重化に失敗しました (exit code: 1): ${ffmpegDetail}`],
+    [failedEncode, "ロスレス映像のエンコードに失敗しました (exit code: 1): ffmpeg の標準エラー出力は空です。"],
+    [timedOut, "ロスレス映像のエンコードがタイムアウトしたため、ffmpeg を終了しました: ffmpeg の標準エラー出力は空です。"],
+    [noStatus, "FLAC 音声の多重化の終了ステータスを取得できませんでした: os error 5: ffmpeg の標準エラー出力は空です。"],
+    [empty, empty],
+    [wrapped, `録画を開始できませんでした: 既定の音声出力デバイスを取得できませんでした: ${errorDetail}`],
+    ["", ""],
+    [`Unknown diagnostic / ${failedSave}`, `Unknown diagnostic / ${failedSave}`],
+    ["toString", "toString"],
+  ]) {
+    assert(localizeDiagnostic(message, "ja") === expected, `Incorrect Japanese display: ${message}`);
+    assert(localizeDiagnostic(message, "en") === message, `English diagnostic changed: ${message}`);
+  }
+}

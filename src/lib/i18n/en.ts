@@ -1,0 +1,77 @@
+type RegionDimensions = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+export const en = {
+  languageName: "English",
+  language: "Language",
+  systemLanguage: "System",
+  settings: "Settings",
+  minimize: "Minimize",
+  maximize: "Maximize",
+  restore: "Restore",
+  close: "Close",
+  back: "Back",
+  recordingTarget: "Recording target",
+  monitor: "Monitor",
+  window: "Window",
+  region: "Region",
+  monitorToRecord: "Monitor to record",
+  windowToRecord: "Window to record",
+  noMonitors: "No monitors found",
+  noWindows: "No windows found",
+  refreshWindows: "Refresh window list",
+  selectTarget: {
+    monitor: "Select a monitor to record",
+    window: "Select a window to record",
+    region: "Select a region to record",
+  },
+  noRegion: "No region selected",
+  selectRegion: "Select region",
+  reselectRegion: "Reselect",
+  regionSummary: ({ width, height, x, y }: RegionDimensions) =>
+    `${width} × ${height} · Position ${x}, ${y}`,
+  processing: "Processing…",
+  startRecording: "Start recording",
+  stopRecording: "Stop recording",
+  recording: "Recording",
+  saved: "Saved to:",
+  savedByHotkey: "Stopped by the hotkey. Saved to:",
+  savedByTimeLimit: "Stopped at the time limit. Saved to:",
+  openFolder: "Open folder",
+  codec: "Codec",
+  codecLabels: { h264: "H.264", hevc: "HEVC", lossless: "Lossless" },
+  qualityPreset: "Quality preset",
+  presetLabels: { low: "Low", standard: "Standard", high: "High" },
+  noQualityLoss: "No quality loss",
+  frameRate: "Frame rate",
+  audioOn: "Audio on",
+  audioOff: "Audio off",
+  saveFolder: "Save folder",
+  apply: "Apply",
+  includeCursor: "Include cursor",
+  recordSystemAudio: "Record system audio",
+  minimizeOnStart: "Minimize when recording starts",
+  enableHotkey: (hotkey: string) => `Enable hotkey (${hotkey})`,
+  recordingHotkey: "Start/stop recording hotkey",
+  preparingHotkey: "Preparing…",
+  pressKeys: "Press keys…",
+  resetHotkey: "Reset to default",
+  pressKeyCombination: "Press a key combination (Esc to cancel)",
+  invalidHotkey: "This key cannot be used as a hotkey",
+  hotkeyModifierRule: "A hotkey must include Ctrl, Alt, Shift, or Win (F13 to F24 can be used alone)",
+  settingsRecovery: (saveError: string, reloadError: string) => `${saveError} / ${reloadError}`,
+  regionTitle: "Recording region selection",
+  regionHint: "Drag or use the arrow keys to create a recording region",
+  regionKeys: "Arrows to move · Ctrl+arrows to resize · Shift for larger steps · Enter to confirm · Esc to cancel",
+  regionEmptyAnnouncement: "No region selected for recording",
+  regionAnnouncement: ({ x, y, width, height }: RegionDimensions) =>
+    `Position X ${x}, Y ${y}. Width ${width}, height ${height} physical pixels`,
+  cancel: "Cancel",
+  confirm: "Confirm",
+};
+
+export type Messages = typeof en;

@@ -17,6 +17,8 @@ Built with Tauri 2 + SvelteKit + Rust.
      Esc cancels. The region width and height are made even (in physical pixels).
      The selected region is kept until the app exits.
 2. If needed, change settings in "Settings" (changes are saved immediately and kept after a restart):
+   - **Language** defaults to System, which follows the Windows display language and
+     falls back to English. You can select English or Japanese directly.
    - **Codec**: H.264 (MP4) / HEVC (MP4) / Lossless (MKV)
    - **Quality preset** (H.264/HEVC only): Low / Standard / High
      - H.264: 8 / 15 / 30 Mbps, HEVC: 5 / 10 / 20 Mbps

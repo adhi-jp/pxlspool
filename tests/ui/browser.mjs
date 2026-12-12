@@ -2,6 +2,7 @@ import { mount, unmount, tick } from "svelte";
 import Page from "../../src/routes/+page.svelte";
 import RegionPage from "../../src/routes/region/+page.svelte";
 import { mock, reset, idle } from "./tauri.mjs";
+import { checkDiagnostics } from "./diagnostics.mjs";
 
 // Control the page's real interval callbacks without waiting for wall-clock polls.
 const timers = new Map();
@@ -318,6 +319,80 @@ await test("ordinary settings save preserves control focus", async () => {
 
 const saveDirApplied = () => argsOf("update_settings").map((args) => args.settings.save_dir);
 
+await test("an unavailable system locale falls back to English", () => {
+  assert(document.documentElement.lang === "en" && gear(), "Missing English fallback");
+  assert(getComputedStyle(find(".app")).visibility === "visible", "Page stayed hidden");
+}, { setup: () => mock.handlers.set("system_locale", () => Promise.reject("Unavailable")) });
+
+await test("a settings load failure leaves the page visible in the system language", () => {
+  assert(document.documentElement.lang === "ja" && find('[aria-label="設定"]'), "System language ignored");
+  assert(getComputedStyle(find(".app")).visibility === "visible", "Page stayed hidden");
+  assert(find('[role="alert"]')?.textContent.includes("read failed"), "Load failure hidden");
+}, { setup: () => {
+  mock.handlers.set("system_locale", () => "ja");
+  mock.handlers.set("get_settings", () => Promise.reject("read failed"));
+} });
+
+async function changeLanguage(value) {
+  const control = find("#language");
+  assert(control, "Language selector missing");
+  control.focus();
+  control.value = value;
+  control.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+}
+
+await test("language follows Windows until overridden and persists across remounts", async () => {
+  const japaneseGear = () => find('button[aria-label="設定"]');
+  assert(document.documentElement.lang === "ja" && japaneseGear()?.title === "設定", "System language ignored");
+  assert(find(".record-button").textContent.trim() === "録画開始", "Wrong recording label");
+  assert(find(".summary").textContent.includes("音声あり"), "Settings summary not localized");
+  await click(japaneseGear());
+  assert(find('label[for="language"]')?.textContent.trim() === "言語", "Language label missing");
+  assert(find("#language").value === "system", "System choice missing");
+  const input = find("#save-dir");
+  input.value = "D:\\Clips";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  await changeLanguage("en");
+  assert(document.documentElement.lang === "en" && gear() && find("#settings-heading").textContent === "Settings", "English did not apply in place");
+  assert(document.activeElement === find("#language"), "Language switch lost focus");
+  assert(input.value === "D:\\Clips" && saveDirApplied()[0] === "C:\\Videos", "Language switch lost or applied a draft");
+  await click(find('.checkbox input[type="checkbox"]'));
+  await click(find(".hotkey-capture"));
+  await press("r", { code: "KeyR", ctrlKey: true, altKey: true });
+  assert(mock.settings.language === "en" && !mock.settings.with_cursor && mock.settings.hotkey === "Ctrl+Alt+KeyR", "Setting or shortcut save lost the preference");
+  await unmount(component);
+  component = mount(Page, { target: find("#app") });
+  await settle();
+  assert(gear() && document.documentElement.lang === "en", "Override lost after reopening");
+  await click(gear());
+  await changeLanguage("system");
+  assert(japaneseGear() && mock.settings.language === "system", "Returning to the Windows language failed");
+}, { setup: () => mock.handlers.set("system_locale", () => "ja") });
+
+await test("a failed language save restores the previous choice, focus and folder draft", async () => {
+  await click(gear());
+  await changeLanguage("ja");
+  assert(mock.settings.language === "ja" && find('[aria-label="最小化"]'), "Japanese override missing");
+  const input = find("#save-dir");
+  input.value = "D:\\Pending";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  const save = deferred();
+  mock.handlers.set("update_settings", () => save.promise);
+  await changeLanguage("en");
+  assert(find("fieldset.settings").disabled, "Controls enabled during language save");
+  save.reject("Could not save the settings: access denied");
+  await settle();
+  assert(document.documentElement.lang === "ja" && find("#language").value === "ja", "Failed language was kept");
+  assert(input.value === "D:\\Pending" && document.activeElement === find("#language"), "Draft or focus lost");
+  assert(find('[role="alert"]')?.textContent.includes("設定を保存できませんでした: access denied"), "Missing translated error or detail");
+
+  mock.handlers.set("get_settings", () => Promise.reject("read failed"));
+  await changeLanguage("en");
+  assert(document.documentElement.lang === "ja" && find("#language").value === "ja", "Failed reload undid rollback");
+  assert(find('[role="alert"]')?.textContent.includes("設定を保存できませんでした: access denied（設定の再読み込み時: read failed）"), "Missing recovery details");
+});
+
 for (const via of ["form submission", "apply button click"]) {
   await test(`save folder applies once through ${via} and keeps focus`, async () => {
     await click(gear());
@@ -517,7 +592,9 @@ async function pressOn(target, key, modifiers = {}) {
   target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...modifiers }));
   await settle();
 }
-const press = (key, modifiers) => pressOn(document.activeElement, key, modifiers);
+function press(key, modifiers) {
+  return pressOn(document.activeElement, key, modifiers);
+}
 // The drawn rectangle (converted back to physical pixels) and the badge must both match.
 function assertSelection(expected, label) {
   const rect = find(".selection")?.getBoundingClientRect();
@@ -551,6 +628,49 @@ function assertEvenWithin(region, maxX, maxY, label) {
   assert(width >= 2 && height >= 2, `${label}: empty size ${width} × ${height}`);
   assert(x >= 0 && y >= 0 && x + width <= maxX && y + height <= maxY, `${label}: ${JSON.stringify(region)} outside ${maxX} × ${maxY}`);
 }
+
+const japaneseSettings = () => { mock.settings.language = "ja"; };
+
+await test("localized diagnostics match Rust messages and preserve file details", () => checkDiagnostics(assert));
+
+await test("Japanese recording status preserves the warning values, save path and announcement", async () => {
+  const warning = "The recording is expected to exceed 4 GB (about 5.2 GB at the limit of 3600 seconds). Review --max-duration";
+  mock.status = { ...idle, recording: true, warning };
+  await poll();
+  const visible = find(".warning").textContent;
+  assert(["録画", "5.2 GB", "3600 秒", "--max-duration"].every((word) => visible.includes(word)), "Size warning lost information");
+  assert(announced() === `録画中 ${visible}`, "Localized warning not announced");
+  const path = "C:\\Videos\\Already recording.mp4";
+  mock.status = { ...idle, saved_path: path, stopped_by_time_limit: true };
+  await poll();
+  assert(announced().includes("制限時間") && announced().endsWith(path), "Saved path or cause lost");
+  assert(announced() === squash(find(".saved").textContent), "Saved announcement differs from visible text");
+}, { setup: japaneseSettings });
+
+await test("translated errors retain raw identity across polls and language changes", async () => {
+  const error = "Already recording";
+  mock.handlers.set("start_recording", () => Promise.reject(error));
+  await click(find(".record-button"));
+  assert(find('[role="alert"]')?.textContent === "すでに録画中です。", "Start error not translated");
+  mock.status = { ...idle, error };
+  await click(find('button[aria-label="設定"]'));
+  await poll();
+  assert(find(".settings-page"), "Repeated translated error stole focus");
+  await changeLanguage("en");
+  await click(gear());
+  assert(find('[role="alert"]')?.textContent === error, "Existing error did not switch to English");
+}, { setup: japaneseSettings });
+
+await overlayTest("Japanese region keyboard feedback matches the confirmed physical pixels", async () => {
+  assert(document.documentElement.lang === "ja" && document.title === "録画範囲の選択", "Wrong overlay language or title");
+  assert(surface().getAttribute("aria-label") === "録画範囲の選択", "Missing localized overlay name");
+  assert(find(".hint-keys")?.textContent.includes("Ctrl+矢印キー"), "Missing resize shortcut");
+  assert(toolbarButton("キャンセル") && toolbarButton("確定")?.disabled, "Overlay actions not translated");
+  assert(announced().includes("録画範囲が選択されていません"), "Missing initial feedback");
+  await press("ArrowRight");
+  assert(announced().includes("X 120、Y 80") && announced().includes("幅 240、高さ 160"), "Wrong position or size");
+  assert(same(await confirmed(), { x: 120, y: 80, width: 240, height: 160 }), "Wrong region payload");
+}, 1, () => "width=480&height=320&lang=ja");
 
 await overlayTest("region drag selects even physical pixels at 150% scale", async () => {
   const maxX = Math.round(innerWidth * 1.5);

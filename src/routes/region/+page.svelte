@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
+  import { catalogs, resolveLocale } from "$lib/i18n";
 
   // The selection is in physical pixels from this screen (= monitor) top-left. Width and height are even.
   type Rect = { x: number; y: number; width: number; height: number };
@@ -18,12 +19,15 @@
   // Gap to the badge and toolbar placed beside the selection, and margin from the screen edges (CSS px).
   const gap = 8;
   const margin = 8;
+  const query = new URLSearchParams(location.search);
+  const locale = resolveLocale(query.get("lang"));
+  const messages = catalogs[locale];
 
   let innerWidth = $state(window.innerWidth);
   let innerHeight = $state(window.innerHeight);
   let dpr = $state(window.devicePixelRatio);
   let selection = $state.raw<Rect | null>(null);
-  let selectionAnnouncement = $state("No region selected for recording");
+  let selectionAnnouncement = $state(messages.regionEmptyAnnouncement);
   let drag = $state.raw<Drag | null>(null);
   let surface = $state<HTMLElement>();
   let badgeWidth = $state(0);
@@ -34,7 +38,6 @@
 
   // The selection is limited to the physical pixel dimensions of the monitor, passed as width/height on open.
   // With a fractional scale factor, conversion from CSS px can be off by 1 pixel, so use them when passed.
-  const query = new URLSearchParams(location.search);
   const boundsWidth = dimension(query.get("width"));
   const boundsHeight = dimension(query.get("height"));
   let maxX = $derived(boundsWidth ?? Math.round(innerWidth * dpr));
@@ -74,7 +77,10 @@
 
   // Focus the drag surface for screen readers. Key input is handled for the whole window, so
   // keys work right after opening even if focus from before showing does not carry over.
-  onMount(() => surface?.focus());
+  onMount(() => {
+    document.documentElement.lang = locale;
+    surface?.focus();
+  });
 
   function dimension(value: string | null) {
     const parsed = Number(value);
@@ -167,8 +173,8 @@
   // Do not update the announcement while dragging; report the physical pixel values when the action ends.
   function announceSelection() {
     selectionAnnouncement = selection
-      ? `Position X ${selection.x}, Y ${selection.y}. Width ${selection.width}, height ${selection.height} physical pixels`
-      : "No region selected for recording";
+      ? messages.regionAnnouncement(selection)
+      : messages.regionEmptyAnnouncement;
   }
 
   function endDrag(event: PointerEvent) {
@@ -229,7 +235,7 @@
 </script>
 
 <svelte:head>
-  <title>Recording region selection</title>
+  <title>{messages.regionTitle}</title>
 </svelte:head>
 
 <svelte:window
@@ -245,7 +251,7 @@
   class="overlay"
   class:dragging={drag !== null}
   role="application"
-  aria-label="Recording region selection"
+  aria-label={messages.regionTitle}
   aria-describedby="region-hint"
   tabindex="-1"
   bind:this={surface}
@@ -272,10 +278,8 @@
   {/if}
 
   <p class="hint" id="region-hint">
-    <span class="hint-title">Drag or use the arrow keys to create a recording region</span>
-    <span class="hint-keys">
-      Arrows to move · Ctrl+arrows to resize · Shift for larger steps · Enter to confirm · Esc to cancel
-    </span>
+    <span class="hint-title">{messages.regionHint}</span>
+    <span class="hint-keys">{messages.regionKeys}</span>
   </p>
 
   <p class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
@@ -302,9 +306,9 @@
     bind:offsetWidth={toolbarWidth}
     bind:offsetHeight={toolbarHeight}
   >
-    <button type="button" class="secondary" onclick={() => finish(null)}>Cancel</button>
+    <button type="button" class="secondary" onclick={() => finish(null)}>{messages.cancel}</button>
     <button type="button" disabled={!selection} onclick={() => selection && finish(selection)}>
-      Confirm
+      {messages.confirm}
     </button>
   </div>
 </div>

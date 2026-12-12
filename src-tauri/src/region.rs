@@ -11,7 +11,9 @@ use tauri::{
 };
 use tokio::sync::oneshot;
 
+use crate::i18n::{self, Locale};
 use crate::recording::{find_monitor, CaptureRegion};
+use crate::settings::SettingsState;
 
 // Prefix of the overlay labels. capabilities/region.json also matches on this name.
 const OVERLAY_LABEL_PREFIX: &str = "region-selector-";
@@ -158,10 +160,11 @@ async fn open_and_wait(
     receiver: oneshot::Receiver<Option<CaptureRegion>>,
 ) -> Result<Option<CaptureRegion>, String> {
     let open_error = |error: tauri::Error| format!("Could not open the region selection: {error}");
-    // Pass them to the overlay so the selection limit equals the monitor size in physical pixels.
-    let url = format!("region?width={}&height={}", size.width, size.height);
+    let language = app.state::<SettingsState>().lock().language;
+    let locale = language.resolve(i18n::windows_locale());
+    let url = region_url(size, locale);
     let overlay = WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
-        .title("Region selection")
+        .title(locale.region_title())
         .decorations(false)
         .transparent(true)
         .always_on_top(true)
@@ -179,6 +182,16 @@ async fn open_and_wait(
     overlay.set_focus().map_err(open_error)?;
     // A sender dropped without being used is also treated as a cancel.
     Ok(receiver.await.unwrap_or(None))
+}
+
+fn region_url(size: PhysicalSize<u32>, locale: Locale) -> String {
+    // The overlay uses physical pixels for its selection limits.
+    format!(
+        "region?width={}&height={}&lang={}",
+        size.width,
+        size.height,
+        locale.as_str()
+    )
 }
 
 fn minimize_main_window(app: &AppHandle) {
@@ -208,6 +221,21 @@ fn restore_main_window(app: &AppHandle) {
 mod tests {
     use super::*;
     use tokio::sync::oneshot::error::TryRecvError;
+
+    #[test]
+    fn region_url_and_title_use_the_same_locale() {
+        let size = PhysicalSize::new(1920, 1080);
+        assert_eq!(
+            region_url(size, Locale::En),
+            "region?width=1920&height=1080&lang=en"
+        );
+        assert_eq!(Locale::En.region_title(), "Region selection");
+        assert_eq!(
+            region_url(size, Locale::Ja),
+            "region?width=1920&height=1080&lang=ja"
+        );
+        assert_eq!(Locale::Ja.region_title(), "録画範囲の選択");
+    }
 
     #[test]
     fn region_state_delivers_only_the_first_result_of_its_own_overlay() {

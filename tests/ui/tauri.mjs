@@ -1,4 +1,5 @@
 export const defaults = {
+  language: "system",
   codec: "h264", preset: "standard", fps: 60, save_dir: "C:\\Videos",
   with_audio: true, with_cursor: true, minimize_on_start: true,
   hotkey_enabled: true, hotkey: "Ctrl+Shift+F9",
@@ -23,6 +24,7 @@ export async function invoke(command, args) {
   mock.invocations.push({ command, args });
   if (mock.handlers.has(command)) return mock.handlers.get(command)(args);
   switch (command) {
+    case "system_locale": return "en";
     case "get_settings": return { ...mock.settings };
     case "list_monitors": return [{ index: 1, name: "Monitor", width: 1920, height: 1080 }];
     case "list_windows": return [{ hwnd: 42, title: "Window" }];

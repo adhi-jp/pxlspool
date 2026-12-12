@@ -7,11 +7,13 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, State};
 
 use crate::hotkey::{self, HotkeyState, PluginRegistrar};
+use crate::i18n::LanguagePreference;
 
 // Defined in the protocol module in order to use the same types as the CLI overrides.
 pub use crate::ipc_protocol::{Codec, Preset};
 
 pub const HOTKEY: &str = "Ctrl+Shift+F9";
+pub(crate) const SETTINGS_FILE_NAME: &str = "settings.json";
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Settings {
@@ -33,6 +35,8 @@ pub struct Settings {
     pub hotkey_enabled: bool,
     #[serde(default = "default_hotkey")]
     pub hotkey: String,
+    #[serde(default)]
+    pub(crate) language: LanguagePreference,
 }
 
 impl Default for Settings {
@@ -47,6 +51,7 @@ impl Default for Settings {
             minimize_on_start: default_true(),
             hotkey_enabled: default_true(),
             hotkey: default_hotkey(),
+            language: LanguagePreference::System,
         }
     }
 }
@@ -250,7 +255,7 @@ mod tests {
 
     #[test]
     fn settings_serialize_round_trip() {
-        let settings = Settings {
+        let mut settings = Settings {
             codec: Codec::Hevc,
             preset: Preset::High,
             fps: 30,
@@ -260,13 +265,23 @@ mod tests {
             minimize_on_start: false,
             hotkey_enabled: false,
             hotkey: "Ctrl+Alt+R".to_string(),
+            language: LanguagePreference::System,
         };
 
-        let json = serde_json::to_string(&settings).expect("settings should serialize");
-        let restored: Settings =
-            serde_json::from_str(&json).expect("settings should deserialize");
+        for (language, code) in [
+            (LanguagePreference::System, "system"),
+            (LanguagePreference::En, "en"),
+            (LanguagePreference::Ja, "ja"),
+        ] {
+            settings.language = language;
+            let json = serde_json::to_string(&settings).expect("settings should serialize");
+            let contents: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(contents["language"].as_str(), Some(code));
+            let restored: Settings =
+                serde_json::from_str(&json).expect("settings should deserialize");
 
-        assert_eq!(restored, settings);
+            assert_eq!(restored, settings);
+        }
     }
 
     #[test]
@@ -284,6 +299,7 @@ mod tests {
         assert_eq!(settings.minimize_on_start, defaults.minimize_on_start);
         assert_eq!(settings.hotkey_enabled, defaults.hotkey_enabled);
         assert_eq!(settings.hotkey, defaults.hotkey);
+        assert_eq!(settings.language, LanguagePreference::System);
     }
 
     #[test]
@@ -307,8 +323,42 @@ mod tests {
                 minimize_on_start: false,
                 hotkey_enabled: false,
                 hotkey: HOTKEY.to_string(),
+                language: LanguagePreference::System,
             }
         );
+        fs::remove_file(path).expect("test settings should be removed");
+    }
+
+    #[test]
+    fn load_defaults_invalid_language_without_resetting_other_fields() {
+        let path = temporary_settings_path("invalid-language");
+        let expected = Settings {
+            codec: Codec::Hevc,
+            preset: Preset::High,
+            fps: 30,
+            save_dir: r"C:\Recordings".to_string(),
+            with_audio: false,
+            with_cursor: false,
+            minimize_on_start: false,
+            hotkey_enabled: false,
+            hotkey: "Ctrl+Alt+R".to_string(),
+            language: LanguagePreference::System,
+        };
+        for invalid in [
+            serde_json::json!("fr"),
+            serde_json::json!(null),
+            serde_json::json!(42),
+            serde_json::json!(true),
+            serde_json::json!(["ja"]),
+            serde_json::json!({"value": "ja"}),
+        ] {
+            let mut json = serde_json::to_value(&expected).unwrap();
+            json["language"] = invalid;
+            fs::write(&path, serde_json::to_vec(&json).unwrap())
+                .expect("test settings should be written");
+
+            assert_eq!(load(&path), expected, "language = {}", json["language"]);
+        }
         fs::remove_file(path).expect("test settings should be removed");
     }
 
@@ -359,6 +409,7 @@ mod tests {
                 minimize_on_start: false,
                 hotkey_enabled: false,
                 hotkey: hotkey.to_string(),
+                language: LanguagePreference::En,
             };
             fs::write(&path, serde_json::to_vec(&expected).unwrap())
                 .expect("test settings should be written");
@@ -396,6 +447,7 @@ mod tests {
             minimize_on_start: false,
             hotkey_enabled: false,
             hotkey: "Ctrl+Alt+R".to_string(),
+            language: LanguagePreference::Ja,
         };
         let cases = [
             (RecordingOverrides::default(), saved.clone()),
@@ -471,6 +523,7 @@ mod tests {
         let settings = Settings {
             codec: Codec::Lossless,
             save_dir: env::temp_dir().to_string_lossy().into_owned(),
+            language: LanguagePreference::Ja,
             ..Settings::default()
         };
 

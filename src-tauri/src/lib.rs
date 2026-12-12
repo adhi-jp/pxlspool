@@ -1,5 +1,6 @@
 mod audio;
 mod hotkey;
+mod i18n;
 mod ipc;
 mod ipc_protocol;
 mod lossless;
@@ -113,7 +114,9 @@ fn finalize_and_exit(app: &tauri::AppHandle) {
     let state = app.state::<RecordingState>();
     if let Err(error) = recording::finalize_on_exit(state.inner()) {
         eprintln!("Failed to finalize the recording: {error}");
-        show_error_message(&format!("Failed to finalize the recording.\n{error}"));
+        let language = app.state::<settings::SettingsState>().lock().language;
+        let locale = language.resolve(i18n::windows_locale());
+        show_error_message(&locale.finalize_failed(&error));
     }
     app.exit(0);
 }
@@ -158,7 +161,7 @@ fn hotkey_handler(app: &tauri::AppHandle, shortcut: &Shortcut, event: ShortcutEv
 // Creates the first instance of the CLI pipe, making this process the only pxlspool for this user.
 // Returns the pipe for the pipe server; with None, the launch continues without a pipe (no CLI control).
 // If the same user's pxlspool is running, leaves things to it and exits this process (does not return).
-fn claim_instance(background: bool) -> Option<ipc::PipeListener> {
+fn claim_instance(background: bool, identifier: &str) -> Option<ipc::PipeListener> {
     let endpoint = match ipc::listen() {
         Ok(listener) => return Some(listener),
         Err(ipc::ListenError::NameTaken(endpoint)) => endpoint,
@@ -183,11 +186,13 @@ fn claim_instance(background: bool) -> Option<ipc::PipeListener> {
             None
         }
         ipc::Handoff::OtherSession => {
-            show_error_message("pxlspool is running in another sign-in session");
+            let locale = i18n::launch_locale(identifier);
+            show_error_message(locale.other_session());
             std::process::exit(0);
         }
         ipc::Handoff::Failed(reason) => {
-            show_error_message(&format!("Could not show the running pxlspool.\n{reason}"));
+            let locale = i18n::launch_locale(identifier);
+            show_error_message(&locale.handoff_failed(&reason));
             std::process::exit(0);
         }
     }
@@ -197,7 +202,8 @@ fn claim_instance(background: bool) -> Option<ipc::PipeListener> {
 pub fn run() {
     let background = launched_in_background(std::env::args_os());
     // Check before starting Tauri, so that a second launch does not duplicate recordings or settings.
-    let listener = claim_instance(background);
+    let context = tauri::generate_context!();
+    let listener = claim_instance(background, &context.config().identifier);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(RecordingState::default())
@@ -205,7 +211,10 @@ pub fn run() {
         .manage(region::RegionState::default())
         .setup(move |app| {
             create_main_window(app, background)?;
-            let settings_path = app.path().app_config_dir()?.join("settings.json");
+            let settings_path = app
+                .path()
+                .app_config_dir()?
+                .join(settings::SETTINGS_FILE_NAME);
             let settings_state = settings::SettingsState::new(settings_path);
             let settings = settings_state.get();
             app.manage(settings_state);
@@ -245,6 +254,7 @@ pub fn run() {
             region::finish_region_select,
             settings::get_settings,
             settings::update_settings,
+            i18n::system_locale,
             hotkey::begin_hotkey_capture,
             hotkey::end_hotkey_capture,
             hotkey::apply_hotkey
@@ -270,7 +280,7 @@ pub fn run() {
             }
             _ => {}
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application");
     app.run(|handle, event| {
         // On sign-out, restart, or shutdown, the event loop ends without a close action, and

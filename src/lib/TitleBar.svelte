@@ -2,12 +2,15 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { onMount } from "svelte";
   import Icon from "$lib/Icon.svelte";
+  import type { Messages } from "$lib/i18n";
 
   let {
+    messages,
     onsettings,
     settingsActive = false,
     settingsButton = $bindable(),
   }: {
+    messages: Messages;
     onsettings?: () => void;
     settingsActive?: boolean;
     settingsButton?: HTMLButtonElement;
@@ -90,8 +93,8 @@
     {#if onsettings}
       <button
         type="button"
-        aria-label="Settings"
-        title="Settings"
+        aria-label={messages.settings}
+        title={messages.settings}
         aria-pressed={settingsActive}
         bind:this={settingsButton}
         onclick={onsettings}
@@ -101,16 +104,16 @@
     {/if}
     <button
       type="button"
-      aria-label="Minimize"
-      title="Minimize"
+      aria-label={messages.minimize}
+      title={messages.minimize}
       onclick={() => void runWindowAction("minimize")}
     >
       <Icon name="minimize" />
     </button>
     <button
       type="button"
-      aria-label={maximized ? "Restore" : "Maximize"}
-      title={maximized ? "Restore" : "Maximize"}
+      aria-label={maximized ? messages.restore : messages.maximize}
+      title={maximized ? messages.restore : messages.maximize}
       onclick={() => void runWindowAction("toggleMaximize")}
     >
       <Icon name={maximized ? "restore" : "maximize"} />
@@ -118,8 +121,8 @@
     <button
       type="button"
       class="close"
-      aria-label="Close"
-      title="Close"
+      aria-label={messages.close}
+      title={messages.close}
       onclick={() => void runWindowAction("close")}
     >
       <Icon name="close" />
