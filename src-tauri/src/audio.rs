@@ -62,8 +62,10 @@ impl PcmWavFile {
             .create_new(true)
             .open(path)
             .map_err(|error| format!("Could not create the temporary WAV file: {error}"))?;
-        file.write_all(&wav_header(0))
-            .map_err(|error| format!("Could not write the WAV header: {error}"))?;
+        if let Err(error) = file.write_all(&wav_header(0)) {
+            crate::recording::remove_failed_wav_header(path, file);
+            return Err(format!("Could not write the WAV header: {error}"));
+        }
 
         let state = Arc::new(Mutex::new(PcmWavState {
             file,

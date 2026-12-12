@@ -110,6 +110,51 @@ fn show_minimized_without_activation(window: &tauri::WebviewWindow) {
     }
 }
 
+// Run on the UI thread. Tao can discard a focus request made immediately after
+// unminimize, before the window manager reports the new state.
+#[cfg(target_os = "linux")]
+fn present_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    use gtk::prelude::GtkWindowExt;
+
+    if window.state::<RecordingState>().is_closing() {
+        return Err("pxlspool is closing. Launch it again after it exits".to_string());
+    }
+    window
+        .gtk_window()
+        .map_err(|error| format!("Could not access the main window: {error}"))?
+        .present();
+    Ok(())
+}
+
+fn restore_main_window(app: &tauri::AppHandle) {
+    if app.state::<RecordingState>().is_closing() {
+        return;
+    }
+    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
+        eprintln!("Could not find the main window to restore");
+        return;
+    };
+    // Queue the restore on the same path as any pending minimize request.
+    if let Err(error) = window.unminimize() {
+        eprintln!("Could not restore the main window: {error}");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // A stop holds the recording lock. Do not wait for the UI thread.
+        if let Err(error) = app.run_on_main_thread(move || {
+            if let Err(error) = present_main_window(&window) {
+                eprintln!("{error}");
+            }
+        }) {
+            eprintln!("Could not restore the main window: {error}");
+        }
+    }
+    #[cfg(windows)]
+    if let Err(error) = window.set_focus() {
+        eprintln!("Could not bring the main window to the front: {error}");
+    }
+}
+
 // Closing the main window finalizes the recording, then exits the app. Finalizing
 // can take minutes, so hide the windows and wait on another thread without blocking the UI thread.
 fn close_app(app: &tauri::AppHandle) {

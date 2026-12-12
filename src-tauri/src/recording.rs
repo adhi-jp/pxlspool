@@ -1552,11 +1552,12 @@ fn cleanup_failed_lossless_start(
     } else {
         let _ = control.stop();
     }
+    let wav_created = wav.is_some();
     if let Some(wav) = wav {
         let _ = wav.finalize();
     }
     tail.stop_writer();
-    tail.cleanup_all();
+    tail.cleanup_failed_start(wav_created);
 }
 
 #[tauri::command(async)]
@@ -1586,7 +1587,9 @@ fn stop_recording_internal(
     let result = stop_session(session);
     lifecycle.retain_completion(&result, cause);
     // Restore inside the lock as well, so it does not run after the minimize of the next recording.
-    restore_after_stop(app, restore);
+    if restore {
+        crate::restore_main_window(app);
+    }
     result
 }
 
@@ -2247,23 +2250,6 @@ fn minimize_quietly_after_start(hwnd: Result<HWND, String>, enabled: bool) {
     }
 }
 
-fn restore_after_stop(app: &AppHandle, enabled: bool) {
-    // While closing, do not show the hidden window again.
-    if !enabled || app.state::<RecordingState>().is_closing() {
-        return;
-    }
-    let Some(window) = app.get_webview_window("main") else {
-        eprintln!("Could not find the main window to restore after recording stopped");
-        return;
-    };
-    if let Err(error) = window.unminimize() {
-        eprintln!("Could not restore the window after recording stopped: {error}");
-    }
-    if let Err(error) = window.set_focus() {
-        eprintln!("Could not bring the window to the front after recording stopped: {error}");
-    }
-}
-
 #[cfg(windows)]
 fn stop_session(session: ActiveSession) -> Result<String, String> {
     let ActiveSession {
@@ -2383,7 +2369,22 @@ fn lossy_output_result(
 }
 
 #[cfg(windows)]
+pub(crate) fn remove_failed_wav_header(path: &Path, file: fs::File) {
+    // The caller created the file but cannot return a WAV handle for start cleanup.
+    let Some(id) = FileIdentity::read(&file) else {
+        return;
+    };
+    drop(file);
+    remove_incomplete_claim(path, id, 44);
+}
+
+#[cfg(windows)]
 fn remove_empty_mp4_claim(path: &Path, id: FileIdentity) {
+    remove_incomplete_claim(path, id, 0);
+}
+
+#[cfg(windows)]
+fn remove_incomplete_claim(path: &Path, id: FileIdentity, max_bytes: u64) {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
@@ -2399,7 +2400,7 @@ fn remove_empty_mp4_claim(path: &Path, id: FileIdentity) {
     else {
         return;
     };
-    if file.metadata().is_ok_and(|info| info.is_file() && info.len() == 0)
+    if file.metadata().is_ok_and(|info| info.is_file() && info.len() <= max_bytes)
         && FileIdentity::read(&file) == Some(id)
     {
         let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
@@ -2442,6 +2443,7 @@ fn stop_lossless_session(
             .err()
             .map(|error| format!("Failed to stop the audio capture: {error}"))
     });
+    let wav_created = wav.is_some();
     let wav_error = wav.and_then(|wav| {
         wav.finalize()
             .err()
@@ -2470,15 +2472,16 @@ fn stop_lossless_session(
     }
 
     if never_received {
-        tail.cleanup_all();
+        tail.cleanup_failed_start(wav_created);
         return Err("Failed to record: Could not receive any frames".to_string());
     }
     if !pipeline_errors.is_empty() {
         pipeline_errors.extend(audio_errors);
+        // The first frame can fail before FFmpeg creates the video. Muxing has not started.
         return Err(format!(
-            "Recording failed: {} / Temporary files kept: {}",
+            "Recording failed: {} / Check for temporary files: {}",
             pipeline_errors.join(" / "),
-            tail.temp_paths()
+            tail.temp_paths(false)
         ));
     }
     let finalized = if audio_errors.is_empty() {
@@ -2720,6 +2723,25 @@ mod tests {
             "pxlspool-{label}-{}-{unique}",
             std::process::id()
         ))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wav_header_failure_releases_only_our_header_and_keeps_possible_samples() {
+        let directory = temporary_directory("failed-wav");
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("audio.wav");
+        for size in [0, 17, 44, 45] {
+            let file = fs::File::create_new(&path).unwrap();
+            file.set_len(size).unwrap();
+            remove_failed_wav_header(&path, file);
+            assert_eq!(path.exists(), size > 44);
+        }
+        let replacement = directory.join("replacement.wav");
+        fs::write(&replacement, b"unrelated").unwrap();
+        remove_failed_wav_header(&replacement, fs::File::open(&path).unwrap());
+        assert_eq!(fs::read(&replacement).unwrap(), b"unrelated");
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[cfg(windows)]

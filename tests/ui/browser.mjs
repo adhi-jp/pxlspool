@@ -505,6 +505,31 @@ await test("region selection failure shows the error and returns focus", async (
   assert(document.activeElement === regionButton(), "Focus did not return after failure");
 });
 
+await test("a retained recording failure cannot replace a later selection error or close settings", async () => {
+  const startError = "Start failed";
+  mock.status = { ...idle, error: startError };
+  mock.handlers.set("start_recording", () => Promise.reject(startError));
+  await click(find(".record-button"));
+  await click(modeRadio("region"));
+  mock.handlers.set("select_region", () => Promise.reject("Selection failed"));
+  await click(regionButton());
+  await poll();
+  assert(find('[role="alert"]')?.textContent === "Selection failed", "Old recording error replaced selection error");
+  await click(gear());
+  await poll();
+  assert(find(".settings-page"), "Old recording error closed settings");
+
+  mock.status = { ...idle, error: "New failure" };
+  await poll();
+  assert(find('[role="alert"]')?.textContent === "New failure", "New recording error was lost");
+  mock.status = { ...idle, recording: true };
+  await poll();
+  assert(!find('[role="alert"]'), "Recording did not clear the failure");
+  mock.status = { ...idle, error: "New failure" };
+  await poll();
+  assert(find('[role="alert"]')?.textContent === "New failure", "Recurring failure was lost");
+});
+
 await test("switching display hides the selected region", async () => {
   await click(modeRadio("region"));
   mock.handlers.set("select_region", () => firstRegion);

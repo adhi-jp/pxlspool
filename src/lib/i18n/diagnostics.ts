@@ -41,6 +41,7 @@ const exactMessages = new Map([
   ["The lossless video writer thread terminated abnormally", "ロスレス映像の書き込みスレッドが異常終了しました。"],
   ["The WAV data size exceeded the 4 GiB limit", "WAV データが 4 GiB の上限を超えました。"],
   ["Could not finalize the audio WAV, so the audio was not muxed", "音声の WAV ファイルを確定できなかったため、動画に音声を多重化できませんでした。"],
+  ["Only part of the WAV audio was muxed", "WAV の音声は一部だけが動画に保存されました。"],
   ["Could not open ffmpeg stderr", "ffmpeg の標準エラー出力を開けませんでした。"],
   ["Could not open ffmpeg stdin", "ffmpeg の標準入力を開けませんでした。"],
   ["ffmpeg.exe not found. Place it in the same folder as the app", "ffmpeg.exe が見つかりません。アプリと同じフォルダーに配置してください。"],
@@ -191,11 +192,12 @@ function localizeRecordingFailure(details: string): string {
   }
 
   // Rust joins causes with " / " and appends recovery paths after a named field.
-  const recovery = / \/ (Video saved|Temporary files kept): ((?:[a-zA-Z]:[\\/]|[\\/]{2})[\s\S]*)$/.exec(details);
+  const recovery = / \/ (Video saved|Temporary files kept|Check for temporary files): ((?:[a-zA-Z]:[\\/]|[\\/]{2})[\s\S]*)$/.exec(details);
   const causes = recovery ? details.slice(0, recovery.index) : details;
   const failure = "録画に失敗しました: " + causes.split(" / ").map((part) => localizeMessage(part)).join(" / ");
   if (!recovery) return failure;
   if (recovery[1] === "Temporary files kept") return `${failure} / 一時ファイルの保存先: ${recovery[2]}`;
+  if (recovery[1] === "Check for temporary files") return `${failure} / 一時ファイルの有無を確認してください: ${recovery[2]}`;
 
   const audio = / \/ (Audio left as WAV|Check for a WAV file): ((?:[a-zA-Z]:[\\/]|[\\/]{2})[\s\S]*)$/.exec(recovery[2]);
   if (!audio) return `${failure} / 動画の保存先: ${recovery[2]}`;

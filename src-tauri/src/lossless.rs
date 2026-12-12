@@ -74,8 +74,13 @@ pub struct LosslessTail {
 // A recording placed at the output path.
 pub struct SavedOutput {
     pub path: String,
-    // Set when the audio could not be muxed and only the video was moved to the output path.
+    // Audio may be absent or only partly muxed. Keep the recovery path in either case.
     pub unmuxed_audio: Option<UnmuxedAudio>,
+}
+
+enum WavPayload {
+    Complete,
+    Prefix,
 }
 
 pub enum UnmuxedAudio {
@@ -574,44 +579,49 @@ impl LosslessTail {
 
     // Closing the handle only releases our own empty reservation. A new
     // destination created in the meantime must survive the move.
-    fn publish(&mut self, muxed: bool) -> Result<(), String> {
+    fn publish(&mut self, muxed: bool) -> Result<(), KeptTemps> {
         self.reservation.take();
         let source = if muxed { &self.paths.finalizing_path } else { &self.paths.video_path };
-        move_without_overwrite(source, &self.paths.final_path)
+        move_without_overwrite(source, &self.paths.final_path).map_err(|error| KeptTemps {
+            error,
+            paths: self.temp_paths(muxed),
+        })
     }
 
     pub fn finalize_output(&mut self) -> Result<SavedOutput, KeptTemps> {
         if self.with_audio {
-            if let Err(error) = self.mux_audio() {
-                return self.save_video_keeping_wav(error);
-            }
-            self.publish(true).map_err(|error| self.kept_all_temps(error))?;
-            remove_temp_nonfatal(&self.paths.video_path);
-            remove_temp_nonfatal(&self.paths.audio_path);
-        } else {
-            self.publish(false).map_err(|error| self.kept_all_temps(error))?;
+            return self.publish_with_audio(WavPayload::Complete);
         }
-
+        self.publish(false)?;
         Ok(self.saved(None))
     }
 
     pub fn finalize_after_audio_error(&mut self) -> Result<SavedOutput, KeptTemps> {
-        if self.has_usable_audio() {
-            if let Err(error) = self.mux_audio() {
-                return self.save_video_keeping_wav(error);
-            }
-            self.publish(true)
-                .map_err(|error| self.kept_all_temps(error))?;
-            remove_temp_nonfatal(&self.paths.video_path);
-            remove_temp_nonfatal(&self.paths.audio_path);
-            return Ok(self.saved(None));
+        if let Some(payload) = self.muxable_audio() {
+            return self.publish_with_audio(payload);
         }
 
-        self.publish(false)
-            .map_err(|error| self.kept_all_temps(error))?;
-        remove_temp_nonfatal(&self.paths.finalizing_path);
+        self.publish(false)?;
         let path = &self.paths.audio_path;
         Ok(self.saved(recover_wav(path, fs::metadata(path).map(|metadata| metadata.len()))))
+    }
+
+    fn publish_with_audio(&mut self, payload: WavPayload) -> Result<SavedOutput, KeptTemps> {
+        if let Err(error) = self.mux_audio() {
+            return self.save_video_keeping_wav(error);
+        }
+        self.publish(true)?;
+        remove_temp_nonfatal(&self.paths.video_path);
+        // FFmpeg can successfully mux just the length declared by a partially
+        // written header. The WAV is still the only copy of the remaining PCM.
+        if matches!(payload, WavPayload::Prefix) {
+            return Ok(self.saved(Some(UnmuxedAudio::Kept {
+                error: "Only part of the WAV audio was muxed".to_string(),
+                wav_path: self.paths.audio_path.display().to_string(),
+            })));
+        }
+        remove_temp_nonfatal(&self.paths.audio_path);
+        Ok(self.saved(None))
     }
 
     // If the audio could not be muxed (e.g. free space ran out while writing the muxed copy),
@@ -619,15 +629,9 @@ impl LosslessTail {
     // If the video cannot be moved either, delete the output reservation and keep the video and WAV temporary files.
     fn save_video_keeping_wav(&mut self, mux_error: String) -> Result<SavedOutput, KeptTemps> {
         remove_temp_nonfatal(&self.paths.finalizing_path);
-        if let Err(error) = self.publish(false) {
-            return Err(KeptTemps {
-                error: format!("{mux_error} / {error}"),
-                paths: format!(
-                    "{} / {}",
-                    self.paths.video_path.display(),
-                    self.paths.audio_path.display()
-                ),
-            });
+        if let Err(mut kept) = self.publish(false) {
+            kept.error = format!("{mux_error} / {}", kept.error);
+            return Err(kept);
         }
         Ok(self.saved(Some(UnmuxedAudio::Kept {
             error: mux_error,
@@ -642,27 +646,27 @@ impl LosslessTail {
         }
     }
 
-    fn kept_all_temps(&self, error: String) -> KeptTemps {
-        KeptTemps {
-            error,
-            paths: self.temp_paths(),
+    // Muxing has not begun. In particular, a failed create_new must never
+    // cause us to delete the WAV that prevented this recording from starting.
+    pub fn cleanup_failed_start(&self, wav_created: bool) {
+        if self.shared.first_frame().get().is_some() {
+            remove_temp_nonfatal(&self.paths.video_path);
+        }
+        if wav_created {
+            remove_temp_nonfatal(&self.paths.audio_path);
         }
     }
 
-    pub fn cleanup_all(&self) {
-        let _ = fs::remove_file(&self.paths.video_path);
-        let _ = fs::remove_file(&self.paths.audio_path);
-        let _ = fs::remove_file(&self.paths.finalizing_path);
-    }
-
-    pub fn temp_paths(&self) -> String {
-        if self.with_audio {
+    pub fn temp_paths(&self, muxed: bool) -> String {
+        if muxed {
             format!(
                 "{} / {} / {}",
                 self.paths.video_path.display(),
                 self.paths.audio_path.display(),
                 self.paths.finalizing_path.display()
             )
+        } else if self.with_audio {
+            format!("{} / {}", self.paths.video_path.display(), self.paths.audio_path.display())
         } else {
             self.paths.video_path.display().to_string()
         }
@@ -703,27 +707,26 @@ impl LosslessTail {
         }
     }
 
-    fn has_usable_audio(&self) -> bool {
-        let Ok(mut file) = fs::File::open(&self.paths.audio_path) else {
-            return false;
-        };
-        let Ok(metadata) = file.metadata() else {
-            return false;
-        };
-        if metadata.len() <= 44 {
-            return false;
-        }
+    fn muxable_audio(&self) -> Option<WavPayload> {
+        let mut file = fs::File::open(&self.paths.audio_path).ok()?;
         let mut header = [0_u8; 44];
-        if file.read_exact(&mut header).is_err() {
-            return false;
+        file.read_exact(&mut header).ok()?;
+        if header[0..4] != *b"RIFF"
+            || header[8..12] != *b"WAVE"
+            || header[12..16] != *b"fmt "
+            || header[36..40] != *b"data"
+        {
+            return None;
         }
-        let data_bytes = u32::from_le_bytes([header[40], header[41], header[42], header[43]]);
-        header[0..4] == *b"RIFF"
-            && header[8..12] == *b"WAVE"
-            && header[12..16] == *b"fmt "
-            && header[36..40] == *b"data"
-            && data_bytes > 0
-            && u64::from(data_bytes) <= metadata.len().saturating_sub(44)
+        // PcmWavFile writes a fixed header followed by PCM, with no trailing chunks.
+        let available = file.metadata().ok()?.len().checked_sub(header.len() as u64)?;
+        let declared = u32::from_le_bytes([header[40], header[41], header[42], header[43]]);
+        match u64::from(declared) {
+            0 => None,
+            n if n == available => Some(WavPayload::Complete),
+            n if n < available => Some(WavPayload::Prefix),
+            _ => None,
+        }
     }
 }
 
@@ -1325,6 +1328,82 @@ mod tests {
             })
             .collect();
         (decoded.stdout, timestamps)
+    }
+
+    #[test]
+    fn a_failed_start_leaves_uncreated_temporary_paths_alone() {
+        let directory = TestDirectory::new();
+        let mut tail = LosslessTail::start(
+            LosslessShared::new(Arc::new(OnceLock::new())),
+            Arc::new(AtomicBool::new(false)),
+            directory.output(),
+            true,
+            30,
+        ).unwrap();
+        tail.stop_writer();
+        // Another writer created these after the initial reservation. No frame
+        // was sent, the WAV could not be created and muxing never started.
+        let paths = [&tail.paths.video_path, &tail.paths.audio_path, &tail.paths.finalizing_path];
+        for path in paths {
+            fs::write(path, b"unrelated").unwrap();
+        }
+        assert!(!tail.temp_paths(false).contains("finalizing"));
+        tail.cleanup_failed_start(false);
+        for path in paths {
+            assert_eq!(fs::read(path).unwrap(), b"unrelated");
+        }
+        tail.cleanup_failed_start(true);
+        assert!(!tail.paths.audio_path.exists());
+        assert_eq!(fs::read(&tail.paths.finalizing_path).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn audio_error_keeps_the_original_wav_when_only_a_prefix_can_be_muxed() {
+        use crate::audio::{AudioSinkResult, PcmWavFile};
+
+        for declared in [1920_u32, 9600, 9604] {
+            let directory = TestDirectory::new();
+            let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+            publish_test_frame(&shared, Instant::now() - Duration::from_millis(150));
+            handler(shared.clone()).on_closed().unwrap();
+            let mut tail = LosslessTail::start(
+                shared, Arc::new(AtomicBool::new(false)), directory.output(), true, 30,
+            ).unwrap();
+            tail.stop_writer();
+            assert!(tail.take_error().is_none());
+            let video = decode_rgb_and_timestamps(&tail.paths.video_path);
+            let path = tail.paths.audio_path.clone();
+            let (wav, sink) = PcmWavFile::create(&path, Arc::new(|_| {})).unwrap();
+            assert!(sink(&[1; 9600]) == AudioSinkResult::Sent);
+            drop(sink);
+            wav.finalize().unwrap();
+            let mut bytes = fs::read(&path).unwrap();
+            bytes[40..44].copy_from_slice(&declared.to_le_bytes());
+            fs::write(&path, &bytes).unwrap();
+
+            let Ok(saved) = tail.finalize_after_audio_error() else { panic!("failed to publish video") };
+            assert_eq!(decode_rgb_and_timestamps(&tail.paths.final_path), video);
+            if declared == 9600 {
+                assert!(saved.unmuxed_audio.is_none());
+                assert!(!path.exists());
+            } else {
+                assert!(matches!(saved.unmuxed_audio,
+                    Some(UnmuxedAudio::Kept { wav_path, .. }) if Path::new(&wav_path) == path
+                ), "missing WAV recovery path for {declared} declared bytes");
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+            }
+            let audio = Command::new(ffmpeg_path().unwrap())
+                .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+                .arg(&tail.paths.final_path)
+                .args(["-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"])
+                .output().unwrap();
+            if declared <= 9600 {
+                assert!(audio.status.success(), "{}", String::from_utf8_lossy(&audio.stderr));
+                assert_eq!(audio.stdout, &bytes[44..44 + declared as usize]);
+            } else {
+                assert!(!audio.status.success());
+            }
+        }
     }
 
     #[test]

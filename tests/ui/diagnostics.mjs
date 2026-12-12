@@ -48,6 +48,8 @@ export function checkDiagnostics(assert) {
   const unknownWav = fromRust(recording, " / Check for a WAV file: {wav_path}", wav);
   const checkWav = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", errorDetail, video, unknownWav);
   const temporaryFailure = fromRust(recording, "Recording failed: {} / Temporary files kept: {paths}", errorDetail, temporary);
+  const possibleTemps = fromRust(recording, "Recording failed: {} / Check for temporary files: {}", errorDetail, temporary);
+  const partialAudio = fromRust(lossless, "Only part of the WAV audio was muxed");
   const saved = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", lag(lagTail), video, wavNote);
   const ffmpegDetail = `${errorDetail}\n[flac] unsupported / additional information`;
   const losslessFailure = fromRust(lossless, "The audio FLAC mux failed ({}): {}", "exit code: 1", ffmpegDetail);
@@ -88,6 +90,8 @@ export function checkDiagnostics(assert) {
     [lag(""), "ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。映像と音声がずれている可能性があります。"],
     [saved, `録画に失敗しました: ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。末尾の 1.1 秒は保存されませんでした。映像と音声がずれている可能性があります。 / 動画の保存先: ${video} / 音声の WAV ファイル: ${wav}`],
     [temporaryFailure, `録画に失敗しました: ${errorDetail} / 一時ファイルの保存先: ${temporary}`],
+    [possibleTemps, `録画に失敗しました: ${errorDetail} / 一時ファイルの有無を確認してください: ${temporary}`],
+    [partialAudio, "WAV の音声は一部だけが動画に保存されました。"],
     [uncSaved, `録画に失敗しました: ${errorDetail} / 動画の保存先: ${unc} / 音声の WAV ファイル: ${unc}.audio.tmp.wav`],
     [checkWav, `録画に失敗しました: ${errorDetail} / 動画の保存先: ${video} / WAV ファイルの有無を確認してください: ${wav}`],
     [losslessFailure, `FLAC 音声の多重化に失敗しました (exit code: 1): ${ffmpegDetail}`],

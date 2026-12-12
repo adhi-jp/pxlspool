@@ -314,6 +314,11 @@ $r.saved_path
   (the message contains `Lossless encoding could not keep up with the recording`).
   If the app could not check the temporary audio file after an audio error,
   `Check for a WAV file: <path>` indicates where to look for recoverable audio.
+  If the WAV header declares less audio than the file contains, the video
+  may include only that portion. The app keeps the original WAV and reports
+  its path. Keep it for recovery even if the video plays with sound.
+  If capture fails before muxing, `Check for temporary files` lists possible
+  recovery paths. A failure on the first frame can leave no video file.
   Even on `ok:false`, check whether a file exists at this path.
 - **When a recording ends on its own**, the first operation to finalize it reports
   any error. If that operation is `start`, it returns the failure once. If the GUI,

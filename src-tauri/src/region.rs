@@ -117,7 +117,7 @@ pub async fn select_region(
                     eprintln!("Could not close the region selection window: {error}");
                 }
             }
-            restore_main_window(&app);
+            crate::restore_main_window(&app);
             result
         }
         Err(error) => Err(error),
@@ -218,19 +218,6 @@ fn minimize_main_window(app: &AppHandle) {
     };
     if let Err(error) = window.minimize() {
         eprintln!("Could not minimize the main window during region selection: {error}");
-    }
-}
-
-fn restore_main_window(app: &AppHandle) {
-    let Some(window) = app.get_webview_window(crate::MAIN_WINDOW_LABEL) else {
-        eprintln!("Could not find the main window to restore after region selection");
-        return;
-    };
-    if let Err(error) = window.unminimize() {
-        eprintln!("Could not restore the main window after region selection: {error}");
-    }
-    if let Err(error) = window.set_focus() {
-        eprintln!("Could not bring the main window to the front after region selection: {error}");
     }
 }
 

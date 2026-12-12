@@ -216,25 +216,11 @@ fn focus_main_window(window: tauri::WebviewWindow) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn focus_main_window(window: tauri::WebviewWindow) -> Result<(), String> {
-    use gtk::prelude::GtkWindowExt;
-
     let (result, reply) = std::sync::mpsc::channel();
     let main_window = window.clone();
     window
         .run_on_main_thread(move || {
-            let focused = (|| {
-                if main_window.state::<recording::RecordingState>().is_closing() {
-                    return Err("pxlspool is closing. Launch it again after it exits".to_string());
-                }
-                let gtk_window = main_window
-                    .gtk_window()
-                    .map_err(|error| format!("Could not access the main window: {error}"))?;
-                // Present restores and focuses a window in one GTK operation. Tao ignores queued
-                // focus requests for a window it still sees as hidden or minimized.
-                gtk_window.present();
-                Ok(())
-            })();
-            let _ = result.send(focused);
+            let _ = result.send(crate::present_main_window(&main_window));
         })
         .map_err(|error| format!("Could not bring the window to the front: {error}"))?;
     reply.recv_timeout(HANDOFF_TIMEOUT)

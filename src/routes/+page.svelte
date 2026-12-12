@@ -225,6 +225,10 @@
   let statusTimer: ReturnType<typeof setInterval> | undefined;
   let polling = false;
   let recordingOperation = 0;
+  // The backend retains recording failures across polls. The visible alert can
+  // already belong to a newer action, such as a failed region selection.
+  let lastStatusError: string | null = null;
+  let commandError: string | null = null;
   // The previous monitor or window to restore when leaving region mode.
   let lastNonRegionHotkeyTarget: CaptureTarget | undefined;
   let wasRegionMode = false;
@@ -394,10 +398,12 @@
 
     try {
       await invoke("start_recording", { target });
+      lastStatusError = commandError = null;
       recording = true;
       startElapsedTimer();
     } catch (error) {
-      errorMessage = formatError(error);
+      commandError = formatError(error);
+      errorMessage = commandError;
       if (page === "settings") {
         // If the user moved to the settings page, showMainPage decides the focus.
         returnFocus = null;
@@ -419,10 +425,12 @@
 
     try {
       savedPath = await invoke<string>("stop_recording");
+      lastStatusError = commandError = null;
       savedByHotkey = false;
       savedByTimeLimit = false;
     } catch (error) {
-      errorMessage = formatError(error);
+      commandError = formatError(error);
+      errorMessage = commandError;
     } finally {
       recording = false;
       // The backend also clears the warning when recording completes; match it so it does not change at the next poll.
@@ -613,9 +621,11 @@
   }
 
   function applyRecordingStatus(status: RecordingStatus) {
-    const newOutcome =
-      (status.saved_path && status.saved_path !== savedPath) ||
-      (status.error && status.error !== errorMessage);
+    const newError = status.error !== lastStatusError && status.error !== commandError
+      ? status.error
+      : null;
+    lastStatusError = status.error;
+    commandError = null;
     if (status.recording) {
       if (!recording) {
         startElapsedTimer();
@@ -628,16 +638,17 @@
     } else {
       if (recording) stopElapsedTimer();
       recording = false;
-      if (status.saved_path && status.saved_path !== savedPath) errorMessage = "";
+      const newSave = status.saved_path && status.saved_path !== savedPath;
+      if (newSave) errorMessage = "";
       savedPath = status.saved_path ?? "";
       savedByHotkey = status.saved_by_hotkey;
       savedByTimeLimit = status.stopped_by_time_limit;
-      if (newOutcome && page === "settings") {
+      if ((newSave || newError) && page === "settings") {
         const focusInside = settingsPage?.contains(document.activeElement) ?? false;
         void showMainPage(focusInside);
       }
     }
-    if (status.error) errorMessage = status.error;
+    if (newError) errorMessage = newError;
     warningMessage = status.warning ?? "";
   }
 
