@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::audio::FirstFrameSignal;
-use crate::recording::{pack_bgra_rows, read_back, readback_size, CaptureRegion};
+use crate::recording::{pack_bgra_rows, read_back, readback_size, CaptureRegion, OutputClaim};
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -67,6 +67,7 @@ pub struct LosslessTail {
     writer_child: Arc<Mutex<Option<FfmpegChildHandle>>>,
     writer: Option<JoinHandle<()>>,
     paths: LosslessPaths,
+    reservation: Option<fs::File>,
     with_audio: bool,
 }
 
@@ -472,11 +473,11 @@ impl LosslessTail {
     pub fn start(
         shared: LosslessShared,
         halt_handle: Arc<AtomicBool>,
-        final_path: PathBuf,
+        claim: OutputClaim,
         with_audio: bool,
         fps: u32,
     ) -> Result<Self, String> {
-        let paths = LosslessPaths::new(final_path)?;
+        let paths = LosslessPaths::new(claim.path)?;
         let writer_finished = Arc::new(AtomicBool::new(false));
         let writer_child = Arc::new(Mutex::new(None));
         let thread_shared = shared.clone();
@@ -509,6 +510,7 @@ impl LosslessTail {
             writer_child,
             writer: Some(writer),
             paths,
+            reservation: Some(claim.file),
             with_audio,
         })
     }
@@ -571,42 +573,42 @@ impl LosslessTail {
         self.shared.never_received()
     }
 
-    pub fn finalize_output(&self) -> Result<SavedOutput, KeptTemps> {
+    // Closing the handle only releases our own empty reservation. A new
+    // destination created in the meantime must survive the move.
+    fn publish(&mut self, muxed: bool) -> Result<(), String> {
+        self.reservation.take();
+        let source = if muxed { &self.paths.finalizing_path } else { &self.paths.video_path };
+        move_without_overwrite(source, &self.paths.final_path)
+    }
+
+    pub fn finalize_output(&mut self) -> Result<SavedOutput, KeptTemps> {
         if self.with_audio {
             if let Err(error) = self.mux_audio() {
                 return self.save_video_keeping_wav(error);
             }
-            if let Err(error) =
-                replace_claimed_file(&self.paths.finalizing_path, &self.paths.final_path)
-            {
-                self.discard_claim();
-                return Err(self.kept_all_temps(error));
-            }
+            self.publish(true).map_err(|error| self.kept_all_temps(error))?;
             remove_temp_nonfatal(&self.paths.video_path);
             remove_temp_nonfatal(&self.paths.audio_path);
-        } else if let Err(error) =
-            replace_claimed_file(&self.paths.video_path, &self.paths.final_path)
-        {
-            self.discard_claim();
-            return Err(self.kept_all_temps(error));
+        } else {
+            self.publish(false).map_err(|error| self.kept_all_temps(error))?;
         }
 
         Ok(self.saved(None))
     }
 
-    pub fn finalize_after_audio_error(&self) -> Result<SavedOutput, KeptTemps> {
+    pub fn finalize_after_audio_error(&mut self) -> Result<SavedOutput, KeptTemps> {
         if self.has_usable_audio() {
             if let Err(error) = self.mux_audio() {
                 return self.save_video_keeping_wav(error);
             }
-            replace_claimed_file(&self.paths.finalizing_path, &self.paths.final_path)
+            self.publish(true)
                 .map_err(|error| self.kept_all_temps(error))?;
             remove_temp_nonfatal(&self.paths.video_path);
             remove_temp_nonfatal(&self.paths.audio_path);
             return Ok(self.saved(None));
         }
 
-        replace_claimed_file(&self.paths.video_path, &self.paths.final_path)
+        self.publish(false)
             .map_err(|error| self.kept_all_temps(error))?;
         remove_temp_nonfatal(&self.paths.finalizing_path);
         // Even a WAV whose header could not be finalized may still hold the recorded PCM.
@@ -629,10 +631,9 @@ impl LosslessTail {
     // If the audio could not be muxed (e.g. free space ran out while writing the muxed copy),
     // delete the partially muxed file, move the finished video to the output path, keep the recorded WAV.
     // If the video cannot be moved either, delete the output reservation and keep the video and WAV temporary files.
-    fn save_video_keeping_wav(&self, mux_error: String) -> Result<SavedOutput, KeptTemps> {
+    fn save_video_keeping_wav(&mut self, mux_error: String) -> Result<SavedOutput, KeptTemps> {
         remove_temp_nonfatal(&self.paths.finalizing_path);
-        if let Err(error) = replace_claimed_file(&self.paths.video_path, &self.paths.final_path) {
-            self.discard_claim();
+        if let Err(error) = self.publish(false) {
             return Err(KeptTemps {
                 error: format!("{mux_error} / {error}"),
                 paths: format!(
@@ -662,12 +663,7 @@ impl LosslessTail {
         }
     }
 
-    pub fn discard_claim(&self) {
-        let _ = fs::remove_file(&self.paths.final_path);
-    }
-
     pub fn cleanup_all(&self) {
-        let _ = fs::remove_file(&self.paths.final_path);
         let _ = fs::remove_file(&self.paths.video_path);
         let _ = fs::remove_file(&self.paths.audio_path);
         let _ = fs::remove_file(&self.paths.finalizing_path);
@@ -1193,9 +1189,22 @@ fn stderr_message(stderr: &str) -> String {
     }
 }
 
-fn replace_claimed_file(source: &Path, destination: &Path) -> Result<(), String> {
-    fs::rename(source, destination)
-        .map_err(|error| format!("Could not move the finished recording to the output path: {error}"))
+fn move_without_overwrite(source: &Path, destination: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let source = wide(source);
+    let destination = wide(destination);
+    // SAFETY: Both paths were used to create files and are NUL-terminated
+    // here. No MOVEFILE_REPLACE_EXISTING, unlike std::fs::rename on Windows.
+    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0) } == 0 {
+        return Err(format!(
+            "Could not move the finished recording to the output path: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
 }
 
 fn remove_temp_nonfatal(path: &Path) {
@@ -1238,10 +1247,9 @@ mod tests {
             Self(path)
         }
 
-        fn output(&self) -> PathBuf {
-            let output = self.0.join("demo.mkv");
-            fs::write(&output, []).expect("output claim should be created");
-            output
+        fn output(&self) -> OutputClaim {
+            crate::recording::claim_output_file(crate::settings::Codec::Lossless, &self.0.join("demo.mkv"))
+                .expect("output claim should be created")
         }
     }
 
@@ -1315,6 +1323,37 @@ mod tests {
             })
             .collect();
         (decoded.stdout, timestamps)
+    }
+
+    #[test]
+    fn lossless_publication_never_replaces_another_file() {
+        for collision in [true, false] {
+            let directory = TestDirectory::new();
+            let mut tail = LosslessTail::start(
+                LosslessShared::new(Arc::new(OnceLock::new())),
+                Arc::new(AtomicBool::new(false)),
+                directory.output(),
+                false,
+                30,
+            ).unwrap();
+            tail.stop_writer();
+            let path = tail.paths.final_path.clone();
+            let video = tail.paths.video_path.clone();
+            fs::write(&video, b"recording").unwrap();
+            if collision {
+                // Simulate a new file appearing between reservation release and move.
+                tail.reservation.take();
+                fs::write(&path, b"unrelated").unwrap();
+                let Err(kept) = tail.finalize_output() else { panic!("replaced another file") };
+                assert!(kept.paths.contains("demo.mkv.video.tmp.mkv"));
+                assert_eq!(fs::read(&video).unwrap(), b"recording");
+                assert_eq!(fs::read(&path).unwrap(), b"unrelated");
+            } else {
+                assert!(tail.finalize_output().is_ok());
+                assert!(!video.exists());
+                assert_eq!(fs::read(&path).unwrap(), b"recording");
+            }
+        }
     }
 
     #[test]
