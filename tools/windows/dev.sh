@@ -1,10 +1,10 @@
 #!/bin/sh
-# pxlspool dev launch script (run from WSL: ./dev.sh)
+# Dev launch script for the Windows edition (run from WSL: tools/windows/dev.sh)
 #
-# The repository on the WSL side (this directory) is the source of truth. Builds and runs
-# happen on Windows, but pnpm cannot create node_modules/.bin on the \\wsl.localhost UNC share
-# (verified with both pnpm 10.x and 11.x), so this syncs to the C:\Development\tools\pxlspool
-# build mirror first, then starts pnpm tauri dev.
+# The repository on the WSL side is the source of truth. Builds and runs happen on Windows
+# in the %LOCALAPPDATA%\pxlspool-mirror build mirror, so this syncs the repository there first,
+# then starts pnpm tauri dev. Linux and Windows installs cannot share one node_modules, and
+# Vite's file watcher fails on the \\wsl.localhost share (checked with pnpm 12.23 and Vite 6.4).
 # Do not edit files in the mirror (sync overwrites them).
 #
 # CARGO_TARGET_DIR is %LOCALAPPDATA%\pxlspool-target (local NTFS).
@@ -12,16 +12,24 @@
 set -eu
 case ${1-} in
   ''|--sync-only) ;;
-  *) echo "Usage: ./dev.sh [--sync-only]" >&2; exit 2 ;;
+  *) echo "Usage: tools/windows/dev.sh [--sync-only]" >&2; exit 2 ;;
 esac
-src=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd -P)
-mirror=/mnt/c/Development/tools/pxlspool
+src=$(CDPATH= cd -P -- "$(dirname -- "$0")/../.." && pwd -P)
+cmd=/mnt/c/Windows/System32/cmd.exe
 marker=.pxlspool-build-mirror
 
 fail() {
   echo "$*" >&2
   exit 1
 }
+
+# /u prints UTF-16, so a user name outside the console code page survives.
+local_app_data=$("$cmd" /u /d /c 'echo %LOCALAPPDATA%' 2>/dev/null | iconv -f UTF-16LE -t UTF-8 | tr -d '\r')
+case $local_app_data in
+  [A-Za-z]:\\*) ;;
+  *) fail "Cannot read %LOCALAPPDATA% from Windows." ;;
+esac
+mirror=$(wslpath -u "$local_app_data")/pxlspool-mirror
 
 # rsync --delete is safe only in a dedicated, disposable mirror. Check
 # again on each pass in case the directory was moved while Vite ran.
@@ -55,7 +63,7 @@ if [ "${1-}" = --sync-only ]; then exit 0; fi
 
 # Bring dependencies up to date (takes a few seconds when the lockfile is current).
 # If the lockfile was updated, copy it back to the WSL side (the source of truth).
-/mnt/c/Windows/System32/cmd.exe /c 'cd /d C:\Development\tools\pxlspool && pnpm install'
+"$cmd" /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror && pnpm install'
 rsync -a --chmod=F644 "$mirror/pnpm-lock.yaml" "$src/pnpm-lock.yaml"
 
 # While dev runs, keep syncing WSL-side edits to the mirror (for vite HMR).
@@ -70,4 +78,4 @@ rsync -a --chmod=F644 "$mirror/pnpm-lock.yaml" "$src/pnpm-lock.yaml"
 sync_loop=$!
 trap 'kill "$sync_loop" 2>/dev/null || true' EXIT INT TERM
 
-/mnt/c/Windows/System32/cmd.exe /c 'cd /d C:\Development\tools\pxlspool && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& pnpm tauri dev'
+"$cmd" /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& pnpm tauri dev'

@@ -1,7 +1,6 @@
 # esbuild can resolve its real binary from @esbuild/win32-x64 in optionalDependencies,
-# so no build script is needed. This also avoids script execution failures on UNC.
+# so no build script is needed.
 allowBuilds:
   esbuild: false
-# Keep the hoisted layout in the Windows build mirror. Running pnpm
-# directly on the WSL UNC path still fails to create the .bin shims.
+# Keep the hoisted layout in the Windows build mirror.
 nodeLinker: hoisted

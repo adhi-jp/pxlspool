@@ -484,8 +484,8 @@ Set up the FFmpeg sidecar before building, including for `cargo check`. See
 [AGENTS.md](AGENTS.md#sidecar-binaries) for artifact installation and verification
 or [build FFmpeg locally](tools/ffmpeg/README.md).
 
-Run `./dev.sh` from WSL for development. It syncs the checkout into
-`C:\Development\tools\pxlspool`, installs dependencies, and launches the app.
+Run `tools/windows/dev.sh` from WSL for development. It syncs the checkout into
+`%LOCALAPPDATA%\pxlspool-mirror`, installs dependencies, and launches the app.
 **Reserve that Windows folder for the build mirror.** Sync overwrites files
 and removes files that have disappeared from the checkout.
 

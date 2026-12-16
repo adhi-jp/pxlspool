@@ -91,20 +91,17 @@ be relied on while a Windows or native Wayland app has focus.
 ## Canonical build/dev commands (run from WSL)
 
 The following commands build and test the **Windows** edition.
-Windows pnpm cannot operate directly on the `\\wsl.localhost` UNC share — it silently
-fails to create `node_modules/.bin` shims (verified on pnpm 10.30.1 and
-11.11.0), and pnpm 11's store project registry breaks on junctions to UNC.
-Builds therefore run in a **Windows-side build mirror**:
+Builds run in a **Windows-side build mirror**. Linux and Windows installs
+cannot share one `node_modules`, and on the `\\wsl.localhost` share Vite's
+file watcher fails and frontend builds are much slower.
 
-- Mirror: `C:\Development\tools\pxlspool` (same layout as the WSL repo).
+- Mirror: `%LOCALAPPDATA%\pxlspool-mirror` (same layout as the WSL repo).
 - The WSL repo is the single source of truth. **The mirror is disposable.**
   Sync uses `rsync --delete` and overwrites local edits. Never put a checkout
-  or unrelated files there. See `dev.sh` for exclusions.
-- The first sync marks an empty mirror with `.pxlspool-build-mirror`.
-  For a mirror created by an older version, inspect its contents first.
-  Only if it is already a dedicated, disposable copy, run
-  `touch /mnt/c/Development/tools/pxlspool/.pxlspool-build-mirror` once.
-  Never mark a checkout or a directory containing work you need to keep.
+  or unrelated files there. See `tools/windows/dev.sh` for exclusions.
+- Sync refuses a non-empty mirror without the `.pxlspool-build-mirror` marker.
+  Create the marker by hand only after checking that the directory is a
+  dedicated, disposable copy.
 - `CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target` keeps Rust build output
   out of the mirror (and preserves the build cache across mirror re-syncs).
   `CARGO_INCREMENTAL=0` is no longer needed — that was a 9P-share limitation.
@@ -119,33 +116,33 @@ Dev (syncs the mirror, installs deps, starts vite + builds and launches the
 app; keeps re-syncing WSL edits every 2 s while running so vite HMR works):
 
 ```
-./dev.sh
+tools/windows/dev.sh
 ```
 
 Rust changes are synced but do not trigger a rebuild of the running app —
-quit the app and re-run `./dev.sh`.
+quit the app and re-run `tools/windows/dev.sh`.
 
 Build gates (run before every commit; run against the mirror after a sync):
 
 ```
-./dev.sh --sync-only
-cmd.exe /c 'cd /d C:\Development\tools\pxlspool && pnpm install --frozen-lockfile'
-cmd.exe /c 'cd /d C:\Development\tools\pxlspool\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe check'
-cmd.exe /c 'cd /d C:\Development\tools\pxlspool\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe clippy -- -D warnings'
-cmd.exe /c 'cd /d C:\Development\tools\pxlspool && pnpm check'
+tools/windows/dev.sh --sync-only
+cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror && pnpm install --frozen-lockfile'
+cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe check'
+cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe clippy -- -D warnings'
+cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror && pnpm check'
 ```
 
 Tests (after the same sync and install):
 
 ```
-cmd.exe /c 'cd /d C:\Development\tools\pxlspool\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe test --locked'
-cmd.exe /c 'cd /d C:\Development\tools\pxlspool && pnpm test:ui'
+cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe test --locked'
+cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror && pnpm test:ui'
 ```
 
 Release build (Windows x64, after the same sync and install):
 
 ```
-cmd.exe /d /c 'cd /d C:\Development\tools\pxlspool && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& set CARGO_ENCODED_RUSTFLAGS=--remap-path-prefix=%USERPROFILE%=.&& pnpm tauri build --target x86_64-pc-windows-msvc'
+cmd.exe /d /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& set CARGO_ENCODED_RUSTFLAGS=--remap-path-prefix=%USERPROFILE%=.&& pnpm tauri build --target x86_64-pc-windows-msvc'
 ```
 
 Use `%LOCALAPPDATA%\pxlspool-target\x86_64-pc-windows-msvc\release\bundle`
@@ -181,7 +178,8 @@ WSL repo (the repo is the source of truth, and the next sync would overwrite
 the mirror's copy):
 
 ```
-rsync -a --chmod=F644 /mnt/c/Development/tools/pxlspool/src-tauri/Cargo.lock ./src-tauri/Cargo.lock
+local_app_data=$(cmd.exe /u /d /c 'echo %LOCALAPPDATA%' 2>/dev/null | iconv -f UTF-16LE -t UTF-8 | tr -d '\r')
+rsync -a --chmod=F644 "$(wslpath -u "$local_app_data")/pxlspool-mirror/src-tauri/Cargo.lock" ./src-tauri/Cargo.lock
 ```
 
 ## Known interop constraints
@@ -191,9 +189,6 @@ rsync -a --chmod=F644 /mnt/c/Development/tools/pxlspool/src-tauri/Cargo.lock ./s
   WSL via interop.
 - In bash, quote Windows command strings with **single quotes** — double
   quotes collapse `\\` to `\` and break UNC paths.
-- pnpm on the UNC share is broken (no `.bin`, store registry EPERM) — that is
-  why the mirror exists. npm does work over UNC, but pnpm is the repo
-  convention.
 - `pnpm-workspace.yaml` sets `nodeLinker: hoisted` and denies the esbuild
   build script (`allowBuilds: esbuild: false`); the esbuild binary comes from
   the `@esbuild/win32-x64` optional dependency, so the script is unnecessary.
