@@ -436,8 +436,8 @@ $r.saved_path
 #### Download the Linux release
 
 The Linux x64 build is tested on Ubuntu 24.04. Download
-`pxlspool_0.1.1_linux_x64.tar.gz` and `SHA256SUMS` from the
-[same release](https://github.com/adhi-jp/pxlspool/releases/tag/v0.1.1).
+`pxlspool-0.2.0-linux-x64.tar.gz` and `SHA256SUMS` from the
+[same release](https://github.com/adhi-jp/pxlspool/releases/tag/v0.2.0).
 In the download directory, install the runtime dependencies and check the archive.
 
 ```sh
@@ -448,8 +448,8 @@ sha256sum --check --ignore-missing SHA256SUMS
 Once the Linux archive reports `OK`, extract it and start the app.
 
 ```sh
-tar -xzf pxlspool_0.1.1_linux_x64.tar.gz
-cd pxlspool_0.1.1_linux_x64
+tar -xzf pxlspool-0.2.0-linux-x64.tar.gz
+cd pxlspool-0.2.0-linux-x64
 ./pxlspool
 ```
 
@@ -641,7 +641,7 @@ Releases after `v0.1.1` use hyphens in the download names.
 - Windows installers — `pxlspool-<version>-windows-x64.exe` and `pxlspool-<version>-windows-x64.msi`
 - Linux archive — `pxlspool-<version>-linux-x64.tar.gz`, which extracts to `pxlspool-<version>-linux-x64/`
 
-**Pushing a new stable tag such as `v0.1.1` publishes a GitHub Release
+**Pushing a new stable tag such as `v0.2.0` publishes a GitHub Release
 automatically after all checks pass.** Restrict who can create `v*` tags
 and block tag updates and deletions in the repository rulesets. Only
 the publish job requests `contents: write`.
@@ -650,8 +650,8 @@ the publish job requests `contents: write`.
    `src-tauri/Cargo.toml` and the pxlspool entry in `src-tauri/Cargo.lock`.
 2. Push to `main` and check both installers and the Linux archive for that commit.
 3. When ready to publish, tag that commit and push just the new tag.
-   For example, use `git tag -a v0.1.1 <commit> -m "pxlspool 0.1.1"`
-   followed by `git push origin refs/tags/v0.1.1`.
+   For example, use `git tag -a v0.2.0 <commit> -m "pxlspool 0.2.0"`
+   followed by `git push origin refs/tags/v0.2.0`.
 
 The tag must be `vMAJOR.MINOR.PATCH` and point to a commit on `main`'s
 history. The tag run rebuilds and verifies the Windows MSI and NSIS installer,
