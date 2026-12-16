@@ -220,6 +220,7 @@ and routed by `[patch.crates-io]` in `src-tauri/Cargo.toml`. The local
 changes in `src/encoder.rs` are marked `// pxlspool patch:`. They give
 each video sample a one-frame duration, limit keep-alive copies when the
 video consumer stalls, and surface transcoder exits during recording.
+They also request limited-range BT.709 output metadata for H.264 and HEVC.
 To update windows-capture, copy the new
 release's `Cargo.toml`, `LICENCE`, `README.md`, `src/` and `examples/` into
 the vendor directory, re-apply the marked patch, keep `LICENCE`, and

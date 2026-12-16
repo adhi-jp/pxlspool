@@ -148,12 +148,21 @@ fn ffmpeg_command(source: &Source, settings: &AppSettings) -> Command {
                 "libx265"
             };
             // Pad odd client extents inside the encoder. Never enlarge the X11 capture.
+            // Request yuv420p directly from scale so it applies the BT.709 conversion.
             command
                 .args([
                     "-vf",
-                    "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                    "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
                     "-pix_fmt",
                     "yuv420p",
+                    "-colorspace",
+                    "bt709",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                    "-color_range",
+                    "tv",
                     "-c:v",
                     encoder,
                     "-preset",
@@ -464,6 +473,31 @@ mod tests {
                 },
             ] {
                 assert!(args.windows(2).any(|args| args == pair), "{pair:?}");
+            }
+            if codec == Codec::Lossless {
+                for option in [
+                    "-vf",
+                    "-colorspace",
+                    "-color_primaries",
+                    "-color_trc",
+                    "-color_range",
+                ] {
+                    assert!(!args.contains(&option), "{option}");
+                }
+            } else {
+                for pair in [
+                    [
+                        "-vf",
+                        "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                    ],
+                    ["-pix_fmt", "yuv420p"],
+                    ["-colorspace", "bt709"],
+                    ["-color_primaries", "bt709"],
+                    ["-color_trc", "bt709"],
+                    ["-color_range", "tv"],
+                ] {
+                    assert!(args.windows(2).any(|args| args == pair), "{pair:?}");
+                }
             }
             let inputs: Vec<_> = args
                 .windows(2)

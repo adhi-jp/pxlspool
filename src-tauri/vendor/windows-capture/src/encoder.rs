@@ -339,6 +339,26 @@ impl VideoSettingsBuilder {
         properties.FrameRate()?.SetDenominator(1)?;
         properties.PixelAspectRatio()?.SetNumerator(self.pixel_aspect_ratio.0)?;
         properties.PixelAspectRatio()?.SetDenominator(self.pixel_aspect_ratio.1)?;
+        // pxlspool patch: request limited-range BT.709 on the encoded video output.
+        if matches!(self.sub_type, VideoSettingsSubType::H264 | VideoSettingsSubType::HEVC) {
+            use windows::core::GUID;
+            use windows::Foundation::PropertyValue;
+
+            const MF_MT_YUV_MATRIX: GUID = GUID::from_u128(0x3e23d450_2c75_4d25_a00e_b91670d12327);
+            const MF_MT_VIDEO_PRIMARIES: GUID = GUID::from_u128(0xdbfbe4d7_0740_4ee0_8192_850ab0e21935);
+            const MF_MT_TRANSFER_FUNCTION: GUID = GUID::from_u128(0x5fb0fce9_be5c_4935_a811_ec838f8eed93);
+            const MF_MT_VIDEO_NOMINAL_RANGE: GUID = GUID::from_u128(0xc21b8ee5_b956_4071_8daf_325edf5cab11);
+
+            let attributes = properties.Properties()?;
+            for (key, value) in [
+                (MF_MT_YUV_MATRIX, 1),
+                (MF_MT_VIDEO_PRIMARIES, 2),
+                (MF_MT_TRANSFER_FUNCTION, 5),
+                (MF_MT_VIDEO_NOMINAL_RANGE, 2),
+            ] {
+                attributes.Insert(key, &PropertyValue::CreateUInt32(value)?)?;
+            }
+        }
         Ok((properties, self.disabled))
     }
 }
