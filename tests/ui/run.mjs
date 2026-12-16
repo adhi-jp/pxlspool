@@ -5,7 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-if (process.platform !== "win32") throw new Error("Run this test with Windows Node in the build mirror (AGENTS.md).");
+if (process.platform !== "win32") throw new Error("Run this test with Windows Node in the build mirror (docs/development.md).");
 let server;
 let receive;
 // Launch headless Edge once against the fixture and collect its single report: { forcedColors, tests }.

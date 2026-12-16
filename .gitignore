@@ -1,37 +1,29 @@
-# Internal docs are kept out of version control (user instruction)
-/docs/
-
-# Dependencies
+# Frontend dependencies and build outputs
 node_modules/
+/.svelte-kit/
+/build/
+vite.config.js.timestamp-*
+vite.config.ts.timestamp-*
 
-# Build outputs
-/build
-/.svelte-kit
-/package
-src-tauri/target/
+# Windows FFmpeg sidecar and local release artifacts
+/src-tauri/binaries/
+/docs/releases/
 
 # Regenerated from Windows release inputs by scripts/notices.mjs
 /src-tauri/licenses/application/Dependencies.txt
 /src-tauri/licenses/application/Rust.html
 
-# FFmpeg build artifacts (see tools/ffmpeg/README.md)
-src-tauri/binaries/*.exe
-/src-tauri/binaries/ffmpeg-source.zip
-/src-tauri/binaries/ffmpeg-notices.txt
-/src-tauri/binaries/ffmpeg.sha256
-/src-tauri/binaries/licenses/
-
-# Environment
+# Local environment and credentials
 .env
 .env.*
 !.env.example
+/.aws/
 
-# Editor / OS
+# OS metadata
 .DS_Store
-vite.config.js.timestamp-*
-vite.config.ts.timestamp-*
 
 # Local agent tooling
 /skills-lock.json
 /.agents/
 /.claude/
+/.codex/

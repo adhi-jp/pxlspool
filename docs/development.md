@@ -1,0 +1,139 @@
+# Development
+
+Use pnpm on both platforms. Keep the source checkout on a Linux file system,
+including in WSL.
+
+- For Linux and WSLg use Linux Cargo, Node.js and pnpm in the checkout.
+- For Windows use the [Windows mirror](#windows-run-from-wsl) and Windows tools
+  through WSL interop.
+- To package or publish a release, see [Building release packages](releasing.md).
+
+## Linux and WSLg
+
+Install the [build prerequisites](../README.md#build-from-source) and the system
+FFmpeg described in the [recording requirements](../README.md#linux-recording-requirements).
+Run the development server and GUI from the checkout root in a graphical
+session with `DISPLAY` set.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm tauri dev
+```
+
+For Linux verification, run the following from the same directory. The tests
+marked as ignored need their own Xvfb display (`xvfb` and `xauth`) because
+they create windows and send input.
+
+```sh
+pnpm check
+pnpm build
+(
+  cd src-tauri &&
+  cargo check --locked &&
+  cargo clippy --locked -- -D warnings &&
+  cargo test --locked &&
+  xvfb-run -a cargo test --locked --lib a_reused_xid_cannot_revive_a_closed_window_handle -- --ignored &&
+  xvfb-run -a cargo test --locked --lib input_log::linux -- --ignored
+)
+pnpm tauri build --debug --no-bundle
+```
+
+For a recording check, use a dedicated visible X11 test window with known
+content. Follow the [CLI example](../README.md#typical-workflow), then check
+the streams with `ffprobe` and inspect decoded frames. WSLg and other
+XWayland sessions support X11 client windows only, so test monitor and
+region capture in a native X11 session. Set `GDK_BACKEND=x11` when launching
+a GTK target that would otherwise use native Wayland. Hotkeys depend on X11
+key delivery and cannot be relied on while a Windows or native Wayland app
+has focus.
+
+## Windows (run from WSL)
+
+The following commands build and test the **Windows** edition in a
+**Windows-side build mirror**. Linux and Windows installs cannot share one
+`node_modules`, and on the `\\wsl.localhost` share Vite's file watcher fails
+and frontend builds are much slower.
+
+- Mirror: `%LOCALAPPDATA%\pxlspool-mirror` (same layout as the WSL repo).
+- The WSL repo is the single source of truth. **The mirror is disposable.**
+  Sync uses `rsync --delete` and overwrites local edits. Never put a checkout
+  or unrelated files there. See `tools/windows/dev.sh` for exclusions.
+- Sync refuses a non-empty mirror without the `.pxlspool-build-mirror` marker.
+  Create the marker by hand only after checking that the directory is a
+  dedicated, disposable copy.
+- `CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target` keeps Rust build output
+  out of the mirror and preserves the build cache across syncs.
+- In bash, quote Windows command strings with **single quotes**. Double
+  quotes collapse `\\` to `\` and break UNC paths.
+
+Before the first sync, install `rsync` in WSL, set up the
+[Windows prerequisites for Tauri](https://v2.tauri.app/start/prerequisites/)
+(C++ Build Tools and Windows SDK, WebView2, Rust MSVC), and install Windows
+Node.js and pnpm (tested with Node 24 and pnpm 12). Place the FFmpeg
+sidecar as described in [FFmpeg sidecar for Windows](#ffmpeg-sidecar-for-windows). Run the following from the WSL checkout root.
+
+Dev (syncs the mirror, installs deps, starts vite + builds and launches the
+app; keeps re-syncing WSL edits every 2 s while running so vite HMR works):
+
+```
+tools/windows/dev.sh
+```
+
+Rust changes are synced but do not trigger a rebuild of the running app —
+quit the app and re-run `tools/windows/dev.sh`.
+
+Build gates (run before every commit; run against the mirror after a sync):
+
+```
+tools/windows/dev.sh --sync-only
+cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror && pnpm install --frozen-lockfile'
+cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe check'
+cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe clippy -- -D warnings'
+cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror && pnpm check'
+```
+
+Tests (after the same sync and install):
+
+```
+cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe test --locked'
+cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror && pnpm test:ui'
+```
+
+If cargo changes `src-tauri/Cargo.lock` in the mirror, copy it back to the
+WSL repo, or the next sync overwrites it:
+
+```
+local_app_data=$(cmd.exe /u /d /c 'echo %LOCALAPPDATA%' 2>/dev/null | iconv -f UTF-16LE -t UTF-8 | tr -d '\r')
+rsync -a --chmod=F644 "$(wslpath -u "$local_app_data")/pxlspool-mirror/src-tauri/Cargo.lock" ./src-tauri/Cargo.lock
+```
+
+## FFmpeg sidecar for Windows
+
+The Windows build needs the x64 FFmpeg sidecar and its notices even for
+`cargo check`. Get the `ffmpeg-windows-x64` artifact from a trusted,
+successful **Build and release Windows and Linux** run on `main`, or run
+**Build Windows FFmpeg** manually for just the sidecar. Extract its contents
+directly into `src-tauri/binaries/` in WSL. You can also
+[build it locally](../tools/ffmpeg/README.md).
+
+Check the artifact against your checkout before syncing the mirror.
+
+```sh
+sha256sum -c src-tauri/binaries/ffmpeg.sha256
+```
+
+Keep the complete artifact there, including `ffmpeg-source.zip`. Reuse it
+while the checksums match. Run `node tools/ffmpeg/test.mjs` in the Windows
+mirror to exercise the sidecar directly.
+
+## Vendored dependency: windows-capture
+
+`windows-capture` 2.0.1 is vendored at `src-tauri/vendor/windows-capture`
+and routed by `[patch.crates-io]` in `src-tauri/Cargo.toml`. Every local
+change is marked `// pxlspool patch:`.
+
+To update it, copy the new release's `Cargo.toml`, `LICENCE`, `README.md`,
+`src/` and `examples/` into the vendor directory, re-apply the marked
+patches, keep `LICENCE`, and re-verify MP4 recordings (pauses, steady motion,
+colors, and encoder failure). While the patch entry exists, do not run
+`cargo update -p windows-capture` expecting it to pick up a registry version.

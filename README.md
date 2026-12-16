@@ -320,7 +320,7 @@ then
 fi
 ```
 
-The **Windows** examples below use the x64 release build from [AGENTS.md](AGENTS.md).
+The **Windows** examples below use the [x64 release build](docs/releasing.md#windows-x64).
 For an installed copy,
 set `CLI` or `$cli` to the full path of the installed `pxlspool-cli.exe`.
 Replace the sample HWND with one from `list windows`.
@@ -474,14 +474,14 @@ pnpm tauri build --debug --no-bundle
 
 Keep `pxlspool-cli` next to `pxlspool` for [CLI startup](#typical-workflow).
 For development, use `pnpm tauri dev` after installing dependencies.
-See [AGENTS.md](AGENTS.md#native-linux-and-wslg) for Linux build checks.
+See [Development](docs/development.md#linux-and-wslg) for Linux build checks.
 Linux builds use the system FFmpeg. No Linux installer is provided.
 
 ### Windows
 
 Clone the repository into the WSL file system and install the Windows toolchain.
 Set up the FFmpeg sidecar before building, including for `cargo check`. See
-[AGENTS.md](AGENTS.md#sidecar-binaries) for artifact installation and verification
+[FFmpeg sidecar for Windows](docs/development.md#ffmpeg-sidecar-for-windows) for artifact installation and verification
 or [build FFmpeg locally](tools/ffmpeg/README.md).
 
 Run `tools/windows/dev.sh` from WSL for development. It syncs the checkout into
@@ -624,7 +624,7 @@ The bundle maps the following files into `licenses/`:
 - `ffmpeg/NOTICE.txt`, `ffmpeg/ffmpeg-notices.txt`, `ffmpeg/COPYING.LGPLv3`,
   and `ffmpeg/COPYING.GPLv3`
 
-The [Windows build](AGENTS.md#canonical-builddev-commands-run-from-wsl)
+The [Windows release build](docs/releasing.md#notices)
 generates the application notices. See [SOURCES.txt](src-tauri/licenses/application/SOURCES.txt)
 for their scope and the source of the unmodified MPL 2.0 component.
 

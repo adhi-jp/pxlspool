@@ -45,7 +45,7 @@ sync_mirror() (
 
   if [ "$1" = init ] && [ ! -e "$marker" ] && [ ! -L "$marker" ]; then
     entry=$(find . -mindepth 1 -print -quit) || fail "Cannot inspect $mirror"
-    [ -z "$entry" ] || fail "Refusing to overwrite $mirror without $marker. See AGENTS.md."
+    [ -z "$entry" ] || fail "Refusing to overwrite $mirror without $marker. See docs/development.md."
     (set -C; : > "$marker") || fail "Cannot mark $mirror"
   fi
   [ -f "$marker" ] && [ ! -L "$marker" ] || fail "Missing or invalid mirror marker."

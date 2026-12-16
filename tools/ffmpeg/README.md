@@ -9,7 +9,7 @@ decoding for H.264 and HEVC. Windows handles MP4 encoding.
 
 ## Get the sidecar
 
-For normal development, use the [prebuilt artifact](../../AGENTS.md#sidecar-binaries).
+For normal development, use the [prebuilt artifact](../../docs/development.md#ffmpeg-sidecar-for-windows).
 **Build and release Windows and Linux** calls **Build Windows FFmpeg** on pushes to
 `main` and on release tags. You can also run the sidecar workflow manually.
 Use artifacts from successful runs you trust. The manifest detects
@@ -30,7 +30,7 @@ The normal build downloads the pinned archive and verifies it before extraction.
 
 ## Verify and distribute
 
-After [syncing the mirror](../../AGENTS.md#canonical-builddev-commands-run-from-wsl),
+After [syncing the mirror](../../docs/development.md#windows-run-from-wsl),
 run these commands in its root with Windows Node.js 24.
 
 ```sh
