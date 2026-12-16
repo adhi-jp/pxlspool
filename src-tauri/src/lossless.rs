@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ pub struct LosslessShared {
 struct LosslessSharedInner {
     first_frame: FirstFrameSignal,
     frame_received: AtomicBool,
-    latest: Mutex<LatestFrame>,
+    mailbox: Mutex<FrameMailbox>,
     pipeline_error: Mutex<Option<String>>,
     audio_error: Mutex<Option<String>>,
     // A writer problem that does not stop the recording. Unlike pipeline_error, the video is saved.
@@ -41,21 +41,75 @@ struct LosslessSharedInner {
 }
 
 #[derive(Default)]
-struct LatestFrame {
-    width: u32,
-    height: u32,
+struct FrameMailbox {
+    dimensions: (u32, u32),
+    // Newest first. Sequence zero marks an unused buffer.
+    frames: [CapturedFrame; 3],
+}
+
+#[derive(Default)]
+struct CapturedFrame {
+    slot: u128,
     sequence: u64,
     pixels: Vec<u8>,
+}
+
+impl FrameMailbox {
+    fn publish(&mut self, slot: u128, dimensions: (u32, u32), staging: &mut Vec<u8>) {
+        let newest = &self.frames[0];
+        if slot < newest.slot {
+            // A stale capture must not displace a newer image.
+            return;
+        }
+        let sequence = newest.sequence.wrapping_add(1).max(1);
+        if slot > newest.slot {
+            self.frames.rotate_right(1);
+        }
+        let frame = &mut self.frames[0];
+        frame.slot = slot;
+        frame.sequence = sequence;
+        std::mem::swap(&mut frame.pixels, staging);
+        self.dimensions = dimensions;
+    }
+
+    fn select(&self, slot: u128, last: bool) -> &CapturedFrame {
+        let mut frame = &self.frames[0];
+        if last {
+            // Keep a change just before stop even if its capture slot is past the end.
+            return frame;
+        }
+        // If the writer fell behind all three images, use the oldest one left.
+        for older in &self.frames[1..] {
+            if frame.slot <= slot || older.sequence == 0 {
+                break;
+            }
+            frame = older;
+        }
+        frame
+    }
+}
+
+impl CapturedFrame {
+    fn copy_to(&self, sequence: &mut u64, destination: &mut Vec<u8>) {
+        if self.sequence != *sequence {
+            destination.clear();
+            destination.extend_from_slice(&self.pixels);
+            *sequence = self.sequence;
+        }
+    }
 }
 
 pub struct LosslessFlags {
     shared: LosslessShared,
     region: Option<CaptureRegion>,
+    fps: u32,
 }
 
 pub struct LosslessHandler {
     shared: LosslessShared,
     region: Option<CaptureRegion>,
+    fps: u32,
+    first_capture_ts: Option<i64>,
     // Dimensions of the first frame (the whole frame before cropping, even with a region).
     geometry: Option<(u32, u32)>,
     staging: Vec<u8>,
@@ -239,7 +293,7 @@ impl LosslessShared {
             inner: Arc::new(LosslessSharedInner {
                 first_frame,
                 frame_received: AtomicBool::new(false),
-                latest: Mutex::new(LatestFrame::default()),
+                mailbox: Mutex::new(FrameMailbox::default()),
                 pipeline_error: Mutex::new(None),
                 audio_error: Mutex::new(None),
                 writer_note: Mutex::new(None),
@@ -252,10 +306,11 @@ impl LosslessShared {
     }
 
     // region is set only when recording part of a monitor.
-    pub(crate) fn flags(&self, region: Option<CaptureRegion>) -> LosslessFlags {
+    pub(crate) fn flags(&self, region: Option<CaptureRegion>, fps: u32) -> LosslessFlags {
         LosslessFlags {
             shared: self.clone(),
             region,
+            fps,
         }
     }
 
@@ -331,11 +386,10 @@ impl LosslessShared {
     }
 
     fn writer_stop_instant(&self) -> Option<Instant> {
-        let stop_at = match self.inner.writer_stop_at.lock() {
-            Ok(stop_at) => stop_at,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        *stop_at
+        match self.inner.writer_stop_at.lock() {
+            Ok(stop_at) => *stop_at,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
     }
 
     pub fn audio_stop_handle(&self) -> Arc<AtomicBool> {
@@ -354,21 +408,20 @@ impl LosslessShared {
         !self.inner.frame_received.load(Ordering::Acquire)
     }
 
-    fn copy_latest(&self, sequence: &mut u64, destination: &mut Vec<u8>) -> Option<(u32, u32)> {
-        let latest = match self.inner.latest.lock() {
-            Ok(latest) => latest,
+    fn mailbox(&self) -> MutexGuard<'_, FrameMailbox> {
+        match self.inner.mailbox.lock() {
+            Ok(mailbox) => mailbox,
             Err(poisoned) => poisoned.into_inner(),
-        };
-        if latest.sequence == 0 {
-            return None;
         }
-        if latest.sequence != *sequence {
-            destination.clear();
-            destination.extend_from_slice(&latest.pixels);
-            *sequence = latest.sequence;
-        }
-        Some((latest.width, latest.height))
     }
+}
+
+// WGC timestamps are in 100 ns ticks. A 1/8-frame bias tolerates slightly early captures
+// and keeps slot edges between refreshes at integer ratios of 1 to 4 refreshes per frame.
+fn capture_slot(timestamp: i64, first_capture_ts: i64, fps: u32) -> u128 {
+    const TICKS_PER_SECOND: u128 = 10_000_000;
+    let ticks = (i128::from(timestamp) - i128::from(first_capture_ts)).max(0) as u128;
+    (ticks * u128::from(fps) + TICKS_PER_SECOND / 8) / TICKS_PER_SECOND
 }
 
 impl LosslessHandler {
@@ -392,6 +445,8 @@ impl GraphicsCaptureApiHandler for LosslessHandler {
         Ok(Self {
             shared: ctx.flags.shared,
             region: ctx.flags.region,
+            fps: ctx.flags.fps,
+            first_capture_ts: None,
             geometry: None,
             staging: Vec::new(),
         })
@@ -430,6 +485,15 @@ impl GraphicsCaptureApiHandler for LosslessHandler {
         };
 
         let first_frame_at = self.geometry.is_none().then(Instant::now);
+        let timestamp = match frame.timestamp() {
+            Ok(timestamp) => timestamp.Duration,
+            Err(error) => {
+                self.shared
+                    .record_error(format!("Could not get the frame capture time: {error}"));
+                capture_control.stop();
+                return Ok(());
+            }
+        };
         let mut frame_buffer = match read_back(frame, self.region) {
             Ok(buffer) => buffer,
             Err(error) => {
@@ -448,16 +512,11 @@ impl GraphicsCaptureApiHandler for LosslessHandler {
             capture_control.stop();
             return Ok(());
         }
-        {
-            let mut latest = match self.shared.inner.latest.lock() {
-                Ok(latest) => latest,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            std::mem::swap(&mut latest.pixels, &mut self.staging);
-            latest.width = output_width;
-            latest.height = output_height;
-            latest.sequence = latest.sequence.saturating_add(1);
-        }
+        let origin = *self.first_capture_ts.get_or_insert(timestamp);
+        let slot = capture_slot(timestamp, origin, self.fps);
+        self.shared
+            .mailbox()
+            .publish(slot, (output_width, output_height), &mut self.staging);
 
         if let Some(first_frame_at) = first_frame_at {
             self.geometry = Some((width, height));
@@ -761,6 +820,15 @@ pub fn temp_paths_for(final_path: &Path) -> Result<[PathBuf; 3], String> {
     Ok([paths.video_path, paths.audio_path, paths.finalizing_path])
 }
 
+fn frame_deadline(t0: Instant, frame_index: u64, fps: u32) -> Instant {
+    let elapsed_nanos = frame_index
+        .saturating_mul(1_000_000_000)
+        .checked_div(u64::from(fps))
+        .unwrap_or(u64::MAX);
+    t0.checked_add(Duration::from_nanos(elapsed_nanos))
+        .unwrap_or_else(Instant::now)
+}
+
 fn run_writer(
     shared: LosslessShared,
     halt_handle: Arc<AtomicBool>,
@@ -778,17 +846,8 @@ fn run_writer(
         thread::sleep(Duration::from_millis(5));
     };
 
-    let mut sequence = 0;
-    let mut frame = Vec::new();
-    let (width, height) = loop {
-        if let Some(geometry) = shared.copy_latest(&mut sequence, &mut frame) {
-            break geometry;
-        }
-        if shared.inner.writer_stop.load(Ordering::Acquire) {
-            return;
-        }
-        thread::sleep(Duration::from_millis(1));
-    };
+    // The first-frame signal follows publication. Only the dimensions are needed to start ffmpeg.
+    let (width, height) = shared.mailbox().dimensions;
     if width == 0 || height == 0 {
         report_writer_error(
             &shared,
@@ -820,6 +879,8 @@ fn run_writer(
         }
     };
 
+    let mut sequence = 0;
+    let mut frame = Vec::new();
     let mut frame_index = 0_u64;
     let mut stop_at = None;
     let mut stop_catch_up_frames = 0_u32;
@@ -830,39 +891,36 @@ fn run_writer(
     let mut uncovered_tail = None;
     let mut write_error = None;
     loop {
-        if stop_at.is_none() && shared.inner.writer_stop.load(Ordering::Acquire) {
+        let deadline = frame_deadline(t0, frame_index, fps);
+        if stop_at.is_none() {
+            // Allow two frames for readback and publication without moving the output deadline.
+            let read_at = frame_deadline(t0, frame_index.saturating_add(2), fps);
+            // On Windows, a timed condition variable wait can wake one timer tick late.
+            // That delay can approach the two-frame margin, especially on faster panels.
+            // thread::sleep uses a high-resolution timer.
+            if let Some(remaining) = read_at.checked_duration_since(Instant::now()) {
+                thread::sleep(remaining);
+            }
             stop_at = shared.writer_stop_instant();
         }
-        let elapsed_nanos = frame_index
-            .saturating_mul(1_000_000_000)
-            .checked_div(u64::from(fps))
-            .unwrap_or(u64::MAX);
-        let deadline = t0
-            .checked_add(Duration::from_nanos(elapsed_nanos))
-            .unwrap_or_else(Instant::now);
-        if stop_at.is_some_and(|stop_at| deadline > stop_at) {
-            break;
-        }
         if let Some(stop_at) = stop_at {
+            if deadline > stop_at {
+                break;
+            }
             if stop_catch_up_frames >= MAX_STOP_CATCH_UP_FRAMES {
                 uncovered_tail = Some(stop_at.saturating_duration_since(deadline));
                 break;
             }
-        }
-        if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            thread::sleep(remaining);
-        }
-        if stop_at.is_none() && shared.inner.writer_stop.load(Ordering::Acquire) {
-            stop_at = shared.writer_stop_instant();
-            if stop_at.is_some_and(|stop_at| deadline > stop_at) {
-                break;
-            }
-        }
-        if let Some(stop_at) = stop_at {
             backlog_at_stop.get_or_insert_with(|| stop_at.saturating_duration_since(deadline));
         }
 
-        let _ = shared.copy_latest(&mut sequence, &mut frame);
+        let last = stop_at.is_some_and(|stop_at| {
+            frame_deadline(t0, frame_index.saturating_add(1), fps) > stop_at
+        });
+        shared
+            .mailbox()
+            .select(u128::from(frame_index), last)
+            .copy_to(&mut sequence, &mut frame);
         if let Err(error) = stdin.write_all(&frame) {
             write_error = Some(format!(
                 "Could not send rawvideo to ffmpeg: {error}"
@@ -1268,9 +1326,88 @@ mod tests {
         LosslessHandler {
             shared,
             region: None,
+            fps: 30,
+            first_capture_ts: None,
             geometry: None,
             staging: Vec::new(),
         }
+    }
+
+    #[test]
+    fn capture_slots_clamp_before_the_origin_and_allow_an_eighth_frame_early() {
+        let origin = 10_000_000;
+        for fps in [30, 60] {
+            assert_eq!(capture_slot(0, origin, fps), 0);
+            assert_eq!(capture_slot(origin - 1, origin, fps), 0);
+            assert_eq!(capture_slot(origin, origin, fps), 0);
+            assert_eq!(capture_slot(origin + 10_000_000, origin, fps), u128::from(fps));
+        }
+        assert_eq!(capture_slot(origin + 145_833, origin, 60), 0);
+        assert_eq!(capture_slot(origin + 145_834, origin, 60), 1);
+        assert_eq!(capture_slot(origin + 312_499, origin, 60), 1);
+        assert_eq!(capture_slot(origin + 312_500, origin, 60), 2);
+        assert_eq!(capture_slot(origin + 291_666, origin, 30), 0);
+        assert_eq!(capture_slot(origin + 291_667, origin, 30), 1);
+        assert_eq!(capture_slot(origin + 624_999, origin, 30), 1);
+        assert_eq!(capture_slot(origin + 625_000, origin, 30), 2);
+    }
+
+    #[test]
+    fn mailbox_replaces_the_same_slot_and_returns_the_evicted_buffer() {
+        let mut mailbox = FrameMailbox::default();
+        let mut staging = Vec::new();
+        for (slot, value) in [(0, 1_u8), (2, 2), (3, 3), (3, 4), (5, 5)] {
+            staging.clear();
+            staging.push(value);
+            let pixels = staging.as_ptr();
+            mailbox.publish(slot, (1, 1), &mut staging);
+            let published = mailbox.select(slot, false);
+            assert_eq!(published.pixels.as_ptr(), pixels);
+            assert_eq!(published.sequence, u64::from(value));
+            match value {
+                4 => assert_eq!(staging, [3]),
+                5 => assert_eq!(staging, [1]),
+                _ => assert!(staging.is_empty()),
+            }
+        }
+        // Slot 3 was replaced in place, so only slot 0 has been evicted.
+        assert_eq!(mailbox.select(0, false).pixels, [2]);
+        assert_eq!(mailbox.select(2, false).pixels, [2]);
+        assert_eq!(mailbox.select(3, false).pixels, [4]);
+        assert_eq!(mailbox.select(5, false).pixels, [5]);
+    }
+
+    #[test]
+    fn mailbox_chooses_the_latest_eligible_slot_or_the_oldest_if_behind() {
+        let mut mailbox = FrameMailbox::default();
+        for slot in [0, 4, 7, 9] {
+            mailbox.publish(slot, (1, 1), &mut vec![slot as u8]);
+        }
+        // A late callback for an older slot must not reorder the retained frames.
+        mailbox.publish(6, (1, 1), &mut vec![6]);
+        for (index, expected) in [(1, 4), (4, 4), (6, 4), (7, 7), (8, 7), (9, 9), (10, 9)] {
+            assert_eq!(mailbox.select(index, false).slot, expected);
+        }
+        assert_eq!(mailbox.select(8, true).slot, 9);
+    }
+
+    #[test]
+    fn static_screen_reuses_the_writer_copy_until_the_image_is_replaced() {
+        let mut mailbox = FrameMailbox::default();
+        mailbox.publish(0, (1, 1), &mut vec![1]);
+        let mut sequence = 0;
+        let mut frame = Vec::new();
+        mailbox.select(0, false).copy_to(&mut sequence, &mut frame);
+        assert_eq!(frame, [1]);
+        // Mark the writer's buffer so an unnecessary copy is visible.
+        frame[0] = 99;
+        for slot in [1, 60, 60_000] {
+            mailbox.select(slot, false).copy_to(&mut sequence, &mut frame);
+            assert_eq!(frame, [99]);
+        }
+        mailbox.publish(0, (1, 1), &mut vec![2]);
+        mailbox.select(60_001, false).copy_to(&mut sequence, &mut frame);
+        assert_eq!(frame, [2]);
     }
 
     fn publish_test_frame(shared: &LosslessShared, started_at: Instant) -> Vec<u8> {
@@ -1280,19 +1417,14 @@ mod tests {
             [255, 0, 0, 255],
             [17, 93, 211, 255],
         ];
-        let pixels: Vec<u8> = (0..16 * 16)
+        let mut pixels: Vec<u8> = (0..16 * 16)
             .flat_map(|index| colors[index % colors.len()])
             .collect();
         let rgb = pixels
             .as_chunks::<4>().0.iter()
             .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]])
             .collect();
-        *shared.inner.latest.lock().unwrap() = LatestFrame {
-            width: 16,
-            height: 16,
-            sequence: 1,
-            pixels,
-        };
+        shared.mailbox().publish(0, (16, 16), &mut pixels);
         shared.inner.frame_received.store(true, Ordering::Release);
         shared.first_frame().set(started_at).unwrap();
         rgb
@@ -1513,6 +1645,65 @@ mod tests {
         for (index, timestamp) in timestamps.into_iter().enumerate() {
             assert!((timestamp - index as f64 / f64::from(FPS)).abs() < 0.001);
         }
+    }
+
+    #[test]
+    fn writer_waits_two_frames_for_late_slot_publication() {
+        const FPS: u32 = 30;
+        let directory = TestDirectory::new();
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let mut tail = LosslessTail::start(
+            shared.clone(),
+            Arc::new(AtomicBool::new(false)),
+            directory.output(),
+            false,
+            FPS,
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let first = publish_test_frame(&shared, t0);
+        // Publish slot 1 at about 77 ms, after d(2) but before its read at d(3) (100 ms).
+        let publish_at = frame_deadline(t0, 2, FPS) + Duration::from_millis(10);
+        thread::sleep(publish_at.saturating_duration_since(Instant::now()));
+        shared.mailbox().publish(1, (16, 16), &mut vec![255; 16 * 16 * 4]);
+
+        // Keep slot 1 away from the special handling of the last eligible slot at stop.
+        thread::sleep(frame_deadline(t0, 4, FPS).saturating_duration_since(Instant::now()));
+        tail.signal_writer_stop();
+        let finished = wait_for_writer(&tail);
+        tail.stop_writer();
+        assert!(finished);
+        assert!(tail.take_error().is_none());
+        let (decoded, timestamps) = decode_rgb_and_timestamps(&tail.paths.video_path);
+        assert!(timestamps.len() >= 4);
+        let mut frames = decoded.chunks_exact(first.len());
+        assert_eq!(frames.next().unwrap(), first);
+        assert_eq!(frames.next().unwrap(), vec![255; first.len()]);
+    }
+
+    #[test]
+    fn stopped_writer_uses_the_newest_image_only_for_the_last_eligible_slot() {
+        let directory = TestDirectory::new();
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let stop_at = Instant::now();
+        // At 60 fps slot 3 starts exactly at the stop, with slot 4 already published.
+        let first = publish_test_frame(&shared, stop_at - Duration::from_millis(50));
+        shared.mailbox().publish(2, (16, 16), &mut vec![255; 16 * 16 * 4]);
+        shared.mailbox().publish(4, (16, 16), &mut vec![0; 16 * 16 * 4]);
+        *shared.inner.writer_stop_at.lock().unwrap() = Some(stop_at);
+        handler(shared.clone()).on_closed().unwrap();
+        let mut tail = LosslessTail::start(
+            shared, Arc::new(AtomicBool::new(false)), directory.output(), false, 60,
+        ).unwrap();
+        let finished = wait_for_writer(&tail);
+        tail.stop_writer();
+        assert!(finished);
+        assert!(tail.take_error().is_none());
+        let (decoded, timestamps) = decode_rgb_and_timestamps(&tail.paths.video_path);
+        assert_eq!(timestamps.len(), 4);
+        let white = vec![255; first.len()];
+        let black = vec![0; first.len()];
+        assert_eq!(decoded, [first.clone(), first, white, black].concat());
     }
 
     #[test]

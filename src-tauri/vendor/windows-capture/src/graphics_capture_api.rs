@@ -23,6 +23,9 @@ use crate::settings::{
     MinimumUpdateIntervalSettings, SecondaryWindowSettings,
 };
 
+// pxlspool patch: A second buffer lets WGC capture the next refresh while the callback still holds the current frame.
+const FRAME_POOL_BUFFER_COUNT: i32 = 2;
+
 #[derive(thiserror::Error, Eq, PartialEq, Clone, Debug)]
 /// Errors that can occur when configuring or running a Windows Graphics Capture session.
 pub enum Error {
@@ -175,8 +178,10 @@ impl GraphicsCaptureApi {
 
         let pixel_format = DirectXPixelFormat(color_format as i32);
 
-        // Create frame pool
-        let frame_pool = Direct3D11CaptureFramePool::Create(&direct3d_device, pixel_format, 1, item.Size()?)?;
+        let initial_size = item.Size()?;
+        // pxlspool patch: Create a two-buffer pool and use the same size for last_size.
+        let frame_pool =
+            Direct3D11CaptureFramePool::Create(&direct3d_device, pixel_format, FRAME_POOL_BUFFER_COUNT, initial_size)?;
         let frame_pool = Arc::new(frame_pool);
 
         // Create capture session
@@ -223,8 +228,7 @@ impl GraphicsCaptureApi {
             let context = d3d_device_context.clone();
             let result_frame_pool = result;
 
-            let last_size = item.Size()?;
-            let last_size = Arc::new((AtomicI32::new(last_size.Width), AtomicI32::new(last_size.Height)));
+            let last_size = Arc::new((AtomicI32::new(initial_size.Width), AtomicI32::new(initial_size.Height)));
             let callback_frame_pool = callback;
             let direct3d_device_recreate = SendDirectX::new(direct3d_device.clone());
 
@@ -246,13 +250,19 @@ impl GraphicsCaptureApi {
                 // Recreate the pool when the capture content changes size. The current frame's
                 // surface still has the old pool dimensions, so release it and wait for a frame
                 // backed by a correctly sized surface before invoking the callback.
-                if frame_content_size.Width != last_size.0.load(atomic::Ordering::Relaxed)
-                    || frame_content_size.Height != last_size.1.load(atomic::Ordering::Relaxed)
-                {
+                let pool_width = last_size.0.load(atomic::Ordering::Relaxed);
+                let pool_height = last_size.1.load(atomic::Ordering::Relaxed);
+                if frame_content_size.Width != pool_width || frame_content_size.Height != pool_height {
                     drop(frame);
 
                     let direct3d_device_recreate = &direct3d_device_recreate;
-                    frame_pool_recreate.Recreate(&direct3d_device_recreate.0, pixel_format, 1, frame_content_size)?;
+                    // pxlspool patch: Keep both buffers when resizing the pool.
+                    frame_pool_recreate.Recreate(
+                        &direct3d_device_recreate.0,
+                        pixel_format,
+                        FRAME_POOL_BUFFER_COUNT,
+                        frame_content_size,
+                    )?;
 
                     last_size.0.store(frame_content_size.Width, atomic::Ordering::Relaxed);
                     last_size.1.store(frame_content_size.Height, atomic::Ordering::Relaxed);
@@ -270,6 +280,12 @@ impl GraphicsCaptureApi {
                 // Get texture settings
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 unsafe { frame_texture.GetDesc(&mut desc) }
+
+                // pxlspool patch: A queued frame can report the new content size on an old pool surface.
+                if desc.Width != pool_width as u32 || desc.Height != pool_height as u32 {
+                    drop(frame);
+                    return Ok(());
+                }
 
                 // Create a frame
                 let mut frame = Frame::new(

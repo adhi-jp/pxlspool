@@ -445,8 +445,9 @@ and `ffmpeg -hide_banner -encoders`.
 - A GPU with hardware encoding (verified on one development machine only;
   without an H.264/HEVC encoder, starting a recording fails with an error)
 - H.264 / HEVC recording requires Windows 11 24H2 (build 26100) or later
-  (it uses `GraphicsCaptureSession.MinUpdateInterval`; on earlier builds,
-  starting an H.264 / HEVC recording fails with an error. Lossless does not use this API)
+  because it uses `GraphicsCaptureSession.MinUpdateInterval`. On earlier builds,
+  starting an H.264 / HEVC recording fails with an error. Lossless recording
+  uses this API when available and still works without it.
 - The Windows installers include `ffmpeg.exe` for lossless recording.
 
 ## Known constraints
@@ -498,7 +499,9 @@ partial or empty file. An unfinished MP4 may be unplayable.
 - **Resizing the recording target**: if the target window is resized during a lossless recording,
   the recording ends normally at that point and what was recorded until then is saved. H.264 / HEVC
   keeps recording at the size of the first frame (any growth is cropped, anchored at the top left,
-  and any shrinkage is padded with black).
+  and any shrinkage is padded with black). For a window with an odd width or height,
+  H.264 / HEVC drops the last column or row on Windows to keep the encoded dimensions
+  even, while Linux pads to the next even size.
 - **Region recording**: the yellow border is shown around the whole monitor, not the region.
   If the monitor resolution changes during recording, a lossless recording ends normally at that point.
   H.264 / HEVC ends with an error when the region no longer fits on the screen. Select the region within one

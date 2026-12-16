@@ -35,7 +35,7 @@ use windows_capture::encoder::{
 #[cfg(windows)]
 use windows_capture::frame::{Frame, FrameBuffer};
 #[cfg(windows)]
-use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
 #[cfg(windows)]
 use windows_capture::monitor::Monitor;
 #[cfg(windows)]
@@ -156,6 +156,16 @@ pub(crate) fn readback_size(
                 .to_string(),
         ),
     }
+}
+
+// H.264 and HEVC use 4:2:0. Crop odd edges at the right and bottom when packing the rows.
+#[cfg(windows)]
+fn even_encoder_size((width, height): (u32, u32)) -> Result<(u32, u32), String> {
+    let size = (width & !1, height & !1);
+    if size.0 == 0 || size.1 == 0 {
+        return Err("The frame width and height must each be at least 2 pixels".to_string());
+    }
+    Ok(size)
 }
 
 // Read the frame back to the CPU. With a region, crop only that part on the GPU
@@ -286,36 +296,102 @@ const KEEP_ALIVE_AFTER: Duration = Duration::from_millis(250);
 #[cfg(windows)]
 const TICKS_PER_SECOND: u128 = 10_000_000;
 
-// Times of the sent video frames, created when the first real frame is sent. Times are in the
-// same 100 ns units as the frame capture time, and keep-alive frame times use the same base.
+// Both clocks start at the last whole frame boundary at or before encoder readiness.
+// send_buffer holds either the pending image or the last image submitted.
 #[cfg(windows)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 struct LossyTimeline {
-    first_capture_ts: i64,
-    // Time the callback of the first frame was entered. Same as the audio base time.
-    first_callback_at: Instant,
-    last_submitted_ts: i64,
-    last_submitted_at: Instant,
+    origin_ts: i128,
+    ready_at: Instant,
+    fps: u32,
+    pending: Option<u128>,
+    last_submitted: Option<(u128, Instant)>,
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+struct FramePlan {
+    // Submit this slot before overwriting send_buffer with the new image.
+    submit: Option<u128>,
+    slot: u128,
 }
 
 #[cfg(windows)]
 impl LossyTimeline {
-    fn start(first_capture_ts: i64, first_callback_at: Instant, submitted_at: Instant) -> Self {
+    fn start(
+        first_capture_ts: i64,
+        first_callback_at: Instant,
+        encoder_ready_at: Instant,
+        fps: u32,
+    ) -> Self {
+        // Skip whole periods so encoder startup cannot change the phase of the capture grid.
+        let startup_ns = encoder_ready_at.duration_since(first_callback_at).as_nanos();
+        let rate = u128::from(fps);
+        let startup_frames = startup_ns * rate / 1_000_000_000;
+        let offset = |units_per_second: u128| {
+            (startup_frames * units_per_second).checked_div(rate).unwrap_or(0)
+        };
         Self {
-            first_capture_ts,
-            first_callback_at,
-            last_submitted_ts: first_capture_ts,
-            last_submitted_at: submitted_at,
+            origin_ts: i128::from(first_capture_ts) + offset(TICKS_PER_SECOND) as i128,
+            ready_at: first_callback_at + Duration::from_nanos(offset(1_000_000_000) as u64),
+            fps,
+            pending: Some(0),
+            last_submitted: None,
         }
     }
 
-    fn record_submission(&mut self, timestamp: i64, submitted_at: Instant) {
-        self.last_submitted_ts = timestamp;
-        self.last_submitted_at = submitted_at;
+    // Derive every timestamp from the slot index so fractions of a tick do not accumulate.
+    fn timestamp(&self, slot: u128) -> Option<i64> {
+        let ticks = slot
+            .checked_mul(TICKS_PER_SECOND)?
+            .checked_div(u128::from(self.fps))?;
+        let timestamp = self.origin_ts.checked_add(i128::try_from(ticks).ok()?)?;
+        i64::try_from(timestamp).ok()
+    }
+
+    fn capture_slot(&self, timestamp: i64) -> u128 {
+        // A 1/8-frame bias tolerates slightly early captures and keeps slot edges
+        // between refreshes at integer ratios of 1 to 4 refreshes per frame.
+        let ticks = (i128::from(timestamp) - self.origin_ts).max(0) as u128;
+        (ticks * u128::from(self.fps) + TICKS_PER_SECOND / 8) / TICKS_PER_SECOND
+    }
+
+    fn wall_slot(&self, now: Instant) -> u128 {
+        now.saturating_duration_since(self.ready_at).as_nanos() * u128::from(self.fps)
+            / 1_000_000_000
+    }
+
+    // The last slot starting strictly before the end. Always retain the first image.
+    fn final_slot(&self, end: Instant) -> u128 {
+        let elapsed = end.saturating_duration_since(self.ready_at).as_nanos();
+        (elapsed * u128::from(self.fps))
+            .div_ceil(1_000_000_000)
+            .saturating_sub(1)
+    }
+
+    fn plan_frame(&self, timestamp: i64, end: Option<Instant>) -> Option<FramePlan> {
+        let limit = end.map_or(u128::MAX, |end| self.final_slot(end));
+        // A late capture can still replace an unsent image, including one moved past a repeat.
+        let mut slot = self
+            .capture_slot(timestamp)
+            .max(self.pending.unwrap_or(0))
+            .min(limit);
+        if let Some((last, _)) = self.last_submitted {
+            slot = slot.max(last + 1);
+        }
+        (slot <= limit).then_some(FramePlan {
+            submit: self.pending.filter(|&pending| pending < slot),
+            slot,
+        })
+    }
+
+    fn record_submission(&mut self, slot: u128, submitted_at: Instant) {
+        self.pending = None;
+        self.last_submitted = Some((slot, submitted_at));
     }
 }
 
-// A copy of the handler state that decides whether the retained frame may be re-sent.
+// A copy of the handler state that decides whether the retained frame may be sent.
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 struct RepeatState {
@@ -326,7 +402,6 @@ struct RepeatState {
 
 #[cfg(windows)]
 impl RepeatState {
-    // When the encoder is running with no fatal failure and at least one real frame has been sent.
     fn timeline(self) -> Option<LossyTimeline> {
         if self.encoder_active && !self.encoder_failed {
             self.timeline
@@ -335,56 +410,39 @@ impl RepeatState {
         }
     }
 
-    // Candidate time of a keep-alive frame. Not sent after the end is latched or shortly after the last send.
-    fn keep_alive_timestamp(self, ended: bool, now: Instant) -> Option<i64> {
+    fn keep_alive_slot(
+        self,
+        end: Option<Instant>,
+        now: Instant,
+        take_progress: impl FnOnce() -> bool,
+    ) -> Option<u128> {
         let timeline = self.timeline()?;
-        if ended || now.saturating_duration_since(timeline.last_submitted_at) < KEEP_ALIVE_AFTER {
+        if end.is_some() {
             return None;
         }
-        Some(synthetic_timestamp(&timeline, now))
+        let current = timeline.wall_slot(now);
+        if let Some(pending) = timeline.pending {
+            return (pending < current).then_some(pending);
+        }
+        // Only synthetic repeats consume credit, so a stalled consumer cannot queue more copies.
+        let (last, submitted_at) = timeline.last_submitted?;
+        if now.saturating_duration_since(submitted_at) < KEEP_ALIVE_AFTER || !take_progress() {
+            return None;
+        }
+        Some(current.max(last + 1))
     }
 
-    // Time of the last copy carrying the video to the end. Not sent if a sent frame is at or past that slot.
-    fn final_timestamp(self, end: Instant, fps: u32) -> Option<i64> {
-        let timeline = self.timeline()?;
-        let candidate = final_frame_timestamp(&timeline, end, fps)?;
-        (candidate > timeline.last_submitted_ts).then_some(candidate)
-    }
-}
-
-// Add the time elapsed since the first frame to the first capture time. It is not accumulated onto
-// the times of sent keep-alive frames, so no error builds up however many times they are sent.
-#[cfg(windows)]
-fn synthetic_timestamp(timeline: &LossyTimeline, now: Instant) -> i64 {
-    let ticks = now.saturating_duration_since(timeline.first_callback_at).as_nanos() / 100;
-    timeline
-        .first_capture_ts
-        .saturating_add(i64::try_from(ticks).unwrap_or(i64::MAX))
-}
-
-// Time of the last frame slot that starts before the end (end). Slot k is k/fps seconds from the first frame.
-// Each sample lasts one frame, so a copy placed in this slot carries the video to the end.
-#[cfg(windows)]
-fn final_frame_timestamp(timeline: &LossyTimeline, end: Instant, fps: u32) -> Option<i64> {
-    let fps = u128::from(fps);
-    if fps == 0 {
-        return None;
-    }
-    let elapsed_nanos = end
-        .saturating_duration_since(timeline.first_callback_at)
-        .as_nanos();
-    let slots = elapsed_nanos.checked_mul(fps)?.div_ceil(1_000_000_000);
-    let last_index = slots.saturating_sub(1);
-    let offset = i64::try_from(last_index.checked_mul(TICKS_PER_SECOND)? / fps).ok()?;
-    timeline.first_capture_ts.checked_add(offset)
-}
-
-// The timestamp to send is always made later than the one sent just before.
-#[cfg(windows)]
-fn next_submission_timestamp(candidate: i64, last_submitted: Option<i64>) -> i64 {
-    match last_submitted {
-        Some(last) => candidate.max(last.saturating_add(1)),
-        None => candidate,
+    // Flush the pending image first, then pad only if the end is in a later slot.
+    fn final_slots(self, end: Instant) -> [Option<u128>; 2] {
+        let Some(timeline) = self.timeline() else {
+            return [None, None];
+        };
+        let last = timeline.final_slot(end);
+        if timeline.last_submitted.is_some_and(|(slot, _)| slot >= last) {
+            return [None, None];
+        }
+        let pending = timeline.pending.map(|slot| slot.min(last));
+        [pending, (pending != Some(last)).then_some(last)]
     }
 }
 
@@ -489,28 +547,21 @@ impl RecordingHandler {
         }
     }
 
-    // Send send_buffer and record the time if it was sent. Used for real, keep-alive, and end frames alike.
-    fn submit_buffer(&mut self, candidate: i64) -> Result<(), String> {
+    // Send send_buffer and record the slot only on success, for real and synthetic frames alike.
+    fn submit_buffer(&mut self, slot: u128) -> Result<(), String> {
         let EncoderSlot::Active(encoder) = &mut self.encoder else {
             return Err(
                 "Failed to encode the frame: The encoder is not running".to_string(),
             );
         };
-        let last_submitted = self.timeline.map(|timeline| timeline.last_submitted_ts);
-        let timestamp = next_submission_timestamp(candidate, last_submitted);
+        let timeline = self.timeline.as_mut().expect("an active encoder has a timeline");
+        let timestamp = timeline
+            .timestamp(slot)
+            .ok_or_else(|| "The video timestamp is out of range".to_string())?;
         encoder
             .send_frame_buffer(&self.send_buffer, timestamp)
             .map_err(|error| format!("Failed to encode the frame: {error}"))?;
-        let submitted_at = Instant::now();
-        match &mut self.timeline {
-            Some(timeline) => timeline.record_submission(timestamp, submitted_at),
-            // The first frame is paired with the audio base time recorded before the encoder was created.
-            None => {
-                self.timeline = self.first_frame.get().map(|&first_callback_at| {
-                    LossyTimeline::start(timestamp, first_callback_at, submitted_at)
-                });
-            }
-        }
+        timeline.record_submission(slot, Instant::now());
         Ok(())
     }
 
@@ -520,10 +571,7 @@ impl RecordingHandler {
         let EncoderSlot::Active(encoder) = &mut self.encoder else {
             return;
         };
-        // Take the current time first so a keep-alive running alongside the stop does not go past the end.
-        let now = Instant::now();
-        let ended = self.end_boundary.get().is_some();
-        if self.encoder_failed || ended {
+        if self.encoder_failed || self.end_boundary.get().is_some() {
             return;
         }
         if let Err(error) = encoder.check_transcode() {
@@ -531,60 +579,100 @@ impl RecordingHandler {
             self.record_pipeline_error(format!("Failed to encode the video: {error}"));
             return;
         }
-        let Some(candidate) = repeat.keep_alive_timestamp(ended, now) else {
+        // Read the wall clock before checking for a concurrent stop.
+        let now = Instant::now();
+        let Some(slot) = repeat.keep_alive_slot(self.end_boundary.get().copied(), now, || {
+            encoder.take_video_progress()
+        }) else {
             return;
         };
-        // While consumption is stalled, do not copy the whole BGRA buffer and pile it up.
-        if !encoder.take_video_progress() {
-            return;
-        }
-        if let Err(error) = self.submit_buffer(candidate) {
+        if let Err(error) = self.submit_buffer(slot) {
             self.encoder_failed = true;
             self.record_pipeline_error(error);
         }
     }
 
-    // Call at stop, after stopping the capture and the keep-alive thread and before taking the encoder out.
+    // Flush before taking the encoder out, including when the handler is dropped without a stop.
     fn send_final_frame(&mut self) {
-        let Some(&end) = self.end_boundary.get() else {
-            return;
-        };
-        let Some(candidate) = self.repeat_state().final_timestamp(end, self.fps) else {
-            return;
-        };
-        if let Err(error) = self.submit_buffer(candidate) {
-            self.encoder_failed = true;
-            self.record_pipeline_error(error);
+        let end = *self.end_boundary.get_or_init(Instant::now);
+        for slot in self.repeat_state().final_slots(end).into_iter().flatten() {
+            if let Err(error) = self.submit_buffer(slot) {
+                self.encoder_failed = true;
+                self.record_pipeline_error(error);
+                break;
+            }
         }
     }
 
-    // Read the frame pixels back to the CPU and pack them into send_buffer as BGRA bytes at the
-    // encoder dimensions. Returns the capture time in 100 ns units.
-    //
-    // send_frame (texture passing) is not used: windows-capture 2.0.1 passes the texture of a
-    // one-buffer frame pool to the asynchronous encode queue without copying it, so the encoder
-    // reading the texture and the next frame being written into it
-    // race, and the video gets a horizontal tear (tearing).
-    // send_frame_buffer, which sends an owned copy, does not have this race.
-    fn prepare_frame_bytes(&mut self, frame: &mut Frame) -> Result<i64, String> {
-        let Some((target_width, target_height)) = self.encoder_size else {
-            return Err("The encoder dimensions are not set".to_string());
+    fn start_encoder(
+        &mut self,
+        source_size: (u32, u32),
+        first_capture_ts: i64,
+        first_callback_at: Instant,
+    ) -> Result<(), String> {
+        let (width, height) = even_encoder_size(source_size)?;
+        let sub_type = match self.codec {
+            Codec::H264 => VideoSettingsSubType::H264,
+            Codec::Hevc => VideoSettingsSubType::HEVC,
+            Codec::Lossless => unreachable!(),
         };
+        let video_settings = VideoSettingsBuilder::new(width, height)
+            .sub_type(sub_type)
+            .frame_rate(self.fps)
+            .bitrate(self.bitrate);
+        let output = self.output.take().expect("pending encoder has an output claim");
+        // Media Foundation needs exclusive access on the first frame.
+        drop(output.file);
+        let encoder = VideoEncoder::new(
+            video_settings,
+            AudioSettingsBuilder::new().disabled(!self.with_audio),
+            ContainerSettingsBuilder::new(),
+            &output.path,
+        )
+        .map_err(|error| format!("Failed to initialize the encoder: {error}"))?;
+        let timeline = LossyTimeline::start(
+            first_capture_ts, first_callback_at, Instant::now(), self.fps,
+        );
+        let _ = self.first_frame.set(timeline.ready_at);
+        self.encoder = EncoderSlot::Active(encoder);
+        self.encoder_size = Some((width, height));
+        self.timeline = Some(timeline);
+        Ok(())
+    }
+
+    fn queue_frame(&mut self, frame: &mut Frame, callback_at: Instant) -> Result<(), String> {
+        // Validate the region even if this frame has no eligible slot left.
+        let source_size = readback_size(self.region, frame.width(), frame.height())?;
         let timestamp = frame
             .timestamp()
             .map_err(|error| format!("Could not get the frame capture time: {error}"))?
             .Duration;
-        let (width, height) = readback_size(self.region, frame.width(), frame.height())?;
+        if let Some(timeline) = &self.timeline {
+            let Some(plan) = timeline.plan_frame(timestamp, self.end_boundary.get().copied()) else {
+                return Ok(());
+            };
+            if let Some(slot) = plan.submit {
+                self.submit_buffer(slot)?;
+            }
+            let timeline = self.timeline.as_mut().expect("an active encoder has a timeline");
+            timeline.pending = Some(plan.slot);
+        } else {
+            self.start_encoder(source_size, timestamp, callback_at)?;
+        }
+
+        // The frame pool can reuse the texture after this callback returns.
+        // Keep an owned CPU copy for send_frame_buffer so asynchronous encoding cannot tear the image.
+        let Some(target_size) = self.encoder_size else {
+            return Err("The encoder dimensions are not set".to_string());
+        };
         let mut frame_buffer = read_back(frame, self.region)
             .map_err(|error| format!("Could not read the frame back to the CPU: {error}"))?;
         let row_pitch = frame_buffer.row_pitch() as usize;
         // The BGRA bytes of this VideoEncoder are bottom-up. Margins left after a dimension change are black.
         pack_bgra_rows(
-            frame_buffer.as_raw_buffer(), row_pitch, (width, height),
-            (target_width, target_height), true, &mut self.send_buffer,
-        )?;
-
-        Ok(timestamp)
+            frame_buffer.as_raw_buffer(), row_pitch, source_size,
+            target_size, true, &mut self.send_buffer,
+        )
     }
 }
 
@@ -595,6 +683,7 @@ impl Drop for RecordingHandler {
             return;
         }
 
+        self.send_final_frame();
         if let EncoderSlot::Active(encoder) =
             std::mem::replace(&mut self.encoder, EncoderSlot::Done)
         {
@@ -636,75 +725,19 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
         frame: &mut Frame,
         capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
+        let callback_at = Instant::now();
         if self.encoder_failed || matches!(&self.encoder, EncoderSlot::Done) {
             capture_control.stop();
             return Ok(());
         }
-        if matches!(&self.encoder, EncoderSlot::Pending) {
-            // The video timeline is zero-based at the capture time of this frame, so take
-            // the audio base time before creating the encoder (which takes a few hundred ms) as well.
-            let first_frame_at = Instant::now();
-            // The encoder dimensions are fixed to the region (or to the first frame if there is none).
-            let (width, height) = match readback_size(self.region, frame.width(), frame.height())
-            {
-                Ok(size) => size,
-                Err(error) => {
-                    self.encoder_failed = true;
-                    self.record_pipeline_error(error);
-                    self.encoder = EncoderSlot::Done;
-                    capture_control.stop();
-                    return Ok(());
-                }
-            };
-            let sub_type = match self.codec {
-                Codec::H264 => VideoSettingsSubType::H264,
-                Codec::Hevc => VideoSettingsSubType::HEVC,
-                Codec::Lossless => unreachable!(),
-            };
-            let video_settings = VideoSettingsBuilder::new(width, height)
-                .sub_type(sub_type)
-                .frame_rate(self.fps)
-                .bitrate(self.bitrate);
-            let output = self.output.take().expect("pending encoder has an output claim");
-            // Media Foundation needs exclusive access on the first frame.
-            drop(output.file);
-            let encoder = match VideoEncoder::new(
-                video_settings,
-                AudioSettingsBuilder::new().disabled(!self.with_audio),
-                ContainerSettingsBuilder::new(),
-                &output.path,
-            ) {
-                Ok(encoder) => encoder,
-                Err(error) => {
-                    self.encoder_failed = true;
-                    self.record_pipeline_error(format!(
-                        "Failed to initialize the encoder: {error}"
-                    ));
-                    self.encoder = EncoderSlot::Done;
-                    capture_control.stop();
-                    return Ok(());
-                }
-            };
-            self.encoder = EncoderSlot::Active(encoder);
-            self.encoder_size = Some((width, height));
-            let _ = self.first_frame.set(first_frame_at);
-        }
-
-        let timestamp = match self.prepare_frame_bytes(frame) {
-            Ok(timestamp) => timestamp,
-            Err(error) => {
-                self.encoder_failed = true;
-                self.record_pipeline_error(error);
-                capture_control.stop();
-                return Ok(());
-            }
-        };
-        if let Err(error) = self.submit_buffer(timestamp) {
+        if let Err(error) = self.queue_frame(frame, callback_at) {
             self.encoder_failed = true;
             self.record_pipeline_error(error);
+            if matches!(&self.encoder, EncoderSlot::Pending) {
+                self.encoder = EncoderSlot::Done;
+            }
             capture_control.stop();
         }
-
         Ok(())
     }
 
@@ -1236,6 +1269,12 @@ pub(crate) fn find_monitor(monitor_index: usize) -> Result<Monitor, String> {
         })
 }
 
+#[cfg(windows)]
+fn capture_update_interval(fps: u32) -> MinimumUpdateIntervalSettings {
+    // Keep the WGC throttle below one refresh period even at 4x the recording rate.
+    MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(1.0 / (5.0 * f64::from(fps))))
+}
+
 // region is given only when recording a monitor.
 #[cfg(windows)]
 fn launch_for_item<T>(
@@ -1261,9 +1300,7 @@ where
                 cursor_capture,
                 DrawBorderSettings::Default,
                 SecondaryWindowSettings::Default,
-                MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(
-                    1.0 / recording_settings.fps as f64,
-                )),
+                capture_update_interval(recording_settings.fps),
                 DirtyRegionSettings::Default,
                 ColorFormat::Bgra8,
                 RecordingFlags {
@@ -1291,15 +1328,20 @@ where
         }
         Codec::Lossless => {
             let shared = LosslessShared::new(first_frame.clone());
+            // Keep lossless capture available on builds without MinUpdateInterval.
+            let interval = match GraphicsCaptureApi::is_minimum_update_interval_supported() {
+                Ok(true) => capture_update_interval(recording_settings.fps),
+                _ => MinimumUpdateIntervalSettings::Default,
+            };
             let settings = CaptureSettings::new(
                 item,
                 cursor_capture,
                 DrawBorderSettings::Default,
                 SecondaryWindowSettings::Default,
-                MinimumUpdateIntervalSettings::Default,
+                interval,
                 DirtyRegionSettings::Default,
                 ColorFormat::Bgra8,
-                shared.flags(region),
+                shared.flags(region, recording_settings.fps),
             );
             launch_lossless_session(
                 settings,
@@ -3453,8 +3495,18 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn timeline_from(first_callback_at: Instant, first_capture_ts: i64) -> LossyTimeline {
-        LossyTimeline::start(first_capture_ts, first_callback_at, first_callback_at)
+    #[test]
+    fn lossy_encoder_size_crops_odd_edges_and_rejects_empty_dimensions() {
+        assert_eq!(even_encoder_size((1920, 1080)), Ok((1920, 1080)));
+        assert_eq!(even_encoder_size((1919, 1079)), Ok((1918, 1078)));
+        assert!(even_encoder_size((1, 1080)).is_err());
+        assert!(even_encoder_size((1920, 1)).is_err());
+        assert!(even_encoder_size((0, 0)).is_err());
+    }
+
+    #[cfg(windows)]
+    fn timeline_from(ready_at: Instant, origin_ts: i64) -> LossyTimeline {
+        LossyTimeline::start(origin_ts, ready_at, ready_at, 60)
     }
 
     #[cfg(windows)]
@@ -3468,36 +3520,226 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn capture_slots_start_on_a_whole_frame_boundary_with_an_eighth_frame_bias() {
+        let callback = Instant::now();
+        let ready = callback + Duration::from_millis(425);
+        let timeline = LossyTimeline::start(1_000, callback, ready, 60);
+        // 25 whole frames elapsed before the encoder became ready.
+        let origin = 4_167_666;
+        assert_eq!(timeline.ready_at, callback + Duration::from_nanos(416_666_666));
+        assert_eq!(timeline.timestamp(0), Some(origin));
+        assert_eq!(timeline.capture_slot(1_000), 0);
+        assert_eq!(timeline.capture_slot(origin - 1), 0);
+        assert_eq!(timeline.capture_slot(origin + 145_833), 0);
+        assert_eq!(timeline.capture_slot(origin + 145_834), 1);
+        assert_eq!(timeline.capture_slot(origin + 312_499), 1);
+        assert_eq!(timeline.capture_slot(origin + 312_500), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_slots_group_one_to_four_refreshes_even_with_one_ms_of_jitter() {
+        let base = Instant::now();
+        let origin = 10_000_000;
+        for fps in [30, 60] {
+            let timeline = LossyTimeline::start(origin, base, base, fps);
+            for n in 1..=4 {
+                let hz = fps * n;
+                for refresh in 0..hz {
+                    let ticks = u128::from(refresh) * TICKS_PER_SECOND / u128::from(hz);
+                    for jitter in [-10_000, 0, 10_000] {
+                        assert_eq!(
+                            timeline.capture_slot(origin + ticks as i64 + jitter),
+                            u128::from(refresh / n),
+                            "fps={fps}, hz={hz}, refresh={refresh}, jitter={jitter}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn encoder_startup_preserves_the_phase_of_60_hz_captures() {
+        let callback = Instant::now();
+        let first_capture = 7_000;
+        // Startup duration in nanoseconds and the number of complete 60 Hz refreshes.
+        for (delay_ns, refreshes) in [
+            (0, 0_u64),
+            (12_000_000, 0),
+            (16_666_666, 0),
+            (16_666_667, 1),
+            (412_000_000, 24),
+            (425_000_000, 25),
+            (449_000_000, 26),
+        ] {
+            let ready = callback + Duration::from_nanos(delay_ns);
+            for (fps, first_slot_edge) in [(30, 291_667), (60, 145_834)] {
+                let timeline = LossyTimeline::start(first_capture, callback, ready, fps);
+                let step = 60 / u64::from(fps);
+                // At 30 fps slot zero must be on an even refresh.
+                let first_refresh = refreshes / step * step;
+                let offset = Duration::from_nanos(first_refresh * 1_000_000_000 / 60);
+                assert_eq!(timeline.ready_at, callback + offset);
+                assert!(timeline.ready_at <= ready);
+                assert_eq!(timeline.wall_slot(ready), 0);
+
+                let origin = first_capture + (first_refresh * 10_000_000 / 60) as i64;
+                assert_eq!(timeline.capture_slot(origin + first_slot_edge - 1), 0);
+                assert_eq!(timeline.capture_slot(origin + first_slot_edge), 1);
+
+                for m in (0..=120_u64).step_by(step as usize) {
+                    let ticks = (first_refresh + m) * 10_000_000 / 60;
+                    assert_eq!(
+                        timeline.capture_slot(first_capture + ticks as i64),
+                        u128::from(m / step),
+                        "fps={fps}, delay_ns={delay_ns}, m={m}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn slot_timestamps_do_not_accumulate_rounding_errors() {
+        let base = Instant::now();
+        for (fps, offset) in [(60, 166_666_666_666), (30, 333_333_333_333)] {
+            let timeline = LossyTimeline::start(7_000, base, base, fps);
+            assert_eq!(timeline.timestamp(1_000_000), Some(7_000 + offset));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_frame_replaces_the_pending_image_or_submits_it_before_readback() {
+        let timeline = timeline_from(Instant::now(), 1_000);
+        assert_eq!(timeline.pending, Some(0));
+        assert_eq!(timeline.last_submitted, None);
+        assert_eq!(
+            timeline.plan_frame(101_000, None),
+            Some(FramePlan { submit: None, slot: 0 })
+        );
+        assert_eq!(
+            timeline.plan_frame(167_667, None),
+            Some(FramePlan { submit: Some(0), slot: 1 })
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_change_just_before_the_end_is_kept_in_the_last_eligible_slot() {
+        let base = Instant::now();
+        let end = base + Duration::from_secs(1);
+        let mut timeline = timeline_from(base, 0);
+        // The first tick within 1/8 frame of the end maps to slot 60 until the end is known.
+        let change = 9_979_167;
+        assert_eq!(timeline.capture_slot(change - 1), 59);
+        assert_eq!(timeline.capture_slot(change), 60);
+        assert_eq!(
+            timeline.plan_frame(change, Some(end)),
+            Some(FramePlan { submit: Some(0), slot: 59 })
+        );
+        timeline.record_submission(0, base);
+        timeline.pending = Some(59);
+        assert_eq!(
+            timeline.plan_frame(change, Some(end)),
+            Some(FramePlan { submit: None, slot: 59 })
+        );
+        // Stop may also latch after the readback.
+        timeline.pending = Some(60);
+        assert_eq!(running(timeline).final_slots(end), [Some(59), None]);
+        timeline.record_submission(59, end);
+        assert_eq!(timeline.plan_frame(change, Some(end)), None);
+        assert_eq!(running(timeline).final_slots(end), [None, None]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stopping_before_encoder_readiness_keeps_the_first_image() {
+        let callback = Instant::now();
+        let ready = callback + Duration::from_millis(410);
+        let timeline = LossyTimeline::start(7_000, callback, ready, 60);
+        assert_eq!(timeline.ready_at, callback + Duration::from_millis(400));
+        let end = callback + Duration::from_millis(100);
+        assert_eq!(running(timeline).final_slots(end), [Some(0), None]);
+        assert_eq!(
+            running(timeline).final_slots(ready - Duration::from_millis(1)),
+            [Some(0), None]
+        );
+        assert_eq!(timeline.timestamp(0), Some(4_007_000));
+        assert_eq!(
+            running(timeline).final_slots(ready + Duration::from_secs(1)),
+            [Some(0), Some(60)]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keep_alive_flushes_pending_images_without_spending_repeat_credit() {
+        let base = Instant::now();
+        let mut timeline = timeline_from(base, 0);
+        let before = base + Duration::from_nanos(16_666_666);
+        let due = base + Duration::from_nanos(16_666_667);
+        let no_repeat = || -> bool { panic!("a real image must not take video progress") };
+        assert_eq!(running(timeline).keep_alive_slot(None, before, no_repeat), None);
+        assert_eq!(running(timeline).keep_alive_slot(None, due, no_repeat), Some(0));
+        timeline.record_submission(0, due);
+        let repeat_at = due + KEEP_ALIVE_AFTER;
+        assert_eq!(running(timeline).keep_alive_slot(None, repeat_at, || false), None);
+        assert_eq!(running(timeline).keep_alive_slot(None, repeat_at, || true), Some(16));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keep_alive_never_sends_beyond_the_latched_end() {
+        let base = Instant::now();
+        let end = base + Duration::from_secs(1);
+        let mut timeline = timeline_from(base, 0);
+        let no_repeat = || -> bool { panic!("the recording has ended") };
+        timeline.pending = Some(60);
+        let now = end + KEEP_ALIVE_AFTER;
+        assert_eq!(running(timeline).keep_alive_slot(Some(end), now, no_repeat), None);
+        assert_eq!(running(timeline).final_slots(end), [Some(59), None]);
+        timeline.record_submission(59, end);
+        assert_eq!(running(timeline).keep_alive_slot(Some(end), now, no_repeat), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn keep_alive_waits_for_a_real_frame_and_250_ms_without_submissions() {
         let base = Instant::now();
         let mut timeline = timeline_from(base, 7_000);
+        timeline.record_submission(0, base);
         let due = base + KEEP_ALIVE_AFTER;
         let no_frame_yet = RepeatState {
             timeline: None,
             ..running(timeline)
         };
-        assert_eq!(no_frame_yet.keep_alive_timestamp(false, due), None);
+        assert_eq!(no_frame_yet.keep_alive_slot(None, due, || true), None);
         assert_eq!(
-            running(timeline).keep_alive_timestamp(false, due - Duration::from_nanos(1)),
+            running(timeline).keep_alive_slot(None, due - Duration::from_nanos(1), || true),
             None
         );
-        assert_eq!(running(timeline).keep_alive_timestamp(false, due), Some(2_507_000));
-        assert_eq!(running(timeline).keep_alive_timestamp(true, due), None);
+        assert_eq!(running(timeline).keep_alive_slot(None, due, || true), Some(15));
+        assert_eq!(running(timeline).keep_alive_slot(Some(due), due, || true), None);
         for stopped in [
             RepeatState { encoder_failed: true, ..running(timeline) },
             RepeatState { encoder_active: false, ..running(timeline) },
         ] {
-            assert_eq!(stopped.keep_alive_timestamp(false, due), None);
+            assert_eq!(stopped.keep_alive_slot(None, due, || true), None);
         }
 
-        // Wait 250 ms again from the new send. Times are set by the time elapsed since the first frame.
-        timeline.record_submission(9_000_000, base + Duration::from_millis(900));
+        // Wait 250 ms again from the new send. Round down to the current wall-clock slot.
+        timeline.record_submission(54, base + Duration::from_millis(905));
         let state = running(timeline);
-        assert_eq!(state.keep_alive_timestamp(false, base + Duration::from_millis(1_149)), None);
-        assert_eq!(
-            state.keep_alive_timestamp(false, base + Duration::from_millis(1_150)),
-            Some(11_507_000)
-        );
+        let at = |ms| base + Duration::from_millis(ms);
+        assert_eq!(state.keep_alive_slot(None, at(1_154), || true), None);
+        assert_eq!(state.keep_alive_slot(None, at(1_155), || true), Some(69));
+        // Even if the last slot is ahead of the wall clock, a repeat must advance.
+        timeline.record_submission(70, at(905));
+        assert_eq!(running(timeline).keep_alive_slot(None, at(1_155), || true), Some(71));
     }
 
     #[cfg(windows)]
@@ -3505,24 +3747,45 @@ mod tests {
     fn keep_alive_timestamps_do_not_drift_over_many_heartbeats() {
         let base = Instant::now();
         let mut timeline = timeline_from(base, 1_000_000);
-        let step = Duration::from_nanos(250_000_123);
+        timeline.record_submission(0, base);
+        let step = Duration::from_nanos(250_001_789);
         for beat in 1..=10_000_u32 {
             let now = base + step * beat;
-            let candidate = running(timeline).keep_alive_timestamp(false, now).unwrap();
-            let timestamp = next_submission_timestamp(candidate, Some(timeline.last_submitted_ts));
-            timeline.record_submission(timestamp, now);
+            let slot = running(timeline).keep_alive_slot(None, now, || true).unwrap();
+            assert!(slot > timeline.last_submitted.unwrap().0);
+            timeline.record_submission(slot, now);
         }
-        // Dropping the part below 100 ns on each step and accumulating would be off by 2300 units.
-        assert_eq!(timeline.last_submitted_ts, 1_000_000 + 25_000_012_300);
+        // The fractions of a slot add up to one extra slot over the full interval.
+        let slot = timeline.last_submitted.unwrap().0;
+        assert_eq!(slot, 150_001);
+        assert_eq!(timeline.timestamp(slot), Some(1_000_000 + 25_000_166_666));
     }
 
     #[cfg(windows)]
     #[test]
     fn a_real_frame_behind_a_keep_alive_frame_is_placed_just_after_it() {
-        assert_eq!(next_submission_timestamp(4_999_000, Some(5_000_000)), 5_000_001);
-        assert_eq!(next_submission_timestamp(5_000_000, Some(5_000_000)), 5_000_001);
-        assert_eq!(next_submission_timestamp(5_200_000, Some(5_000_000)), 5_200_000);
-        assert_eq!(next_submission_timestamp(123, None), 123);
+        let base = Instant::now();
+        let mut timeline = timeline_from(base, 0);
+        timeline.record_submission(30, base + Duration::from_millis(500));
+        // Captures on either side of the slot 30 edge must both advance past the repeat.
+        assert_eq!(timeline.capture_slot(4_979_166), 29);
+        assert_eq!(timeline.capture_slot(4_979_167), 30);
+        for timestamp in [4_000_000, 4_979_166, 4_979_167, 4_999_000, 5_000_000] {
+            assert_eq!(
+                timeline.plan_frame(timestamp, None),
+                Some(FramePlan { submit: None, slot: 31 })
+            );
+        }
+        assert_eq!(timeline.timestamp(31), Some(5_166_666));
+        assert_eq!(
+            timeline.plan_frame(6_000_000, None),
+            Some(FramePlan { submit: None, slot: 36 })
+        );
+        timeline.pending = Some(31);
+        assert_eq!(
+            timeline.plan_frame(5_000_000, None),
+            Some(FramePlan { submit: None, slot: 31 })
+        );
     }
 
     #[cfg(windows)]
@@ -3531,16 +3794,18 @@ mod tests {
         let base = Instant::now();
         let timeline = timeline_from(base, 1_000);
         let at = |nanos: u64| base + Duration::from_nanos(nanos);
-        // A short recording that fits in the first slot lands at the position of the first frame.
-        assert_eq!(final_frame_timestamp(&timeline, base, 60), Some(1_000));
-        assert_eq!(final_frame_timestamp(&timeline, at(10_000_000), 60), Some(1_000));
-        // Exactly on a slot boundary: the slot before it. 1 ns past: the next slot. Fractions are truncated.
-        assert_eq!(final_frame_timestamp(&timeline, at(1_000_000_000), 60), Some(9_834_333));
-        assert_eq!(final_frame_timestamp(&timeline, at(1_000_000_001), 60), Some(10_001_000));
-        assert_eq!(final_frame_timestamp(&timeline, at(100_000_000), 30), Some(667_666));
-        // An end before the first frame rounds to the first slot.
-        assert_eq!(final_frame_timestamp(&timeline_from(at(5), 1_000), base, 60), Some(1_000));
-        assert_eq!(final_frame_timestamp(&timeline, at(1_000_000_000), 0), None);
+        let final_timestamp = |timeline: LossyTimeline, end| {
+            timeline.timestamp(timeline.final_slot(end))
+        };
+        assert_eq!(final_timestamp(timeline, base), Some(1_000));
+        assert_eq!(final_timestamp(timeline, at(10_000_000)), Some(1_000));
+        // Exactly on a slot boundary: the slot before it. 1 ns past: the next slot.
+        assert_eq!(final_timestamp(timeline, at(1_000_000_000)), Some(9_834_333));
+        assert_eq!(final_timestamp(timeline, at(1_000_000_001)), Some(10_001_000));
+        let at_30 = LossyTimeline::start(1_000, base, base, 30);
+        assert_eq!(final_timestamp(at_30, at(100_000_000)), Some(667_666));
+        assert_eq!(final_timestamp(timeline_from(at(5), 1_000), base), Some(1_000));
+        assert_eq!(final_timestamp(LossyTimeline::start(1_000, base, base, 0), at(1)), None);
     }
 
     #[cfg(windows)]
@@ -3548,28 +3813,30 @@ mod tests {
     fn only_a_cleanly_running_recording_is_padded_to_its_end() {
         let base = Instant::now();
         let mut timeline = timeline_from(base, 0);
-        timeline.record_submission(5_000_000, base + Duration::from_millis(500));
+        timeline.record_submission(30, base + Duration::from_millis(500));
         let state = running(timeline);
         let after = |millis: u64| base + Duration::from_millis(millis);
-        // Stop operation and time limit: up to the time the stop began. Target ending: up to the time it closed.
         for (ending, end, expected) in [
-            ("stop", after(3_200), 31_833_333),
-            ("time limit", after(10_000), 99_833_333),
-            ("closed", after(1_000), 9_833_333),
+            ("stop", after(3_200), 191),
+            ("time limit", after(10_000), 599),
+            ("closed", after(1_000), 59),
         ] {
-            assert_eq!(state.final_timestamp(end, 60), Some(expected), "{ending}");
+            assert_eq!(state.final_slots(end), [None, Some(expected)], "{ending}");
         }
-        // If the last real frame covers up to the end, nothing is sent.
-        assert_eq!(state.final_timestamp(after(510), 60), None);
-        // Failed recordings (including when the region no longer fits) and recordings that never started are not padded.
+        assert_eq!(state.final_slots(after(510)), [None, None]);
         let failed = RepeatState { encoder_failed: true, ..state };
-        assert_eq!(failed.final_timestamp(after(3_200), 60), None);
+        assert_eq!(failed.final_slots(after(3_200)), [None, None]);
+        let finished = RepeatState {
+            encoder_active: false,
+            ..running(timeline_from(base, 0))
+        };
+        assert_eq!(finished.final_slots(after(3_200)), [None, None]);
         let never_started = RepeatState {
             encoder_active: false,
             encoder_failed: false,
             timeline: None,
         };
-        assert_eq!(never_started.final_timestamp(after(3_200), 60), None);
+        assert_eq!(never_started.final_slots(after(3_200)), [None, None]);
     }
 
     #[cfg(windows)]
@@ -3621,6 +3888,7 @@ mod tests {
             handler.send_buffer = vec![0; 320 * 240 * 4];
             let start = Instant::now();
             handler.first_frame.set(start).unwrap();
+            handler.timeline = Some(timeline_from(start, 0));
             handler.submit_buffer(0).unwrap();
             let deadline = start + Duration::from_secs(10);
             loop {
@@ -3637,11 +3905,15 @@ mod tests {
 
             std::thread::sleep(KEEP_ALIVE_AFTER);
             handler.send_keep_alive();
-            assert_eq!(handler.timeline.unwrap().last_submitted_ts, 0, "duplicated without progress");
+            assert_eq!(
+                handler.timeline.unwrap().last_submitted.unwrap().0,
+                0,
+                "duplicated without progress"
+            );
             handler.send_buffer.fill(255);
-            let motion = synthetic_timestamp(&handler.timeline.unwrap(), Instant::now());
+            let motion = handler.timeline.unwrap().wall_slot(Instant::now());
             handler.submit_buffer(motion).unwrap();
-            while handler.timeline.unwrap().last_submitted_ts == motion {
+            while handler.timeline.unwrap().last_submitted.unwrap().0 == motion {
                 handler.send_keep_alive();
                 assert!(!handler.encoder_failed && Instant::now() < deadline, "repeat did not resume");
                 std::thread::sleep(Duration::from_millis(10));
@@ -3678,6 +3950,11 @@ mod tests {
         keep_alive.begin_stop();
         assert_eq!(keep_alive.join(), None);
         assert_eq!(end_boundary.get(), Some(&closed_at));
+        let timeline = timeline_from(closed_at - Duration::from_secs(1), 0);
+        assert_eq!(
+            running(timeline).final_slots(*end_boundary.get().unwrap()),
+            [Some(0), Some(59)]
+        );
         // A recording that never started gets no keep-alive or end frame and is not marked as failed.
         handler.send_keep_alive();
         handler.send_final_frame();
