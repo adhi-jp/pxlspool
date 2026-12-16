@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crate::audio::{
     AudioCapture, AudioErrorSink, AudioSink, AudioSinkResult, FirstFrameSignal, PcmWavFile,
 };
+use crate::input_log::{self, InputLog};
 use crate::ipc_protocol::CaptureTarget;
 #[cfg(windows)]
 use crate::lossless::{
@@ -267,6 +268,7 @@ impl WindowRestore {
 
 #[cfg(windows)]
 struct RecordingFlags {
+    input_clock: Option<input_log::Clock>,
     output: OutputClaim,
     region: Option<CaptureRegion>,
     first_frame: FirstFrameSignal,
@@ -540,6 +542,7 @@ struct RecordingHandler {
 #[cfg(windows)]
 impl RecordingHandler {
     fn record_pipeline_error(&mut self, reason: String) {
+        self.end_boundary.get_or_init(Instant::now);
         if self.pipeline_error.is_none() {
             self.pipeline_error = Some(reason);
         }
@@ -717,6 +720,7 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
     type Error = String;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        input_log::end_on_thread_exit(ctx.flags.input_clock);
         Ok(Self {
             encoder: EncoderSlot::Pending,
             encoder_size: None,
@@ -804,6 +808,7 @@ impl ActiveCapture {
 }
 
 struct ActiveSession {
+    input_log: Option<InputLog>,
     capture: ActiveCapture,
     #[cfg(windows)]
     audio: Option<AudioCapture>,
@@ -1182,6 +1187,7 @@ fn start_recording_internal(
             let monitor = find_monitor(monitor_index)?;
             launch_for_item(
                 monitor,
+                input_log::Target::Monitor(monitor.as_raw_hmonitor() as usize, None),
                 None,
                 cursor_capture,
                 settings,
@@ -1199,6 +1205,7 @@ fn start_recording_internal(
             }
             launch_for_item(
                 window,
+                input_log::Target::Window(hwnd),
                 None,
                 cursor_capture,
                 settings,
@@ -1229,6 +1236,7 @@ fn start_recording_internal(
             region.check_on_monitor(monitor_width, monitor_height)?;
             launch_for_item(
                 monitor,
+                input_log::Target::Monitor(monitor.as_raw_hmonitor() as usize, Some(region)),
                 Some(region),
                 cursor_capture,
                 settings,
@@ -1241,6 +1249,7 @@ fn start_recording_internal(
                 .map_err(|error| format!("Could not get the primary monitor: {error}"))?;
             launch_for_item(
                 monitor,
+                input_log::Target::Monitor(monitor.as_raw_hmonitor() as usize, None),
                 None,
                 cursor_capture,
                 settings,
@@ -1296,6 +1305,7 @@ fn capture_update_interval(fps: u32) -> MinimumUpdateIntervalSettings {
 #[cfg(windows)]
 fn launch_for_item<T>(
     item: T,
+    target: input_log::Target,
     region: Option<CaptureRegion>,
     cursor_capture: CursorCaptureSettings,
     recording_settings: &AppSettings,
@@ -1305,13 +1315,17 @@ fn launch_for_item<T>(
 where
     T: TryInto<GraphicsCaptureItemType> + Send + 'static,
 {
+    let input_log = recording_settings.with_input_log
+        .then(|| InputLog::start(target, recording_settings.fps))
+        .transpose()?;
+    let clock = input_log.as_ref().map(|log| log.clock.clone());
     let claim = claim_output(recording_settings, output)?;
-    let first_frame = Arc::new(OnceLock::new());
+    let first_frame = clock.as_ref().map(|c| c.origin.clone()).unwrap_or_default();
     match recording_settings.codec {
         Codec::H264 | Codec::Hevc => {
             let output_path = claim.path.clone();
             let mp4_id = FileIdentity::read(&claim.file);
-            let end_boundary: EndBoundary = Arc::new(OnceLock::new());
+            let end_boundary = clock.as_ref().map(|c| c.end.clone()).unwrap_or_default();
             let settings = CaptureSettings::new(
                 item,
                 cursor_capture,
@@ -1321,6 +1335,7 @@ where
                 DirtyRegionSettings::Default,
                 ColorFormat::Bgra8,
                 RecordingFlags {
+                    input_clock: clock,
                     output: claim,
                     region,
                     first_frame: first_frame.clone(),
@@ -1344,7 +1359,8 @@ where
             )
         }
         Codec::Lossless => {
-            let shared = LosslessShared::new(first_frame.clone());
+            let mut shared = LosslessShared::new(first_frame.clone());
+            shared.input_clock = clock;
             // Keep lossless capture available on builds without MinUpdateInterval.
             let interval = match GraphicsCaptureApi::is_minimum_update_interval_supported() {
                 Ok(true) => capture_update_interval(recording_settings.fps),
@@ -1370,7 +1386,13 @@ where
                 session_slot,
             )
         }
+    }?;
+    if let Some(mut log) = input_log {
+        let session = session_slot.as_mut().expect("successful start installed a session");
+        log.activate(&session.output_path);
+        session.input_log = Some(log);
     }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1486,6 +1508,7 @@ where
             Ok(audio) => Some(audio),
             Err(audio_error) => {
                 let failed_session = ActiveSession {
+                    input_log: None,
                     capture: ActiveCapture::Lossy {
                         control,
                         keep_alive,
@@ -1510,6 +1533,7 @@ where
     };
 
     *session_slot = Some(ActiveSession {
+        input_log: None,
         capture: ActiveCapture::Lossy {
             control,
             keep_alive,
@@ -1586,6 +1610,7 @@ where
     };
 
     *session_slot = Some(ActiveSession {
+        input_log: None,
         capture: ActiveCapture::Lossless { control, tail },
         audio,
         wav,
@@ -2004,10 +2029,35 @@ pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
     }
 }
 
+fn finish_recording(video: Result<String, String>, log: Option<InputLog>) -> Result<String, String> {
+    merge_log_result(video, log.map_or(Ok(()), InputLog::finish))
+}
+
+fn merge_log_result(video: Result<String, String>, log: Result<(), String>) -> Result<String, String> {
+    let Err(detail) = log else { return video };
+    let cause = format!("Could not save the input log: {detail}");
+    match video {
+        Ok(path) => Err(format!("Recording failed: {cause} / Video saved: {path}")),
+        Err(error) => {
+            // Recovery paths must remain at the end, including paths containing " / ".
+            let error = error.strip_prefix("Recording failed: ").unwrap_or(&error);
+            Err(format!("Recording failed: {cause} / {error}"))
+        }
+    }
+}
+
+fn log_exists(video: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(input_log::path(video)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("Could not create the output file: {error}")),
+    }
+}
+
 fn claim_output(settings: &AppSettings, output: Option<&Path>) -> Result<OutputClaim, String> {
     match output {
-        Some(output) => claim_output_file(settings.codec, output),
-        None => create_output_path(settings.codec, &settings.save_dir),
+        Some(output) => claim_explicit_output(settings.codec, output, settings.with_input_log),
+        None => create_output_path(settings.codec, &settings.save_dir, settings.with_input_log),
     }
 }
 
@@ -2085,7 +2135,7 @@ fn retained_temp(codec: Codec, output: &Path) -> Result<Option<PathBuf>, String>
     Ok(None)
 }
 
-fn create_output_path(codec: Codec, save_dir: &str) -> Result<OutputClaim, String> {
+fn create_output_path(codec: Codec, save_dir: &str, with_input_log: bool) -> Result<OutputClaim, String> {
     let output_directory = PathBuf::from(save_dir);
     if !output_directory.is_absolute() {
         return Err(
@@ -2097,13 +2147,14 @@ fn create_output_path(codec: Codec, save_dir: &str) -> Result<OutputClaim, Strin
     fs::create_dir_all(&output_directory)
         .map_err(|error| format!("Could not create the save folder: {error}"))?;
     let timestamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
-    reserve_automatic_output(codec, &output_directory, &timestamp)
+    reserve_automatic_output(codec, &output_directory, &timestamp, with_input_log)
 }
 
 fn reserve_automatic_output(
     codec: Codec,
     output_directory: &Path,
     timestamp: &str,
+    with_input_log: bool,
 ) -> Result<OutputClaim, String> {
     let extension = output_extension(codec);
     let mut counter = 1;
@@ -2114,6 +2165,10 @@ fn reserve_automatic_output(
             format!("pxlspool_{timestamp}_{counter}.{extension}")
         };
         let path = output_directory.join(filename);
+        if with_input_log && log_exists(&path)? {
+            counter += 1;
+            continue;
+        }
         #[cfg(windows)]
         if retained_temp(codec, &path)?.is_some() {
             counter += 1;
@@ -2239,13 +2294,20 @@ fn canonical_unc_display(canonical: &Path) -> Option<String> {
 }
 
 // Claim the given output file with create_new. An existing file is never opened (never overwritten).
-pub(crate) fn claim_output_file(codec: Codec, output: &Path) -> Result<OutputClaim, String> {
+fn claim_explicit_output(
+    codec: Codec,
+    output: &Path,
+    with_input_log: bool,
+) -> Result<OutputClaim, String> {
     check_output_extension(codec, output)?;
     #[cfg(windows)]
     check_output_location(codec, output)?;
     #[cfg(windows)]
     if let Some(path) = retained_temp(codec, output)? {
         return Err(output_exists_error(&path));
+    }
+    if with_input_log && log_exists(output)? {
+        return Err(output_exists_error(&input_log::path(output)));
     }
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)
@@ -2312,6 +2374,7 @@ fn minimize_quietly_after_start(hwnd: Result<HWND, String>, enabled: bool) {
 #[cfg(windows)]
 fn stop_session(session: ActiveSession) -> Result<String, String> {
     let ActiveSession {
+        input_log,
         capture,
         audio,
         wav,
@@ -2334,7 +2397,7 @@ fn stop_session(session: ActiveSession) -> Result<String, String> {
     if let Some(audio) = audio.as_ref() {
         audio.signal_stop();
     }
-    match capture {
+    let video = match capture {
         ActiveCapture::Lossy {
             control,
             keep_alive,
@@ -2343,7 +2406,8 @@ fn stop_session(session: ActiveSession) -> Result<String, String> {
         ActiveCapture::Lossless { control, tail } => {
             stop_lossless_session(control, audio, wav, tail)
         }
-    }
+    };
+    finish_recording(video, input_log)
 }
 
 #[cfg(windows)]
@@ -2600,9 +2664,13 @@ fn push_unique_error(errors: &mut Vec<String>, error: String) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::settings::Preset;
+
+    pub(crate) fn claim_output_file(codec: Codec, output: &Path) -> Result<OutputClaim, String> {
+        claim_explicit_output(codec, output, false)
+    }
 
     #[cfg(windows)]
     #[test]
@@ -3023,6 +3091,37 @@ mod tests {
     }
 
     #[test]
+    fn input_log_collisions_affect_only_recordings_with_logging_enabled() {
+        let directory = temporary_directory("input-collision");
+        fs::create_dir_all(&directory).unwrap();
+        let video = directory.join("pxlspool_stamp.mp4");
+        let log = directory.join("pxlspool_stamp.mp4.input.jsonl");
+        fs::write(&log, b"existing").unwrap();
+        let mut settings = AppSettings { codec: Codec::H264, with_input_log: true, ..AppSettings::default() };
+        assert_eq!(claim_output(&settings, Some(&video)).unwrap_err(), output_exists_error(&log));
+        assert!(!video.exists());
+        let claim = reserve_automatic_output(Codec::H264, &directory, "stamp", true).unwrap();
+        assert_eq!(claim.path, directory.join("pxlspool_stamp_2.mp4"));
+        drop(claim);
+        settings.with_input_log = false;
+        assert_eq!(claim_output(&settings, Some(&video)).unwrap().path, video);
+        assert_eq!(fs::read(log).unwrap(), b"existing");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn input_log_errors_preserve_saved_and_recovery_paths() {
+        let failure = || Err("full".to_string());
+        assert_eq!(merge_log_result(Ok("/video.mp4".into()), failure()).unwrap_err(),
+            "Recording failed: Could not save the input log: full / Video saved: /video.mp4");
+        for recovery in ["Temporary files kept: a / b", "Video saved: a / Audio left as WAV: b"] {
+            let video = Err(format!("Recording failed: mux / {recovery}"));
+            assert_eq!(merge_log_result(video, failure()).unwrap_err(),
+                format!("Recording failed: Could not save the input log: full / mux / {recovery}"));
+        }
+    }
+
+    #[test]
     fn claiming_an_output_creates_missing_folders_and_never_reuses_an_existing_file() {
         let directory = temporary_directory("claim-output");
         let output = directory.join("nested").join("demo.mp4");
@@ -3117,7 +3216,7 @@ mod tests {
                 // The NUL makes even the unfixed filesystem path fail before a Win32
                 // call. Valid path acceptance is covered separately by pure preflight tests.
                 let directory = format!("{directory}\\\0");
-                let result = create_output_path(codec, &directory);
+                let result = create_output_path(codec, &directory, false);
                 assert!(
                     result.as_ref().is_err_and(|message| message.contains(expected)),
                     "{codec:?} {directory:?}: {result:?}"
@@ -3221,7 +3320,7 @@ mod tests {
         let first = directory.join("pxlspool_20261212_123456.mkv");
         for retained in lossless::temp_paths_for(&first).unwrap() {
             fs::write(&retained, b"only copy").unwrap();
-            let claim = reserve_automatic_output(Codec::Lossless, &directory, stamp).unwrap();
+            let claim = reserve_automatic_output(Codec::Lossless, &directory, stamp, false).unwrap();
             assert_eq!(claim.path, directory.join("pxlspool_20261212_123456_2.mkv"));
             assert!(!first.exists());
             assert!(fs::remove_file(&claim.path).is_err());
@@ -3239,9 +3338,9 @@ mod tests {
         let directory = temporary_directory("automatic-output");
         let save_dir = directory.to_str().unwrap();
         for codec in [Codec::H264, Codec::Hevc, Codec::Lossless] {
-            let first = create_output_path(codec, save_dir).unwrap().path;
+            let first = create_output_path(codec, save_dir, false).unwrap().path;
             fs::write(&first, b"earlier recording").unwrap();
-            let second = create_output_path(codec, save_dir).unwrap();
+            let second = create_output_path(codec, save_dir, false).unwrap();
             assert_ne!(first, second.path);
             assert_eq!(fs::read(&first).unwrap(), b"earlier recording");
             assert_eq!(second.file.metadata().unwrap().len(), 0);

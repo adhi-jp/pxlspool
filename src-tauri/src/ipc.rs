@@ -143,6 +143,7 @@ fn handle_request(app: &AppHandle, request: Request) -> Result<Value, String> {
             fps,
             with_audio,
             with_cursor,
+            with_input_log,
             output,
         } => {
             let overrides = RecordingOverrides {
@@ -151,6 +152,7 @@ fn handle_request(app: &AppHandle, request: Request) -> Result<Value, String> {
                 fps,
                 with_audio,
                 with_cursor,
+                with_input_log,
             };
             let warning = recording::start_for_cli(
                 app,

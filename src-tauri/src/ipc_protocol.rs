@@ -63,6 +63,8 @@ pub enum Request {
         #[serde(default)]
         with_cursor: Option<bool>,
         #[serde(default)]
+        with_input_log: Option<bool>,
+        #[serde(default)]
         output: Option<PathBuf>,
     },
     Stop,
@@ -94,6 +96,7 @@ mod tests {
                 fps: None,
                 with_audio: None,
                 with_cursor: None,
+                with_input_log: None,
                 output: None,
             }
         );
@@ -111,6 +114,7 @@ mod tests {
                 fps: None,
                 with_audio: None,
                 with_cursor: None,
+                with_input_log: None,
                 output: None,
             }
         );
@@ -119,7 +123,7 @@ mod tests {
     #[test]
     fn start_request_wire_format_carries_overrides_and_output() {
         let request: Request = serde_json::from_str(
-            r#"{"cmd":"start","target":null,"max_duration_secs":3,"codec":"lossless","preset":"high","fps":30,"with_audio":false,"with_cursor":true,"output":"C:\\Rec\\demo.mkv"}"#,
+            r#"{"cmd":"start","target":null,"max_duration_secs":3,"codec":"lossless","preset":"high","fps":30,"with_audio":false,"with_cursor":true,"with_input_log":true,"output":"C:\\Rec\\demo.mkv"}"#,
         )
         .unwrap();
         assert_eq!(
@@ -132,6 +136,7 @@ mod tests {
                 fps: Some(30),
                 with_audio: Some(false),
                 with_cursor: Some(true),
+                with_input_log: Some(true),
                 output: Some(PathBuf::from(r"C:\Rec\demo.mkv")),
             }
         );

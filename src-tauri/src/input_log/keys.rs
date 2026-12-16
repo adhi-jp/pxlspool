@@ -1,0 +1,178 @@
+// W3C KeyboardEvent.code, Windows scan code set 1 with its E0 or E1 prefix as
+// Raw Input reports it, and Linux evdev code (X keycode minus 8).
+const KEYS: &[(&str, u32, u32)] = &[
+    ("Escape", 0x01, 1),
+    ("Digit1", 0x02, 2),
+    ("Digit2", 0x03, 3),
+    ("Digit3", 0x04, 4),
+    ("Digit4", 0x05, 5),
+    ("Digit5", 0x06, 6),
+    ("Digit6", 0x07, 7),
+    ("Digit7", 0x08, 8),
+    ("Digit8", 0x09, 9),
+    ("Digit9", 0x0a, 10),
+    ("Digit0", 0x0b, 11),
+    ("Minus", 0x0c, 12),
+    ("Equal", 0x0d, 13),
+    ("Backspace", 0x0e, 14),
+    ("Tab", 0x0f, 15),
+    ("KeyQ", 0x10, 16),
+    ("KeyW", 0x11, 17),
+    ("KeyE", 0x12, 18),
+    ("KeyR", 0x13, 19),
+    ("KeyT", 0x14, 20),
+    ("KeyY", 0x15, 21),
+    ("KeyU", 0x16, 22),
+    ("KeyI", 0x17, 23),
+    ("KeyO", 0x18, 24),
+    ("KeyP", 0x19, 25),
+    ("BracketLeft", 0x1a, 26),
+    ("BracketRight", 0x1b, 27),
+    ("Enter", 0x1c, 28),
+    ("ControlLeft", 0x1d, 29),
+    ("KeyA", 0x1e, 30),
+    ("KeyS", 0x1f, 31),
+    ("KeyD", 0x20, 32),
+    ("KeyF", 0x21, 33),
+    ("KeyG", 0x22, 34),
+    ("KeyH", 0x23, 35),
+    ("KeyJ", 0x24, 36),
+    ("KeyK", 0x25, 37),
+    ("KeyL", 0x26, 38),
+    ("Semicolon", 0x27, 39),
+    ("Quote", 0x28, 40),
+    ("Backquote", 0x29, 41),
+    ("ShiftLeft", 0x2a, 42),
+    ("Backslash", 0x2b, 43),
+    ("KeyZ", 0x2c, 44),
+    ("KeyX", 0x2d, 45),
+    ("KeyC", 0x2e, 46),
+    ("KeyV", 0x2f, 47),
+    ("KeyB", 0x30, 48),
+    ("KeyN", 0x31, 49),
+    ("KeyM", 0x32, 50),
+    ("Comma", 0x33, 51),
+    ("Period", 0x34, 52),
+    ("Slash", 0x35, 53),
+    ("ShiftRight", 0x36, 54),
+    ("NumpadMultiply", 0x37, 55),
+    ("AltLeft", 0x38, 56),
+    ("Space", 0x39, 57),
+    ("CapsLock", 0x3a, 58),
+    ("F1", 0x3b, 59),
+    ("F2", 0x3c, 60),
+    ("F3", 0x3d, 61),
+    ("F4", 0x3e, 62),
+    ("F5", 0x3f, 63),
+    ("F6", 0x40, 64),
+    ("F7", 0x41, 65),
+    ("F8", 0x42, 66),
+    ("F9", 0x43, 67),
+    ("F10", 0x44, 68),
+    ("NumLock", 0x45, 69),
+    ("ScrollLock", 0x46, 70),
+    ("Numpad7", 0x47, 71),
+    ("Numpad8", 0x48, 72),
+    ("Numpad9", 0x49, 73),
+    ("NumpadSubtract", 0x4a, 74),
+    ("Numpad4", 0x4b, 75),
+    ("Numpad5", 0x4c, 76),
+    ("Numpad6", 0x4d, 77),
+    ("NumpadAdd", 0x4e, 78),
+    ("Numpad1", 0x4f, 79),
+    ("Numpad2", 0x50, 80),
+    ("Numpad3", 0x51, 81),
+    ("Numpad0", 0x52, 82),
+    ("NumpadDecimal", 0x53, 83),
+    ("IntlBackslash", 0x56, 86),
+    ("F11", 0x57, 87),
+    ("F12", 0x58, 88),
+    ("NumpadEqual", 0x59, 117),
+    ("F13", 0x64, 183),
+    ("F14", 0x65, 184),
+    ("F15", 0x66, 185),
+    ("F16", 0x67, 186),
+    ("F17", 0x68, 187),
+    ("F18", 0x69, 188),
+    ("F19", 0x6a, 189),
+    ("F20", 0x6b, 190),
+    ("F21", 0x6c, 191),
+    ("F22", 0x6d, 192),
+    ("F23", 0x6e, 193),
+    ("KanaMode", 0x70, 93),
+    ("IntlRo", 0x73, 89),
+    ("F24", 0x76, 194),
+    ("Convert", 0x79, 92),
+    ("NonConvert", 0x7b, 94),
+    ("IntlYen", 0x7d, 124),
+    ("NumpadComma", 0x7e, 121),
+    ("MediaTrackPrevious", 0xe010, 165),
+    ("MediaTrackNext", 0xe019, 163),
+    ("NumpadEnter", 0xe01c, 96),
+    ("ControlRight", 0xe01d, 97),
+    ("AudioVolumeMute", 0xe020, 113),
+    ("LaunchApp2", 0xe021, 140),
+    ("MediaPlayPause", 0xe022, 164),
+    ("MediaStop", 0xe024, 166),
+    ("AudioVolumeDown", 0xe02e, 114),
+    ("AudioVolumeUp", 0xe030, 115),
+    ("BrowserHome", 0xe032, 172),
+    ("NumpadDivide", 0xe035, 98),
+    ("PrintScreen", 0xe037, 99),
+    ("AltRight", 0xe038, 100),
+    ("Home", 0xe047, 102),
+    ("ArrowUp", 0xe048, 103),
+    ("PageUp", 0xe049, 104),
+    ("ArrowLeft", 0xe04b, 105),
+    ("ArrowRight", 0xe04d, 106),
+    ("End", 0xe04f, 107),
+    ("ArrowDown", 0xe050, 108),
+    ("PageDown", 0xe051, 109),
+    ("Insert", 0xe052, 110),
+    ("Delete", 0xe053, 111),
+    ("MetaLeft", 0xe05b, 125),
+    ("MetaRight", 0xe05c, 126),
+    ("ContextMenu", 0xe05d, 127),
+    ("BrowserSearch", 0xe065, 217),
+    ("BrowserFavorites", 0xe066, 156),
+    ("BrowserRefresh", 0xe067, 173),
+    ("BrowserStop", 0xe068, 128),
+    ("BrowserForward", 0xe069, 159),
+    ("BrowserBack", 0xe06a, 158),
+    ("LaunchMail", 0xe06c, 155),
+    ("Pause", 0xe11d, 119),
+];
+
+#[cfg(any(windows, test))]
+pub(super) fn windows(scan: u32) -> Option<&'static str> {
+    KEYS.iter().find(|key| key.1 == scan).map(|key| key.0)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn evdev(code: u32) -> Option<&'static str> {
+    KEYS.iter().find(|key| key.2 == code).map(|key| key.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn every_code_and_native_number_appears_once() {
+        let codes: HashSet<_> = KEYS.iter().map(|k| k.0).collect();
+        let windows: HashSet<_> = KEYS.iter().map(|k| k.1).collect();
+        let linux: HashSet<_> = KEYS.iter().map(|k| k.2).collect();
+        assert_eq!([codes.len(), windows.len(), linux.len()], [KEYS.len(); 3]);
+        assert!(!codes.contains("Unidentified") && !windows.contains(&0) && !linux.contains(&0));
+        for (code, windows, linux) in [
+            ("KeyA", 0x1e, 30), ("ShiftRight", 0x36, 54), ("AltRight", 0xe038, 100),
+            ("NumLock", 0x45, 69), ("Pause", 0xe11d, 119), ("IntlYen", 0x7d, 124),
+            ("IntlRo", 0x73, 89), ("KanaMode", 0x70, 93), ("F24", 0x76, 194),
+            ("NumpadEnter", 0xe01c, 96), ("MediaPlayPause", 0xe022, 164),
+        ] {
+            assert_eq!((super::windows(windows), evdev(linux)), (Some(code), Some(code)));
+        }
+        assert_eq!((super::windows(0xe02a), evdev(0)), (None, None));
+    }
+}

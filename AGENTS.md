@@ -70,6 +70,15 @@ when this happens, run the display-dependent test with Xvfb and xauth.
 (cd src-tauri && xvfb-run -a cargo test --locked --lib a_reused_xid_cannot_revive_a_closed_window_handle -- --ignored)
 ```
 
+Run the input capture tests on their own Xvfb display. They use XTEST to
+move the pointer and click while another client has a pointer grab, and to
+type and hold keys while focus moves between a test window, its dialog and
+another window.
+
+```sh
+(cd src-tauri && xvfb-run -a cargo test --locked --offline --lib input_log::linux -- --ignored)
+```
+
 For a recording check, use a dedicated visible X11 test window with known
 content. Follow the [CLI example](README.md#typical-workflow), then check
 the streams with `ffprobe` and inspect decoded frames. A native X11 session

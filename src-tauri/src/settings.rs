@@ -29,6 +29,8 @@ pub struct Settings {
     pub with_audio: bool,
     #[serde(default = "default_true")]
     pub with_cursor: bool,
+    #[serde(default)]
+    pub with_input_log: bool,
     #[serde(default = "default_true")]
     pub minimize_on_start: bool,
     #[serde(default = "default_true")]
@@ -48,6 +50,7 @@ impl Default for Settings {
             save_dir: default_save_dir(),
             with_audio: default_true(),
             with_cursor: default_true(),
+            with_input_log: false,
             minimize_on_start: default_true(),
             hotkey_enabled: default_true(),
             hotkey: default_hotkey(),
@@ -64,6 +67,7 @@ pub struct RecordingOverrides {
     pub fps: Option<u32>,
     pub with_audio: Option<bool>,
     pub with_cursor: Option<bool>,
+    pub with_input_log: Option<bool>,
 }
 
 impl Settings {
@@ -84,6 +88,9 @@ impl Settings {
         }
         if let Some(with_cursor) = overrides.with_cursor {
             settings.with_cursor = with_cursor;
+        }
+        if let Some(enabled) = overrides.with_input_log {
+            settings.with_input_log = enabled;
         }
         validate_fps(settings.fps)?;
         Ok(settings)
@@ -273,6 +280,7 @@ mod tests {
             save_dir: r"C:\Recordings".to_string(),
             with_audio: false,
             with_cursor: false,
+            with_input_log: true,
             minimize_on_start: false,
             hotkey_enabled: false,
             hotkey: "Ctrl+Alt+R".to_string(),
@@ -321,6 +329,8 @@ mod tests {
         assert_eq!(settings.save_dir, defaults.save_dir);
         assert_eq!(settings.with_audio, defaults.with_audio);
         assert_eq!(settings.with_cursor, defaults.with_cursor);
+        assert!(!defaults.with_input_log);
+        assert!(!settings.with_input_log);
         assert_eq!(settings.minimize_on_start, defaults.minimize_on_start);
         assert_eq!(settings.hotkey_enabled, defaults.hotkey_enabled);
         assert_eq!(settings.hotkey, defaults.hotkey);
@@ -345,6 +355,7 @@ mod tests {
                 save_dir: r"C:\Recordings".to_string(),
                 with_audio: false,
                 with_cursor: false,
+                with_input_log: false,
                 minimize_on_start: false,
                 hotkey_enabled: false,
                 hotkey: HOTKEY.to_string(),
@@ -364,6 +375,7 @@ mod tests {
             save_dir: r"C:\Recordings".to_string(),
             with_audio: false,
             with_cursor: false,
+            with_input_log: false,
             minimize_on_start: false,
             hotkey_enabled: false,
             hotkey: "Ctrl+Alt+R".to_string(),
@@ -431,6 +443,7 @@ mod tests {
                 save_dir: r"C:\Recordings".to_string(),
                 with_audio: false,
                 with_cursor: false,
+                with_input_log: false,
                 minimize_on_start: false,
                 hotkey_enabled: false,
                 hotkey: hotkey.to_string(),
@@ -469,6 +482,7 @@ mod tests {
             save_dir: r"C:\Recordings".to_string(),
             with_audio: true,
             with_cursor: true,
+            with_input_log: false,
             minimize_on_start: false,
             hotkey_enabled: false,
             hotkey: "Ctrl+Alt+R".to_string(),
@@ -476,6 +490,16 @@ mod tests {
         };
         let cases = [
             (RecordingOverrides::default(), saved.clone()),
+            (
+                RecordingOverrides {
+                    with_input_log: Some(true),
+                    ..RecordingOverrides::default()
+                },
+                Settings {
+                    with_input_log: true,
+                    ..saved.clone()
+                },
+            ),
             (
                 RecordingOverrides {
                     codec: Some(Codec::Lossless),

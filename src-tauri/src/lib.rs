@@ -2,6 +2,7 @@
 mod audio;
 mod hotkey;
 mod i18n;
+mod input_log;
 mod ipc;
 mod ipc_protocol;
 #[cfg(windows)]

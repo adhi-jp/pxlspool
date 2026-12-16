@@ -6,11 +6,12 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rustix::process;
 
-use super::{claim_output, ActiveSession, AppSettings, Codec, OutputClaim, StartTarget};
+use crate::input_log::{Clock, EndGuard, InputLog, Target};
+use super::{finish_recording, claim_output, ActiveSession, AppSettings, Codec, OutputClaim, StartTarget};
 use crate::x11::{self, Source, TargetWatch};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -52,6 +53,16 @@ pub(super) fn launch(
         StartTarget::PrimaryMonitor => None,
     })?;
     let command = ffmpeg_command(&source, settings);
+    let mut input_log = if settings.with_input_log {
+        Some(InputLog::start(Target {
+            display: source.display.clone(),
+            window: source.window_id,
+            x: source.x,
+            y: source.y,
+        }, settings.fps)?)
+    } else {
+        None
+    };
     let output = Arc::new(claim_output(settings, output)?);
     let started_at = Instant::now();
     let capture = start(
@@ -60,8 +71,11 @@ pub(super) fn launch(
         (source.width, source.height),
         source.watch,
         settings.with_audio,
-        limit.map(|duration| started_at + duration.min(TIMEOUT)),
-        TIMEOUT,
+        Timing {
+            start_deadline: limit.map(|duration| started_at + duration.min(TIMEOUT)),
+            timeout: TIMEOUT,
+            clock: input_log.as_ref().map(|log| log.clock.clone()),
+        },
     )
         .map_err(|error| {
             // Linux cannot atomically check an inode and unlink only that inode.
@@ -69,7 +83,11 @@ pub(super) fn launch(
             let path = output.path.display();
             format!("Recording failed: {error} / Output reserved. Check the file and retry with another name: {path}")
         })?;
+    if let Some(log) = &mut input_log {
+        log.activate(&output.path);
+    }
     Ok(ActiveSession {
+        input_log,
         capture,
         started_at,
         minimized_on_start: false,
@@ -79,10 +97,11 @@ pub(super) fn launch(
 
 pub(super) fn stop_session(session: ActiveSession) -> Result<String, String> {
     drop(session.time_limit);
-    session
+    let video = session
         .capture
         .finish()
-        .map_err(|error| format!("Recording failed: {error}"))
+        .map_err(|error| format!("Recording failed: {error}"));
+    finish_recording(video, session.input_log)
 }
 
 fn ffmpeg_command(source: &Source, settings: &AppSettings) -> Command {
@@ -91,7 +110,7 @@ fn ffmpeg_command(source: &Source, settings: &AppSettings) -> Command {
         .args([
             "-hide_banner",
             "-loglevel",
-            "error",
+            if settings.with_input_log { "level+info" } else { "error" },
             "-nostats",
             "-xerror",
             "-abort_on",
@@ -180,14 +199,19 @@ fn ffmpeg_command(source: &Source, settings: &AppSettings) -> Command {
     command
 }
 
+struct Timing {
+    start_deadline: Option<Instant>,
+    timeout: Duration,
+    clock: Option<Clock>,
+}
+
 fn start(
     mut command: Command,
     output: &Arc<OutputClaim>,
     dimensions: (u32, u32),
     watch: Option<TargetWatch>,
     with_audio: bool,
-    start_deadline: Option<Instant>,
-    timeout: Duration,
+    timing: Timing,
 ) -> Result<ActiveCapture, String> {
     let (started, ready) = mpsc::channel();
     let (stop, stopping) = mpsc::channel();
@@ -195,10 +219,11 @@ fn start(
     let worker = thread::Builder::new()
         .name("pxlspool-ffmpeg".into())
         .spawn(move || {
+            let end = timing.clock.clone().map(EndGuard);
             if let Some(watch) = &watch {
                 watch.check()?;
             }
-            if start_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            if timing.start_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(ffmpeg_error("Timed out waiting for video", with_audio));
             }
             let mut child = spawn_ffmpeg(&mut command, &claim)?;
@@ -208,10 +233,11 @@ fn start(
                 started,
                 stopping,
                 watch.as_ref(),
-                start_deadline,
-                timeout,
+                timing,
             );
             if let Err(detail) = result {
+                // Nothing after the failure belongs to the recording.
+                drop(end);
                 // Also covers pipe failures, an abandoned start and both deadlines.
                 let _ = child.kill();
                 let _ = child.wait();
@@ -294,12 +320,12 @@ fn supervise(
     started: mpsc::Sender<()>,
     stop: mpsc::Receiver<()>,
     watch: Option<&TargetWatch>,
-    start_deadline: Option<Instant>,
-    timeout: Duration,
+    timing: Timing,
 ) -> Result<(), String> {
     let mut stderr = child.stderr.take().ok_or("Could not open ffmpeg stderr")?;
     rustix::io::ioctl_fionbio(&stderr, true).map_err(|error| error.to_string())?;
-    let mut progress = Progress::default();
+    let Timing { start_deadline, timeout, clock } = timing;
+    let mut progress = Progress { clock, ..Progress::default() };
     let mut starting = true;
     // A CLI recording's clock already runs while FFmpeg starts. The normal
     // time-limit worker can only take over once we acknowledge the first frame.
@@ -326,6 +352,7 @@ fn supervise(
                 return Err(progress.failure("Timed out waiting for video"));
             }
             if ready {
+                progress.require_origin();
                 started
                     .send(())
                     .map_err(|_| "Recording start was cancelled")?;
@@ -342,6 +369,9 @@ fn supervise(
             Err(mpsc::RecvTimeoutError::Timeout)
         ) {
             let mut stdin = child.stdin.take().ok_or("Could not open ffmpeg stdin")?;
+            if let Some(clock) = &progress.clock {
+                clock.stop();
+            }
             if let Err(error) = stdin.write_all(b"q") {
                 // A naturally ending capture can close the pipe after try_wait.
                 // In that case let its exit status decide the result.
@@ -354,14 +384,70 @@ fn supervise(
     }
 }
 
+fn start_instant(epoch: &str) -> Option<Instant> {
+    let start = Duration::try_from_secs_f64(epoch.parse().ok()?).ok()?;
+    let start = UNIX_EPOCH.checked_add(start)?;
+    // Any other time base would give the log meaningless times.
+    let offset = start.elapsed().unwrap_or_else(|ahead| ahead.duration());
+    (offset <= TIMEOUT).then(|| Clock::at(start))
+}
+
 #[derive(Default)]
 struct Progress {
+    clock: Option<Clock>,
+    input_zero: bool,
     frame: bool,
     pending: Vec<u8>,
     errors: Vec<u8>,
 }
 
 impl Progress {
+    fn require_origin(&self) {
+        if let Some(clock) = &self.clock {
+            if clock.origin.get().is_none() {
+                clock.fail("FFmpeg did not report the X11 start time".into());
+            }
+        }
+    }
+
+    fn diagnostic(&mut self) {
+        if let Some(clock) = &self.clock {
+            let line = String::from_utf8_lossy(&self.pending);
+            // Zero or more component prefixes come before the level.
+            let mut rest = &*line;
+            let (level, body) = loop {
+                let Some((prefix, after)) = rest.split_once("] ") else { return };
+                if matches!(prefix, "[info" | "[warning" | "[error" | "[fatal" | "[panic") {
+                    break (prefix, after);
+                }
+                rest = after;
+            };
+            match level {
+                "[info" => {
+                    if body.starts_with("Input #") {
+                        self.input_zero = body.starts_with("Input #0,");
+                    } else if self.input_zero && body.trim_start().starts_with("Duration:") {
+                        if let Some((_, start)) = body.split_once("start:") {
+                            self.input_zero = false;
+                            let epoch = start.split(',').next().unwrap_or_default().trim();
+                            if let Some(origin) = start_instant(epoch) {
+                                let _ = clock.origin.set(origin);
+                            }
+                        }
+                    }
+                    return;
+                }
+                "[warning" | "[error" | "[fatal" | "[panic" => {
+                    self.errors.extend_from_slice(body.as_bytes());
+                }
+                _ => return,
+            }
+        } else {
+            self.errors.extend_from_slice(&self.pending);
+        }
+        self.errors.drain(..self.errors.len().saturating_sub(ERROR_LIMIT));
+    }
+
     fn drain(&mut self, stderr: &mut impl Read) -> io::Result<()> {
         let mut chunk = [0; ERROR_LIMIT];
         // Read while the encoder runs, with a per-poll budget so even continuous
@@ -396,11 +482,7 @@ impl Progress {
                     if key
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') => {}
-                _ => {
-                    self.errors.extend_from_slice(&self.pending);
-                    self.errors
-                        .drain(..self.errors.len().saturating_sub(ERROR_LIMIT));
-                }
+                _ => self.diagnostic(),
             }
             self.pending.clear();
         }
@@ -421,7 +503,7 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recording::{claim_output_file, tests::temporary_directory};
+    use crate::recording::tests::{claim_output_file, temporary_directory};
     use crate::settings::Preset;
 
     #[test]
@@ -449,6 +531,15 @@ mod tests {
                 ..AppSettings::default()
             };
             let command = ffmpeg_command(&source, &settings);
+            let logged = ffmpeg_command(&source, &AppSettings {
+                with_input_log: true,
+                ..settings.clone()
+            });
+            let mut expected: Vec<_> = command.get_args().collect();
+            assert_eq!(expected[1], "-loglevel");
+            assert_eq!(expected[2], "error");
+            expected[2] = std::ffi::OsStr::new("level+info");
+            assert_eq!(logged.get_args().collect::<Vec<_>>(), expected);
             let args: Vec<_> = command
                 .get_args()
                 .map(|arg| arg.to_str().unwrap())
@@ -554,6 +645,51 @@ mod tests {
         assert!(progress.errors.len() <= ERROR_LIMIT);
     }
 
+    #[test]
+    fn level_filter_keeps_progress_and_only_the_first_input_clock() {
+        let clock = Clock::default();
+        let mut progress = Progress { clock: Some(clock.clone()), ..Progress::default() };
+        let before = Clock::now();
+        let epoch = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        let lines = format!("[info] Input #0, x11grab, from ':99':\n\
+            [info]   Duration: N/A, start: {epoch:.6}, bitrate: 123 kb/s\n\
+            frame=0\n[x11grab @ 0x123] [warning] short probe\n\
+            [info] Input #1, pulse, from 'audio':\n\
+            [info]   Duration: N/A, start: 1.000000, bitrate: 123 kb/s\n\
+            [libx264 @ 0xa] [info] profile\nframe=7\nprogress=continue\n\
+            [error] failed\n[parent @ 0xb] [codec @ 0xc] [fatal] closed");
+        for chunk in lines.as_bytes().chunks(3) {
+            progress.consume(chunk);
+        }
+        progress.require_origin();
+        let origin = *clock.origin.get().unwrap();
+        assert!(origin >= before - Duration::from_millis(1));
+        assert!(origin <= Clock::now() + Duration::from_millis(1));
+        assert!(clock.failure.get().is_none());
+        assert!(progress.frame);
+        assert_eq!(progress.failure("exit"), "exit: short probe\nfailed\nclosed");
+    }
+
+    #[test]
+    fn missing_input_zero_start_fails_only_the_log() {
+        let fixture = Fixture::new();
+        let clock = Clock::default();
+        let mut command = Command::new("/bin/sh");
+        // Neither another input's plausible time nor another time base may be used.
+        let now = UNIX_EPOCH.elapsed().unwrap().as_secs();
+        command.args(["-c", &format!(
+            r"printf '[info] Input #0, x11grab\n[info] Duration: N/A, start: 5.0,\n[info] Input #1, pulse\n[info] Duration: N/A, start: {now}.0,\n' >&2; {UNTIL_STOP}"
+        )]);
+        let capture = start(command, &fixture.0, (320, 240), None, false, Timing {
+            start_deadline: None, timeout: Duration::from_secs(1), clock: Some(clock.clone()),
+        }).unwrap();
+        assert_eq!(clock.failure.get().unwrap(), "FFmpeg did not report the X11 start time");
+        assert!(clock.origin.get().is_none());
+        capture.finish().unwrap();
+        assert!(clock.end.get().is_some());
+        assert_eq!(fs::read(&fixture.0.path).unwrap(), b"videotrailer");
+    }
+
     // Stand-ins use the same pipes, descriptor, cancellation and supervisor as FFmpeg.
     struct Fixture(Arc<OutputClaim>);
 
@@ -572,8 +708,7 @@ mod tests {
                 (320, 240),
                 None,
                 true,
-                None,
-                Duration::from_millis(500),
+                Timing { start_deadline: None, timeout: Duration::from_millis(500), clock: None },
             )
         }
     }
@@ -600,8 +735,7 @@ mod tests {
             (320, 240),
             None,
             false,
-            Some(Instant::now()),
-            Duration::from_secs(1),
+            Timing { start_deadline: Some(Instant::now()), timeout: Duration::from_secs(1), clock: None },
         );
         assert!(result
             .err()
@@ -634,8 +768,7 @@ mod tests {
             started,
             stopping,
             None,
-            Some(deadline),
-            Duration::from_secs(1),
+            Timing { start_deadline: Some(deadline), timeout: Duration::from_secs(1), clock: None },
         );
         let _ = child.kill();
         child.wait().unwrap();

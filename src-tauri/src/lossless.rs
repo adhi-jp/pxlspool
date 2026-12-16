@@ -23,6 +23,7 @@ const STDERR_LIMIT: usize = 500;
 
 #[derive(Clone)]
 pub struct LosslessShared {
+    pub(crate) input_clock: Option<crate::input_log::Clock>,
     inner: Arc<LosslessSharedInner>,
 }
 
@@ -290,6 +291,7 @@ impl Drop for FfmpegChild {
 impl LosslessShared {
     pub fn new(first_frame: FirstFrameSignal) -> Self {
         Self {
+            input_clock: None,
             inner: Arc::new(LosslessSharedInner {
                 first_frame,
                 frame_received: AtomicBool::new(false),
@@ -377,7 +379,10 @@ impl LosslessShared {
                 Ok(stop_at) => stop_at,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            stop_at.get_or_insert_with(Instant::now);
+            let at = *stop_at.get_or_insert_with(Instant::now);
+            if let Some(clock) = &self.input_clock {
+                let _ = clock.end.set(at);
+            }
         }
         // Publish the stop time first. Keep the audio stop flag separate so that even when a manual
         // stop halts only the audio first, the video stop time is not lost.
@@ -442,6 +447,7 @@ impl GraphicsCaptureApiHandler for LosslessHandler {
     type Error = String;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        crate::input_log::end_on_thread_exit(ctx.flags.shared.input_clock.clone());
         Ok(Self {
             shared: ctx.flags.shared,
             region: ctx.flags.region,
@@ -1311,7 +1317,7 @@ mod tests {
         }
 
         fn output(&self) -> OutputClaim {
-            crate::recording::claim_output_file(crate::settings::Codec::Lossless, &self.0.join("demo.mkv"))
+            crate::recording::tests::claim_output_file(crate::settings::Codec::Lossless, &self.0.join("demo.mkv"))
                 .expect("output claim should be created")
         }
     }

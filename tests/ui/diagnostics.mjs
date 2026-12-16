@@ -64,6 +64,12 @@ export function checkDiagnostics(assert) {
   const wrapped = fromRust(recording, "Could not start recording: {audio_error}", missingAudio);
 
   const linuxPath = "/home/user/ビデオ / Could not create the output file: 録画.mp4";
+  const logCause = fromRust(recording, "Could not save the input log: {detail}", errorDetail);
+  const logFailure = fromRust(recording, "Recording failed: {cause} / Video saved: {path}", logCause, linuxPath);
+  const translated = localizeDiagnostic(logFailure, "ja");
+  assert(!translated.includes("Could not save the input log") && !translated.includes("Video saved") &&
+    translated.includes(errorDetail) && translated.endsWith(linuxPath), "Input log translation lost detail or path");
+  assert(localizeDiagnostic(logFailure, "en") === logFailure, "English input log failure changed");
   const startFfmpegError = fromRust(linux, "Could not run FFmpeg. Install ffmpeg on PATH: {detail}", errorDetail);
   const linuxRecordingFailure = fromRust(linux, "Recording failed: {error} / Output reserved. Check the file and retry with another name: {path}", startFfmpegError, linuxPath);
   const linuxAudioError = fromRust(

@@ -42,6 +42,7 @@
     fps: number;
     save_dir: string;
     with_audio: boolean;
+    with_input_log: boolean;
     with_cursor: boolean;
     minimize_on_start: boolean;
     hotkey_enabled: boolean;
@@ -78,6 +79,7 @@
     fps: 60,
     save_dir: "",
     with_audio: true,
+    with_input_log: false,
     with_cursor: true,
     minimize_on_start: true,
     hotkey_enabled: true,
@@ -211,6 +213,7 @@
       settings.codec === "lossless" ? messages.noQualityLoss : messages.presetLabels[settings.preset],
       `${settings.fps}fps`,
       settings.with_audio ? messages.audioOn : messages.audioOff,
+      ...(settings.with_input_log ? [messages.inputLogSummary] : []),
     ].join(" · "),
   );
 
@@ -1144,6 +1147,20 @@
               {messages.recordSystemAudio}
             </label>
 
+            <div class="input-log">
+              <label class="checkbox">
+                <input
+                  type="checkbox"
+                  checked={settings.with_input_log}
+                  aria-describedby="input-log-hint"
+                  onchange={(event) =>
+                    void changeSetting("with_input_log", event.currentTarget.checked)}
+                />
+                {messages.logInput}
+              </label>
+              <p id="input-log-hint">{messages.inputLogHint}</p>
+            </div>
+
             <label class="checkbox">
               <input
                 type="checkbox"
@@ -1510,6 +1527,18 @@
   .settings .field-label {
     color: var(--text-muted);
     overflow-wrap: anywhere;
+  }
+
+  .input-log {
+    grid-column: 1 / -1;
+    overflow-wrap: anywhere;
+  }
+
+  #input-log-hint {
+    margin: 0 0 6px 24px;
+    color: var(--text-muted);
+    font-size: 12px;
+    line-height: 1.5;
   }
 
   .checkbox-grid {

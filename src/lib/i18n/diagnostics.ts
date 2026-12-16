@@ -50,6 +50,8 @@ const exactMessages = new Map([
 
 // These prefixes introduce opaque OS, library, or path details.
 const detailLabels = new Map([
+  ["Could not start the input log", "入力ログの記録を開始できませんでした"],
+  ["Could not save the input log", "入力ログを保存できませんでした"],
   ["Could not create the settings folder", "設定フォルダーを作成できませんでした"],
   ["Could not convert the settings to JSON", "設定を JSON に変換できませんでした"],
   ["Could not save the settings", "設定を保存できませんでした"],
@@ -192,7 +194,7 @@ function localizeRecordingFailure(details: string): string {
   }
 
   // Rust joins causes with " / " and appends recovery paths after a named field.
-  const recovery = / \/ (Video saved|Temporary files kept|Check for temporary files): ((?:[a-zA-Z]:[\\/]|[\\/]{2})[\s\S]*)$/.exec(details);
+  const recovery = / \/ (Video saved|Temporary files kept|Check for temporary files): ((?:[a-zA-Z]:[\\/]|[\\/]{2}|\/)[\s\S]*)$/.exec(details);
   const causes = recovery ? details.slice(0, recovery.index) : details;
   const failure = "録画に失敗しました: " + causes.split(" / ").map((part) => localizeMessage(part)).join(" / ");
   if (!recovery) return failure;

@@ -42,6 +42,7 @@ capture native Wayland windows or desktops.
    - **Save folder**: by default, `pxlspool` in the `Videos` folder (created automatically if missing)
    - **Include cursor** / **Record system audio** (WASAPI loopback on Windows,
      a PulseAudio playback monitor on Linux)
+   - **Log keyboard and mouse input** (off by default, see [Input log](#input-log))
    - **Minimize when recording starts** / **Enable hotkey**
    - **Start/stop recording hotkey**: Ctrl+Shift+F9 by default. Press the key button, then
      press new keys to change it, and "Reset to default" changes it back
@@ -76,6 +77,79 @@ Recordings can also be started and stopped from the command line (for AI agents 
 see "CLI" below). A recording started from the CLI can also
 be stopped with the record button in the app or the hotkey.
 
+## Input log
+
+The log contains everything typed, including passwords. Keep it private.
+
+Turn on **Log keyboard and mouse input** or pass `--input-log on` for one
+recording. This works even with **Include cursor** off. A monitor or region
+recording logs keys typed in every app. A window recording logs keys only
+while that window or one of its dialogs has focus. Clicks and positions are
+logged outside the recorded area too, even when another app has focus.
+On Windows the log inherits the save folder's access rights. On Linux only
+the owner can read and write a new log.
+
+For `demo.mp4`, the file is `demo.mp4.input.jsonl`. Each line is one UTF-8
+JSON object. For example, a click and a held key during a short window
+recording on Windows might look like this.
+
+```json
+{"type":"header","version":1,"video":"demo.mp4","move_tolerance_px":1}
+{"t":0.0,"type":"move","x":10,"y":20}
+{"t":0.0,"type":"focus","focused":true}
+{"t":100.0,"type":"button_down","button":"left","x":60,"y":20}
+{"t":180.0,"type":"button_up","button":"left","x":60,"y":20}
+{"t":200.0,"type":"key_down","code":"KeyA","vk":65}
+{"t":240.0,"type":"wheel","dx":0.0,"dy":1.0,"x":60,"y":20}
+{"t":1100.0,"type":"key_repeat","code":"KeyA","vk":65,"from":700.0,"to":1067.0,"count":12}
+{"t":1100.0,"type":"key_up","code":"KeyA","vk":65}
+{"t":1200.0,"type":"end"}
+```
+
+- `t` is milliseconds from the first video frame, rounded to 0.1 ms.
+  Read ties in file order. The last `end` marks the recording cutoff.
+  The video can be a few frames shorter or longer. A missing `end` means the
+  log is incomplete. On Linux, `t` follows the system clock like the video
+  does. While the clock is being set back, several events can share one time.
+- `x` and `y` are video pixels from the top left of the monitor, region or
+  current window. Interpolate each axis linearly in time between consecutive
+  positions, including buttons and wheel steps. In the example, at 50 ms
+  the pointer is at (35, 20). The error is at most one pixel per axis at
+  each sample's logged time. Positions are sampled on mouse events and at
+  the recording frame rate. A quick jump before an event is processed can
+  change its position. A locked cursor gives no relative motion.
+- Buttons are `left`, `middle`, `right`, `back` and `forward`. Wheel values
+  are notches, positive to the right (`dx`) and down (`dy`). Windows can
+  report fractions. X11 reports whole steps.
+- `code` names the physical key as in the web's `KeyboardEvent.code`, after
+  its place on a US keyboard, such as `KeyA`. On Windows `vk` is the
+  virtual-key code. On Linux `keysym` is the X keysym of the key without
+  Shift in the first layout. A key without a name has the code
+  `Unidentified` and its scan code (Windows) or X keycode (Linux) in `scan`.
+- A held key gives one `key_down`, one `key_repeat` and one `key_up`, or
+  another `key_repeat` each time focus leaves and returns during the hold.
+  `key_repeat` counts the repeats from `from` to `to`. It is written when
+  the key is released, when the window loses focus, or before `end`, with
+  that time as `t`. On X11 the log cannot see autorepeat, so Linux logs
+  have none.
+- A `key_up` without a `key_down` means the key was held before the log
+  covers it. A `key_down` without a `key_up` means the key was still held
+  at `end`. In a window recording, a logged key's `key_up` is kept even
+  after focus moves away.
+- `focus` appears only in window recordings, at 0 ms and on each change.
+  Keys typed while it is `false` are not logged. If the recorder falls more
+  than 50 ms behind, a window recording also skips the delayed keys, because
+  it can no longer tell which app they were typed in.
+- Only keys are logged, not the text they produce. Text composed with an
+  input method (IME) is not recorded.
+
+Windows may miss input from elevated apps. Linux requires XInput 2.1 or
+later. On XWayland only X11 input is available. On X11 a window recording
+can log keys while a program that grabs the keyboard without taking focus,
+such as some screen lockers, is active. If FFmpeg omits the X11
+start time, the log fails. If the video succeeds but the log fails,
+`stop` reports an error with the saved video path in `Video saved`.
+
 ## CLI (for AI agents and scripts)
 
 The CLI controls the GUI app and returns JSON. The GUI owns the recording.
@@ -93,7 +167,7 @@ pxlspool-cli start --max-duration <SECONDS>
                      [--monitor <N> | --window <HWND> | --window-title <TEXT> [--process <NAME>] | --process <NAME>]
                      [--codec h264|hevc|lossless] [--preset low|standard|high]
                      [--fps 30|60] [--audio on|off] [--cursor on|off]
-                     [--output <FILE>]
+                     [--input-log on|off] [--output <FILE>]
 pxlspool-cli stop
 pxlspool-cli status
 pxlspool-cli list monitors
@@ -125,7 +199,7 @@ pxlspool-cli --help
     check `candidates` and specify the hwnd with `--window`.
   - **Per-recording setting overrides**: `--codec` (`h264` / `hevc` / `lossless`),
     `--preset` (`low` / `standard` / `high`), `--fps` (`30` / `60`),
-    `--audio` (`on` / `off`), and `--cursor` (`on` / `off`) give that recording alone
+    `--audio`, `--cursor`, and `--input-log` (each `on` / `off`) give that recording alone
     values different from the app settings. Omitted items use the saved settings.
     The saved settings (`settings.json`) are not changed. The settings row in the GUI does
     not reflect the overrides and keeps showing the saved settings.
@@ -135,6 +209,8 @@ pxlspool-cli --help
     as before.
     - The extension must match the codec actually used (`.mp4` for H.264 / HEVC,
       `.mkv` for lossless; case-insensitive). Otherwise the result is `ok:false`.
+    - With input logging on, an existing `<FILE>.input.jsonl` also blocks
+      that name. Automatic naming skips it.
     - If the output file already exists, the result is `ok:false` and
       recording does not start. For a lossless recording on Windows, temporary files in the same place
       (`<FILE>.video.tmp.mkv` / `<FILE>.audio.tmp.wav` /

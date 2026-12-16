@@ -306,6 +306,27 @@ await test("unmount restores hotkey after pending capture", async () => {
   assert(mock.calls.slice(before).includes("end_hotkey_capture"), "Disposal did not restore hotkey");
 });
 
+await test("the input log is opt-in and describes what is saved", async () => {
+  const summary = () => find(".summary").textContent.includes("Input log");
+  assert(!summary(), "Input log shown by default");
+  await click(gear());
+  const checkbox = find('.input-log input[type="checkbox"]');
+  assert(checkbox && !checkbox.checked, "Input log enabled by default");
+  assert(checkbox.labels[0].textContent.trim() === "Log keyboard and mouse input", "Wrong input log label");
+  const hint = document.getElementById(checkbox.getAttribute("aria-describedby"));
+  assert(hint?.getClientRects().length && hint.textContent.trim() ===
+    "Saves everything typed, including passwords, to a file next to the video.", "Input log warning missing");
+  await click(checkbox);
+  assert(mock.settings.with_input_log === true, "Input log choice was not saved");
+  await click(gear());
+  assert(summary(), "Enabled log missing from summary");
+  await click(gear());
+  await click(find(".input-log input"));
+  assert(mock.settings.with_input_log === false, "Disabling input log was not saved");
+  await click(gear());
+  assert(!summary(), "Disabled log left in summary");
+}, { setup: () => { mock.settings.with_input_log = false; } });
+
 await test("ordinary settings save preserves control focus", async () => {
   await click(gear());
   const save = deferred();

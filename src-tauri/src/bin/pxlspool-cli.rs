@@ -95,6 +95,7 @@ start options (for this recording only):
   --fps 30|60
   --audio on|off          Record system audio.
   --cursor on|off         Draw the mouse cursor.
+  --input-log on|off      Save keyboard and mouse input next to the video.
   --output <FILE>         The exact file to create: .mp4 for h264 and hevc, .mkv
                           for lossless. Missing folders are created, and an
                           existing file is never overwritten. A relative path is
@@ -227,6 +228,7 @@ fn parse_start(options: &[&str]) -> Result<Invocation, UsageError> {
     let mut fps = None;
     let mut with_audio = None;
     let mut with_cursor = None;
+    let mut with_input_log = None;
     let mut output = None;
     let mut options = options.iter().copied();
     while let Some(option) = options.next() {
@@ -290,6 +292,10 @@ fn parse_start(options: &[&str]) -> Result<Invocation, UsageError> {
                 let value = switch_value(&mut options, option)?;
                 set_once(&mut with_cursor, value, option)?;
             }
+            "--input-log" => {
+                let value = switch_value(&mut options, option)?;
+                set_once(&mut with_input_log, value, option)?;
+            }
             "--output" => {
                 let path = output_path(option_value(&mut options, option)?)?;
                 set_once(&mut output, path, option)?;
@@ -314,6 +320,7 @@ fn parse_start(options: &[&str]) -> Result<Invocation, UsageError> {
         fps,
         with_audio,
         with_cursor,
+        with_input_log,
         output,
     };
     Ok(if match_window {
@@ -697,6 +704,7 @@ mod tests {
             fps: None,
             with_audio: None,
             with_cursor: None,
+            with_input_log: None,
             output: None,
         }
     }
@@ -733,6 +741,7 @@ mod tests {
                     fps: Some(30),
                     with_audio: None,
                     with_cursor: None,
+                    with_input_log: None,
                     output: None,
                 }),
             ),
@@ -768,6 +777,8 @@ mod tests {
                     "off",
                     "--cursor",
                     "on",
+                    "--input-log",
+                    "on",
                     "--output",
                     mp4,
                     "--monitor",
@@ -781,6 +792,7 @@ mod tests {
                     fps: Some(30),
                     with_audio: Some(false),
                     with_cursor: Some(true),
+                    with_input_log: Some(true),
                     output: Some(PathBuf::from(mp4)),
                 }),
             ),
@@ -799,6 +811,8 @@ mod tests {
                     "on",
                     "--cursor",
                     "off",
+                    "--input-log",
+                    "off",
                     "--output",
                     mkv,
                 ],
@@ -810,6 +824,7 @@ mod tests {
                     fps: Some(60),
                     with_audio: Some(true),
                     with_cursor: Some(false),
+                    with_input_log: Some(false),
                     output: Some(PathBuf::from(mkv)),
                 }),
             ),
@@ -831,6 +846,7 @@ mod tests {
                     fps: None,
                     with_audio: None,
                     with_cursor: None,
+                    with_input_log: None,
                     output: None,
                 }),
             ),
@@ -870,7 +886,10 @@ mod tests {
 
     #[test]
     fn invalid_usage_is_rejected_before_any_request() {
+        assert!(USAGE_OPTIONS.contains("--input-log on|off"));
         let cases: &[&[&str]] = &[
+            &["start", "--max-duration", "5", "--input-log", "yes"],
+            &["start", "--max-duration", "5", "--input-log", "off", "--input-log", "on"],
             &[],
             &["--help"],
             &["start"],
