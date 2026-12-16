@@ -410,6 +410,18 @@ impl RepeatState {
         }
     }
 
+    // Media Foundation fills a gap with the next image, so a change after a still
+    // period would appear early. End the gap with the old image. Leave the short
+    // gaps of 24 and 30 fps content alone: repeating there would double the load.
+    fn repeat_before(self, next: u128, take_progress: impl FnOnce() -> bool) -> Option<u128> {
+        let timeline = self.timeline()?;
+        let retained = timeline
+            .pending
+            .or_else(|| timeline.last_submitted.map(|(slot, _)| slot))?;
+        let repeat = next.checked_sub(1)?;
+        (repeat.saturating_sub(retained) > 2 && take_progress()).then_some(repeat)
+    }
+
     fn keep_alive_slot(
         self,
         end: Option<Instant>,
@@ -652,6 +664,11 @@ impl RecordingHandler {
                 return Ok(());
             };
             if let Some(slot) = plan.submit {
+                self.submit_buffer(slot)?;
+            }
+            if let Some(slot) = self.repeat_state().repeat_before(plan.slot, || {
+                matches!(&self.encoder, EncoderSlot::Active(encoder) if encoder.take_video_progress())
+            }) {
                 self.submit_buffer(slot)?;
             }
             let timeline = self.timeline.as_mut().expect("an active encoder has a timeline");
@@ -3629,6 +3646,34 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_gap_before_a_change_repeats_the_retained_image_only_with_credit() {
+        let base = Instant::now();
+        let mut timeline = timeline_from(base, 0);
+        let no_repeat = || -> bool { panic!("no gap to fill") };
+        let pending = timeline.plan_frame(5_000_000, None).unwrap();
+        assert_eq!(pending.submit, Some(0));
+        assert_eq!(pending.slot, 30);
+        timeline.record_submission(pending.submit.unwrap(), base);
+        assert_eq!(running(timeline).repeat_before(pending.slot, || true), Some(29));
+        assert_eq!(running(timeline).repeat_before(pending.slot, || false), None);
+
+        // A keep-alive may already have submitted the retained image.
+        timeline.record_submission(15, base + KEEP_ALIVE_AFTER);
+        let submitted = timeline.plan_frame(5_000_000, None).unwrap();
+        assert_eq!(submitted.submit, None);
+        assert_eq!(running(timeline).repeat_before(submitted.slot, || true), Some(29));
+        timeline.record_submission(29, base + Duration::from_millis(500));
+        assert_eq!(running(timeline).repeat_before(submitted.slot, no_repeat), None);
+        timeline.pending = Some(30);
+        assert_eq!(running(timeline).repeat_before(30, no_repeat), None);
+        for next in 31..=33 {
+            assert_eq!(running(timeline).repeat_before(next, no_repeat), None);
+        }
+        assert_eq!(running(timeline).repeat_before(34, || true), Some(33));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_change_just_before_the_end_is_kept_in_the_last_eligible_slot() {
         let base = Instant::now();
         let end = base + Duration::from_secs(1);
@@ -3637,12 +3682,13 @@ mod tests {
         let change = 9_979_167;
         assert_eq!(timeline.capture_slot(change - 1), 59);
         assert_eq!(timeline.capture_slot(change), 60);
-        assert_eq!(
-            timeline.plan_frame(change, Some(end)),
-            Some(FramePlan { submit: Some(0), slot: 59 })
-        );
-        timeline.record_submission(0, base);
-        timeline.pending = Some(59);
+        let plan = timeline.plan_frame(change, Some(end));
+        assert_eq!(plan, Some(FramePlan { submit: Some(0), slot: 59 }));
+        let plan = plan.unwrap();
+        timeline.record_submission(plan.submit.unwrap(), base);
+        assert_eq!(running(timeline).repeat_before(plan.slot, || true), Some(58));
+        timeline.record_submission(58, end);
+        timeline.pending = Some(plan.slot);
         assert_eq!(
             timeline.plan_frame(change, Some(end)),
             Some(FramePlan { submit: None, slot: 59 })
@@ -3729,6 +3775,7 @@ mod tests {
             RepeatState { encoder_active: false, ..running(timeline) },
         ] {
             assert_eq!(stopped.keep_alive_slot(None, due, || true), None);
+            assert_eq!(stopped.repeat_before(15, || panic!("encoder stopped")), None);
         }
 
         // Wait 250 ms again from the new send. Round down to the current wall-clock slot.
