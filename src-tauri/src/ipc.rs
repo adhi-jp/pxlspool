@@ -203,17 +203,10 @@ fn show_main_window(app: &AppHandle) -> Result<(), String> {
     focus_main_window(window)
 }
 
+// Also brings the window back from the tray. This thread holds no lock, so it waits for the result.
 #[cfg(windows)]
 fn focus_main_window(window: tauri::WebviewWindow) -> Result<(), String> {
-    window
-        .unminimize()
-        .map_err(|error| format!("Could not restore the window: {error}"))?;
-    window
-        .show()
-        .map_err(|error| format!("Could not show the window: {error}"))?;
-    window
-        .set_focus()
-        .map_err(|error| format!("Could not bring the window to the front: {error}"))
+    crate::tray::restore_and_wait(window.app_handle(), HANDOFF_TIMEOUT)
 }
 
 #[cfg(target_os = "linux")]

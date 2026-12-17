@@ -10,6 +10,8 @@ mod lossless;
 mod recording;
 mod region;
 mod settings;
+#[cfg(windows)]
+mod tray;
 #[cfg(target_os = "linux")]
 mod x11;
 
@@ -127,6 +129,13 @@ fn present_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
     Ok(())
 }
 
+// A stop holds the recording lock. Do not wait for the UI thread.
+#[cfg(windows)]
+fn restore_main_window(app: &tauri::AppHandle) {
+    tray::restore_later(app);
+}
+
+#[cfg(target_os = "linux")]
 fn restore_main_window(app: &tauri::AppHandle) {
     if app.state::<RecordingState>().is_closing() {
         return;
@@ -139,20 +148,13 @@ fn restore_main_window(app: &tauri::AppHandle) {
     if let Err(error) = window.unminimize() {
         eprintln!("Could not restore the main window: {error}");
     }
-    #[cfg(target_os = "linux")]
-    {
-        // A stop holds the recording lock. Do not wait for the UI thread.
-        if let Err(error) = app.run_on_main_thread(move || {
-            if let Err(error) = present_main_window(&window) {
-                eprintln!("{error}");
-            }
-        }) {
-            eprintln!("Could not restore the main window: {error}");
+    // A stop holds the recording lock. Do not wait for the UI thread.
+    if let Err(error) = app.run_on_main_thread(move || {
+        if let Err(error) = present_main_window(&window) {
+            eprintln!("{error}");
         }
-    }
-    #[cfg(windows)]
-    if let Err(error) = window.set_focus() {
-        eprintln!("Could not bring the main window to the front: {error}");
+    }) {
+        eprintln!("Could not restore the main window: {error}");
     }
 }
 
@@ -164,6 +166,9 @@ fn close_app(app: &tauri::AppHandle) {
             eprintln!("Could not hide the window ({label}): {error}");
         }
     }
+    // Nothing may show the window again while the recording is finalized.
+    #[cfg(windows)]
+    tray::remove_icon(app);
     let handle = app.clone();
     if let Err(error) = std::thread::Builder::new()
         .name("pxlspool-exit-finalize".to_string())
@@ -342,7 +347,7 @@ pub fn run() {
     // Check before starting Tauri, so that a second launch does not duplicate recordings or settings.
     let context = tauri::generate_context!();
     let listener = claim_instance(background, &context.config().identifier);
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(RecordingState::default())
         .manage(hotkey::HotkeyState::default())
@@ -378,6 +383,12 @@ pub fn run() {
             if let Some(listener) = listener {
                 ipc::spawn_server(app.handle().clone(), listener);
             }
+            // The window was minimized before the settings were available to move it to the tray.
+            #[cfg(windows)]
+            if background {
+                let locale = settings.language.resolve(i18n::os_locale());
+                tray::store(app.handle(), settings.minimize_to_tray, locale);
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -411,13 +422,24 @@ pub fn run() {
                     close_app(window.app_handle());
                 }
             }
+            #[cfg(windows)]
+            tauri::WindowEvent::Resized(_) if window.label() == MAIN_WINDOW_LABEL => {
+                tray::window_resized(window);
+            }
             tauri::WindowEvent::Destroyed => {
                 window
                     .state::<region::RegionState>()
                     .cancel_if_overlay(window.label());
             }
             _ => {}
-        })
+        });
+    // Each tray icon is built while the window is stored. Handlers given to an icon would be added
+    // again on every build, so the app handles the events of every icon once.
+    #[cfg(windows)]
+    let builder = builder
+        .on_menu_event(tray::menu_event)
+        .on_tray_icon_event(tray::icon_event);
+    let app = builder
         .build(context)
         .expect("error while building tauri application");
     app.run(|handle, event| {

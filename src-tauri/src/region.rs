@@ -74,6 +74,12 @@ impl RegionState {
         *self.session() = None;
     }
 
+    // True from the start of a selection until the main window has been queued to come back.
+    #[cfg(windows)]
+    pub(crate) fn is_selecting(&self) -> bool {
+        self.session().is_some()
+    }
+
     fn finish(&self, region: Option<CaptureRegion>) {
         let sender = self
             .session()

@@ -44,6 +44,12 @@ capture native Wayland windows or desktops.
      a PulseAudio playback monitor on Linux)
    - **Log keyboard and mouse input** (off by default, see [Input log](#input-log))
    - **Minimize when recording starts** / **Enable hotkey**
+   - **Minimize to the system tray** (Windows only, off by default): a minimized window
+     leaves the taskbar and waits behind a pxlspool icon in the notification area.
+     Click the icon, or choose "Show pxlspool" from its right-click menu, to bring the
+     window back. "Exit" in the menu closes the app like the close button. Windows may
+     put a new icon in the overflow area behind the arrow. The window is not stored
+     while you select a recording region.
    - **Start/stop recording hotkey**: Ctrl+Shift+F9 by default. Press the key button, then
      press new keys to change it, and "Reset to default" changes it back
 3. "Start recording" or the hotkey (**Ctrl+Shift+F9** by default; it can be changed in the settings)
@@ -57,7 +63,7 @@ capture native Wayland windows or desktops.
 
 pxlspool runs once per Windows user or per Linux user and installation.
 Launching it again in the same session asks the running app to come to the
-front. A second `--background` launch from the CLI exits without showing anything.
+front, also from the tray. A second `--background` launch from the CLI exits without showing anything.
 
 On Windows, pxlspool requests that the system stay awake during recording.
 The display may still turn off, and manual sleep and closing the lid still work.
@@ -367,7 +373,8 @@ $r.saved_path
   manager decides how to apply these requests.
 - On **Windows**, operating through the CLI does not move focus away from the window
   you are working in. An app launched by the CLI opens minimized without being
-  activated (it can be opened from the taskbar). For a recording started from the CLI,
+  activated (it can be opened from the taskbar, or from the tray icon when
+  "Minimize to the system tray" is ON). For a recording started from the CLI,
   if "Minimize when recording starts" is ON, the window is minimized without activating another
   window, and however the recording stops, the window is not restored or brought to the front.
   Even when a recording started with the record button in the app or the hotkey is ended by the CLI `stop`,
@@ -408,7 +415,8 @@ $r.saved_path
   (exit code 1).
 - **Size warning**: if, at `start`, the estimated file size for recording the full `--max-duration`
   exceeds 4 GiB, recording starts, but the JSON includes `warning`.
-  The warning also appears in the app. On Windows the taskbar button flashes.
+  The warning also appears in the app. On Windows the taskbar button flashes. A window in the
+  tray comes back to the taskbar, minimized and without taking focus, and stays there until you open it.
   For H.264/HEVC the size is estimated from the configured bitrate (+192kbps with audio),
   and for lossless from about 0.46 bytes/pixel/frame (about 75 seconds at 1080p60 as a rule of thumb).
   The lossless estimate is a rough figure that depends on the screen content. After seeing the warning,

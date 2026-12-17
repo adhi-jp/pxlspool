@@ -60,6 +60,7 @@ export const en = {
   inputLogHint: "Saves everything typed, including passwords, to a file next to the video.",
   inputLogSummary: "Input log",
   minimizeOnStart: "Minimize when recording starts",
+  minimizeToTray: "Minimize to the system tray",
   enableHotkey: (hotkey: string) => `Enable hotkey (${hotkey})`,
   recordingHotkey: "Start/stop recording hotkey",
   preparingHotkey: "Preparing…",

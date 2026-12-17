@@ -66,6 +66,22 @@ impl Locale {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn tray_show(self) -> &'static str {
+        match self {
+            Self::En => "Show pxlspool",
+            Self::Ja => "pxlspool を表示",
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn tray_exit(self) -> &'static str {
+        match self {
+            Self::En => "Exit",
+            Self::Ja => "終了",
+        }
+    }
+
     pub(crate) fn handoff_failed(self, detail: &str) -> String {
         let message = match self {
             Self::En => "Could not show the running pxlspool.",
@@ -186,6 +202,15 @@ mod tests {
         assert_eq!(LanguagePreference::System.resolve(Locale::Ja), Locale::Ja);
         assert_eq!(LanguagePreference::En.resolve(Locale::Ja), Locale::En);
         assert_eq!(LanguagePreference::Ja.resolve(Locale::En), Locale::Ja);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_menu_follows_the_language() {
+        assert_eq!(Locale::En.tray_show(), "Show pxlspool");
+        assert_eq!(Locale::Ja.tray_show(), "pxlspool を表示");
+        assert_eq!(Locale::En.tray_exit(), "Exit");
+        assert_eq!(Locale::Ja.tray_exit(), "終了");
     }
 
     #[test]

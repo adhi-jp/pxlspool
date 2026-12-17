@@ -25,7 +25,9 @@ use crate::lossless::{
 use crate::settings::{Codec, RecordingOverrides, Settings as AppSettings, SettingsState};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State, UserAttentionType};
+#[cfg(target_os = "linux")]
+use tauri::UserAttentionType;
+use tauri::{AppHandle, Manager, State};
 #[cfg(windows)]
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 #[cfg(windows)]
@@ -48,9 +50,7 @@ use windows_capture::settings::{
 #[cfg(windows)]
 use windows_capture::window::Window;
 #[cfg(windows)]
-use windows_sys::Win32::Foundation::{FALSE, HWND};
-#[cfg(windows)]
-use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_SHOWMINNOACTIVE};
+use windows_sys::Win32::Foundation::FALSE;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -243,10 +243,8 @@ enum StartOrigin {
     // GUI and hotkey: minimize as the settings say, and restore it and bring it to the front at stop.
     Interactive,
     // CLI: to keep the focus where it is, minimize without activating another window,
-    // and do not restore it at stop either. Get the handle before taking the lock.
+    // and do not restore it at stop either.
     Cli {
-        #[cfg(windows)]
-        hwnd: Result<HWND, String>,
         #[cfg(target_os = "linux")]
         max_duration_secs: u64,
     },
@@ -1268,8 +1266,10 @@ fn start_recording_internal(
             StartOrigin::Interactive => minimize_after_start(app, settings.minimize_on_start),
             // Whether or not it was minimized, no stop restores it.
             #[cfg(windows)]
-            StartOrigin::Cli { hwnd } => {
-                minimize_quietly_after_start(hwnd, settings.minimize_on_start);
+            StartOrigin::Cli { .. } => {
+                if settings.minimize_on_start {
+                    crate::tray::minimize_quietly(app);
+                }
                 false
             }
             #[cfg(target_os = "linux")]
@@ -1728,11 +1728,7 @@ pub(crate) fn start_for_cli(
         .state::<SettingsState>()
         .get()
         .with_overrides(overrides)?;
-    // Getting the handle off the main thread waits for the main thread to respond. Waiting inside the
-    // lock can deadlock with finalize_on_exit on the main thread, which waits for the lock, so get it first.
     let origin = StartOrigin::Cli {
-        #[cfg(windows)]
-        hwnd: main_window_hwnd(app),
         #[cfg(target_os = "linux")]
         max_duration_secs,
     };
@@ -1773,6 +1769,9 @@ pub(crate) fn start_for_cli(
     };
     // Window operations may wait for the main thread, so do them after the lock is released.
     if warning.is_some() {
+        #[cfg(windows)]
+        crate::tray::request_attention(app);
+        #[cfg(target_os = "linux")]
         request_attention(app);
     }
     Ok(warning)
@@ -1828,6 +1827,7 @@ fn prepare_time_limit(
     Ok(timer)
 }
 
+#[cfg(target_os = "linux")]
 fn request_attention(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         eprintln!("Could not find the main window to notify of the size warning");
@@ -2335,40 +2335,6 @@ fn minimize_after_start(app: &AppHandle, enabled: bool) -> bool {
         return false;
     }
     true
-}
-
-// Called from a thread other than the main thread, it waits for the main thread to respond.
-#[cfg(windows)]
-fn main_window_hwnd(app: &AppHandle) -> Result<HWND, String> {
-    let window = app
-        .get_webview_window("main")
-        .ok_or_else(|| "Could not find the main window".to_string())?;
-    let hwnd = window
-        .hwnd()
-        .map_err(|error| format!("Could not get the main window handle: {error}"))?;
-    Ok(hwnd.0)
-}
-
-// The Tauri minimize activates another window, so request a minimize without
-// activation. It is called from a thread holding the lock, so use ShowWindowAsync, which does not
-// wait for the window thread to process the request.
-#[cfg(windows)]
-fn minimize_quietly_after_start(hwnd: Result<HWND, String>, enabled: bool) {
-    if !enabled {
-        return;
-    }
-    let result = hwnd.and_then(|hwnd| {
-        // SAFETY: ShowWindowAsync only posts the request, and even with the handle of a closed
-        // window it only returns a failure.
-        if unsafe { ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE) } == FALSE {
-            Err(std::io::Error::last_os_error().to_string())
-        } else {
-            Ok(())
-        }
-    });
-    if let Err(error) = result {
-        eprintln!("Could not minimize the window after recording started: {error}");
-    }
 }
 
 #[cfg(windows)]

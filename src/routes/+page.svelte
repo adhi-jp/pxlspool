@@ -45,6 +45,7 @@
     with_input_log: boolean;
     with_cursor: boolean;
     minimize_on_start: boolean;
+    minimize_to_tray: boolean;
     hotkey_enabled: boolean;
     hotkey: string;
     language: LanguagePreference;
@@ -82,6 +83,7 @@
     with_input_log: false,
     with_cursor: true,
     minimize_on_start: true,
+    minimize_to_tray: false,
     hotkey_enabled: true,
     hotkey: "Ctrl+Shift+F9",
     language: "system",
@@ -1170,6 +1172,18 @@
               />
               {messages.minimizeOnStart}
             </label>
+
+            {#if !linux}
+              <label class="checkbox">
+                <input
+                  type="checkbox"
+                  checked={settings.minimize_to_tray}
+                  onchange={(event) =>
+                    void changeSetting("minimize_to_tray", event.currentTarget.checked)}
+                />
+                {messages.minimizeToTray}
+              </label>
+            {/if}
 
             <label class="checkbox">
               <input

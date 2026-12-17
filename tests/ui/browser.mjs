@@ -327,6 +327,27 @@ await test("the input log is opt-in and describes what is saved", async () => {
   assert(!summary(), "Disabled log left in summary");
 }, { setup: () => { mock.settings.with_input_log = false; } });
 
+const trayCheckbox = () => [...document.querySelectorAll('.checkbox input[type="checkbox"]')]
+  .find((input) => input.labels[0].textContent.trim() === "Minimize to the system tray");
+
+await test("storing the minimized window in the tray is off by default and saved on change", async () => {
+  await click(gear());
+  const checkbox = trayCheckbox();
+  assert(checkbox && !checkbox.checked, "Tray option missing or on by default");
+  const labels = [...document.querySelectorAll(".checkbox")].map((label) => label.textContent.trim());
+  assert(labels.indexOf("Minimize to the system tray") === labels.indexOf("Minimize when recording starts") + 1,
+    "Tray option does not follow the minimize option");
+  await click(checkbox);
+  assert(mock.settings.minimize_to_tray === true, "Enabling the tray option was not saved");
+  await click(trayCheckbox());
+  assert(mock.settings.minimize_to_tray === false, "Disabling the tray option was not saved");
+});
+
+await test("Linux shows no tray option", async () => {
+  await click(gear());
+  assert(find(".checkbox") && !trayCheckbox(), "Tray option shown on Linux");
+}, { setup: () => { mock.platform = "Linux x86_64"; } });
+
 await test("ordinary settings save preserves control focus", async () => {
   await click(gear());
   const save = deferred();

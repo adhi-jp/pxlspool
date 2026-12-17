@@ -33,6 +33,9 @@ pub struct Settings {
     pub with_input_log: bool,
     #[serde(default = "default_true")]
     pub minimize_on_start: bool,
+    // Windows only. Linux has no tray to store the window in and ignores it.
+    #[serde(default)]
+    pub minimize_to_tray: bool,
     #[serde(default = "default_true")]
     pub hotkey_enabled: bool,
     #[serde(default = "default_hotkey")]
@@ -52,6 +55,7 @@ impl Default for Settings {
             with_cursor: default_true(),
             with_input_log: false,
             minimize_on_start: default_true(),
+            minimize_to_tray: false,
             hotkey_enabled: default_true(),
             hotkey: default_hotkey(),
             language: LanguagePreference::System,
@@ -282,6 +286,7 @@ mod tests {
             with_cursor: false,
             with_input_log: true,
             minimize_on_start: false,
+            minimize_to_tray: true,
             hotkey_enabled: false,
             hotkey: "Ctrl+Alt+R".to_string(),
             language: LanguagePreference::System,
@@ -332,6 +337,8 @@ mod tests {
         assert!(!defaults.with_input_log);
         assert!(!settings.with_input_log);
         assert_eq!(settings.minimize_on_start, defaults.minimize_on_start);
+        assert!(!defaults.minimize_to_tray);
+        assert!(!settings.minimize_to_tray);
         assert_eq!(settings.hotkey_enabled, defaults.hotkey_enabled);
         assert_eq!(settings.hotkey, defaults.hotkey);
         assert_eq!(settings.language, LanguagePreference::System);
@@ -357,6 +364,7 @@ mod tests {
                 with_cursor: false,
                 with_input_log: false,
                 minimize_on_start: false,
+                minimize_to_tray: false,
                 hotkey_enabled: false,
                 hotkey: HOTKEY.to_string(),
                 language: LanguagePreference::System,
@@ -377,6 +385,7 @@ mod tests {
             with_cursor: false,
             with_input_log: false,
             minimize_on_start: false,
+            minimize_to_tray: false,
             hotkey_enabled: false,
             hotkey: "Ctrl+Alt+R".to_string(),
             language: LanguagePreference::System,
@@ -445,6 +454,7 @@ mod tests {
                 with_cursor: false,
                 with_input_log: false,
                 minimize_on_start: false,
+                minimize_to_tray: false,
                 hotkey_enabled: false,
                 hotkey: hotkey.to_string(),
                 language: LanguagePreference::En,
@@ -484,6 +494,7 @@ mod tests {
             with_cursor: true,
             with_input_log: false,
             minimize_on_start: false,
+            minimize_to_tray: false,
             hotkey_enabled: false,
             hotkey: "Ctrl+Alt+R".to_string(),
             language: LanguagePreference::Ja,

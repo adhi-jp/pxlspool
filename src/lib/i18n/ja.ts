@@ -54,6 +54,7 @@ export const ja: Messages = {
   inputLogHint: "パスワードを含むすべてのキー入力を、動画と同じ場所のファイルに保存します。",
   inputLogSummary: "入力ログあり",
   minimizeOnStart: "録画開始時に最小化",
+  minimizeToTray: "最小化時にタスクトレイに格納",
   enableHotkey: (hotkey) => `ホットキーを有効にする (${hotkey})`,
   recordingHotkey: "録画の開始・停止ホットキー",
   preparingHotkey: "準備中…",
