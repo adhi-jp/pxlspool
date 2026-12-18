@@ -52,6 +52,7 @@
     with_input_log: boolean;
     with_cursor: boolean;
     minimize_on_start: boolean;
+    start_countdown: boolean;
     minimize_to_tray: boolean;
     hotkey_enabled: boolean;
     hotkey: string;
@@ -96,6 +97,7 @@
     with_input_log: false,
     with_cursor: true,
     minimize_on_start: true,
+    start_countdown: false,
     minimize_to_tray: false,
     hotkey_enabled: true,
     hotkey: "Ctrl+Shift+F9",
@@ -117,6 +119,8 @@
   let recording = $state(false);
   let busy = $state(false);
   let settingsDisabled = $derived(busy || recording || !settingsLoaded);
+  let countdown = $state(0);
+  let countdownTimer: ReturnType<typeof setInterval> | undefined;
   let elapsedSeconds = $state(0);
   let savedPath = $state("");
   let savedByHotkey = $state(false);
@@ -221,7 +225,9 @@
   // The elapsed time is not included. Errors are handled by role="alert".
   let announcement = $derived(
     [
-      recording ? messages.recording : savedPath ? `${savedPrefix} ${savedPath}` : "",
+      countdown ? messages.countingDown(countdown)
+        : recording ? messages.recording
+        : savedPath ? `${savedPrefix} ${savedPath}` : "",
       displayedWarning,
     ]
       .filter(Boolean)
@@ -378,9 +384,35 @@
     }
   }
 
+  function cancelCountdown() {
+    clearInterval(countdownTimer);
+    countdownTimer = undefined;
+    countdown = 0;
+  }
+
+  function beginCountdown() {
+    const deadline = performance.now() + 3000;
+    countdown = 3;
+    const timer = setInterval(() => {
+      if (timer !== countdownTimer) return;
+      const remaining = deadline - performance.now();
+      if (remaining > 0) {
+        countdown = Math.ceil(remaining / 1000);
+        return;
+      }
+      cancelCountdown();
+      void startRecording();
+    }, 100);
+    countdownTimer = timer;
+  }
+
   async function toggleRecording() {
-    if (recording) {
+    if (countdown) {
+      cancelCountdown();
+    } else if (recording) {
       await stopRecording();
+    } else if (settings.start_countdown) {
+      beginCountdown();
     } else {
       await startRecording();
     }
@@ -660,6 +692,7 @@
   }
 
   function stopTimers() {
+    cancelCountdown();
     stopElapsedTimer();
     if (statusTimer !== undefined) {
       clearInterval(statusTimer);
@@ -693,6 +726,7 @@
     lastStatusError = status.error;
     commandError = null;
     if (status.recording) {
+      if (countdown) cancelCountdown();
       if (!recording) {
         startElapsedTimer();
         errorMessage = "";
@@ -705,6 +739,7 @@
       if (recording) stopElapsedTimer();
       recording = false;
       const newSave = status.saved_path && status.saved_path !== savedPath;
+      if (countdown && (newSave || newError)) cancelCountdown();
       if (newSave) errorMessage = "";
       savedPath = status.saved_path ?? "";
       savedByHotkey = status.saved_by_hotkey;
@@ -731,6 +766,7 @@
   }
 
   async function openSettingsPage() {
+    cancelCountdown();
     page = "settings";
     await tick();
     settingsHeading?.focus();
@@ -899,6 +935,10 @@
   }
 </script>
 
+<svelte:window onkeydown={(event) => {
+  if (countdown && event.key === "Escape") cancelCountdown();
+}} />
+
 <div class="app" class:localizing={!languageReady}>
   <TitleBar
     {messages}
@@ -910,7 +950,7 @@
   <main class="content" bind:this={contentArea}>
     {#if page === "main"}
       <div class="main-view">
-        <fieldset class="target" disabled={busy || recording || selectingRegion}>
+        <fieldset class="target" disabled={busy || recording || selectingRegion || countdown > 0}>
           <legend class="target-label">{messages.recordingTarget}</legend>
           {#if !windowOnly}
             <div class="segmented">
@@ -1060,7 +1100,7 @@
                   type="button"
                   class="secondary"
                   bind:this={revealButton}
-                  disabled={busy || recording}
+                  disabled={busy || recording || countdown > 0}
                   onclick={revealSavedFile}
                 >
                   <Icon name="folderOpen" />
@@ -1288,6 +1328,17 @@
               />
               {messages.enableHotkey(hotkeyDisplay)}
             </label>
+
+            <label class="checkbox">
+              <input
+                id="start-countdown"
+                type="checkbox"
+                checked={settings.start_countdown}
+                onchange={(event) =>
+                  void changeSetting("start_countdown", event.currentTarget.checked)}
+              />
+              {messages.startCountdown}
+            </label>
           </div>
 
           <div class="field">
@@ -1342,7 +1393,9 @@
   {#if page === "main"}
     <div class="action-bar">
       <div class="action-details">
-        {#if recording && !busy}
+        {#if countdown}
+          <p class="recording">{messages.countingDown(countdown)}</p>
+        {:else if recording && !busy}
           <p class="recording">
             <span class="dot" aria-hidden="true"></span>
             {messages.recording}
@@ -1362,8 +1415,12 @@
         disabled={busy || selectingRegion || (!recording && !targetIsSelected())}
         onclick={toggleRecording}
       >
-        <Icon name={recording ? "stop" : "record"} />
-        {busy ? messages.processing : recording ? messages.stopRecording : messages.startRecording}
+        <Icon name={countdown ? "close" : recording ? "stop" : "record"} />
+        {busy ? messages.processing
+          : countdown ? messages.cancel
+          : recording ? messages.stopRecording
+          : settings.start_countdown ? messages.delayedStart
+          : messages.startRecording}
       </button>
     </div>
   {/if}

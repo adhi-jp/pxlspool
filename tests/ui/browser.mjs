@@ -178,6 +178,69 @@ const announced = () => announcer()?.textContent.trim();
 const squash = (text) => text.replace(/\s+/g, " ").trim();
 const savedFile = "C:\\Videos\\out.mp4";
 
+const countdownTimer = () => [...timers.values()].find((timer) => timer.delay === 100);
+
+await test("the optional countdown starts once after three seconds and never delays stop", async () => {
+  await click(gear());
+  assert(!find("#start-countdown").checked, "Countdown is on by default");
+  await click(find("#start-countdown"));
+  assert(mock.settings.start_countdown, "Countdown was not saved");
+  await click(gear());
+  const button = find(".record-button");
+  assert(button.textContent.includes("Start in 3s"), "Start button hides the delay");
+  let now = 0;
+  Object.defineProperty(performance, "now", { configurable: true, value: () => now });
+  try {
+    await click(button);
+    assert(announced() === "Starting in 3s" && find(".target").disabled, "Countdown did not lock the target");
+    const timer = countdownTimer();
+    for (const time of [1000, 2999]) {
+      now = time;
+      timer.callback();
+      await settle();
+      assert(!argsOf("start_recording").length, "Started too early");
+      assert(announced() === (time === 1000 ? "Starting in 2s" : "Starting in 1s"), "Incorrect remaining time");
+    }
+    now = 3000;
+    timer.callback();
+    timer.callback();
+    await settle();
+    assert(argsOf("start_recording").length === 1 && !countdownTimer(), "Countdown did not start exactly once");
+    mock.handlers.set("stop_recording", () => savedFile);
+    await click(button);
+    assert(mock.calls.includes("stop_recording") && !countdownTimer(), "Stop was delayed");
+  } finally {
+    delete performance.now;
+  }
+});
+
+for (const action of ["button", "Escape", "settings", "external start"]) {
+  await test(`countdown is cancelled by ${action}`, async () => {
+    const button = find(".record-button");
+    await click(button);
+    assert(button.textContent.includes("Cancel") && countdownTimer(), "Cancel unavailable");
+    if (action === "button") await click(button);
+    if (action === "Escape") window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    if (action === "settings") await click(gear());
+    if (action === "external start") {
+      mock.status = { ...idle, recording: true };
+      await poll();
+      assert(button.textContent.includes("Stop recording"), "External recording cannot be stopped");
+    }
+    await settle();
+    assert(!countdownTimer() && !argsOf("start_recording").length, "Pending start survived cancellation");
+  }, { setup: () => { mock.settings.start_countdown = true; } });
+}
+
+await test("Japanese countdown fits the minimum window and cleans up on unmount", () =>
+  atAppSize(320, 200, async (app) => {
+    const button = find(".record-button");
+    assert(button.textContent.includes("3秒後に録画開始") && button.scrollWidth <= button.clientWidth, "Delay label clipped");
+    await click(button);
+    assert(announced() === "録画開始まで 3 秒", "Countdown not localized");
+    visibleBox(button, app.getBoundingClientRect(), "Cancel countdown");
+  }), { setup: () => { mock.settings.language = "ja"; mock.settings.start_countdown = true; } });
+
 await test("a single persistent status announcer exists outside the main view and starts empty", async () => {
   assert(announcers().length === 1, `Expected one status region, found ${announcers().length}`);
   assert(!announcer().closest("main"), "Announcer lives inside the switched content");

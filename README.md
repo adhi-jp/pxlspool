@@ -50,6 +50,9 @@ capture native Wayland windows or desktops.
    - **Include cursor** / **Record system audio** (WASAPI loopback on Windows,
      a PulseAudio playback monitor on Linux)
    - **Log keyboard and mouse input** (off by default, see [Input log](#input-log))
+   - **3-second countdown on record button** (off by default) gives you time to
+     switch to the app you want to record. Click Cancel, press Esc in pxlspool,
+     or open Settings to cancel. The hotkey and CLI still start immediately.
    - **Minimize when recording starts** / **Enable hotkey**
    - **Minimize to the system tray** (Windows only, off by default): a minimized window
      leaves the taskbar and waits behind a pxlspool icon in the notification area.

@@ -1,7 +1,7 @@
 export const defaults = {
   language: "system",
   codec: "h264", preset: "standard", fps: 60, save_dir: "C:\\Videos",
-  with_audio: true, with_cursor: true, minimize_on_start: true, minimize_to_tray: false,
+  start_countdown: false, with_audio: true, with_cursor: true, minimize_on_start: true, minimize_to_tray: false,
   hotkey_enabled: true, hotkey: "Ctrl+Shift+F9",
 };
 export const idle = {

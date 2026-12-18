@@ -37,6 +37,9 @@ export const en = {
   regionSummary: ({ width, height, x, y }: RegionDimensions) =>
     `${width} × ${height} · Position ${x}, ${y}`,
   processing: "Processing…",
+  startCountdown: "3-second countdown on record button",
+  delayedStart: "Start in 3s",
+  countingDown: (seconds: number) => `Starting in ${seconds}s`,
   startRecording: "Start recording",
   stopRecording: "Stop recording",
   recording: "Recording",
