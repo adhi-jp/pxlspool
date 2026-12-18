@@ -16,6 +16,7 @@ mod tray;
 mod x11;
 
 use std::ffi::OsStr;
+use std::io::Write;
 
 use recording::RecordingState;
 use tauri::{Manager, RunEvent};
@@ -25,6 +26,33 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, ShowWindow, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
     SW_SHOWMINNOACTIVE,
 };
+
+const VERSION: &str = concat!("pxlspool ", env!("CARGO_PKG_VERSION"));
+const HELP: &str = concat!(
+    "pxlspool ",
+    env!("CARGO_PKG_VERSION"),
+    "\n",
+    "Run pxlspool without arguments to open the app.\n",
+    "  -h, --help   Show this help.\n",
+    "  --version    Show the version.\n",
+    "Scripts and agents control the app with pxlspool-cli. Run pxlspool-cli --help for commands."
+);
+
+fn startup_text<I, S>(args: I) -> Option<&'static str>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut text = None;
+    for arg in args {
+        match arg.as_ref().to_str() {
+            Some("--help" | "-h") => return Some(HELP),
+            Some("--version") => text = Some(VERSION),
+            _ => {}
+        }
+    }
+    text
+}
 
 // The argument pxlspool-cli adds when it launches the app.
 const BACKGROUND_ARG: &str = "--background";
@@ -352,6 +380,10 @@ fn claim_instance(background: bool, identifier: &str) -> Option<ipc::Listener> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if let Some(text) = startup_text(std::env::args_os().skip(1)) {
+        let _ = writeln!(std::io::stdout(), "{text}");
+        return;
+    }
     let background = launched_in_background(std::env::args_os());
     // Check before starting Tauri, so that a second launch does not duplicate recordings or settings.
     let context = tauri::generate_context!();
@@ -470,6 +502,20 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_help_and_version_print_text_instead_of_launching() {
+        assert_eq!(startup_text(["--help"]), Some(HELP));
+        assert_eq!(startup_text(["-h"]), Some(HELP));
+        assert_eq!(startup_text(["--version"]), Some(VERSION));
+        assert_eq!(startup_text(["--version", "--help"]), Some(HELP));
+        assert_eq!(startup_text(["-h", "--version"]), Some(HELP));
+        assert_eq!(startup_text(["--background", "--version"]), Some(VERSION));
+        assert_eq!(startup_text(["--background"]), None);
+        assert_eq!(startup_text(std::iter::empty::<&str>()), None);
+        assert_eq!(startup_text(["--unknown"]), None);
+        assert_eq!(startup_text(["--helpful", "--version=1"]), None);
+    }
 
     #[test]
     fn background_launch_is_detected_only_with_the_background_argument() {

@@ -300,6 +300,11 @@ pxlspool-cli --help
   the target or restarting pxlspool.
 - `--help` or no arguments: prints the usage to stderr and exits with code 2.
 
+The app itself (`pxlspool`) only answers `--help` (`-h`) and `--version`.
+Use `pxlspool-cli` for all other commands. On Windows, `pxlspool.exe` is a
+windowed program, so you only see its help and version text when you redirect
+stdout, for example through a pipe.
+
 ### Output and exit codes
 
 - A call whose arguments were parsed successfully writes exactly one JSON object
