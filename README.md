@@ -61,6 +61,8 @@ capture native Wayland windows or desktops.
      press new keys to change it, and "Reset to default" changes it back
 3. "Start recording" or the hotkey (**Ctrl+Shift+F9** by default; it can be changed in the settings)
    starts and stops recording.
+   During recording the summary shows the requested settings for that session,
+   including CLI overrides. When idle it shows the saved settings.
    After stopping, the saved path is shown, and "Open folder" opens the file manager.
    Linux shortcuts depend on X11 key delivery. When a Windows or native Wayland
    app has focus, use the GUI button or CLI because the shortcut may never reach X11.

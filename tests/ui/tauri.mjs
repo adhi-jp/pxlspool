@@ -5,7 +5,7 @@ export const defaults = {
   hotkey_enabled: true, hotkey: "Ctrl+Shift+F9",
 };
 export const idle = {
-  recording: false, saved_path: null, error: null, saved_by_hotkey: false,
+  recording: false, settings: null, saved_path: null, error: null, saved_by_hotkey: false,
   stopped_by_time_limit: false, warning: null,
 };
 // calls keeps command names; invocations also keeps each call's arguments.

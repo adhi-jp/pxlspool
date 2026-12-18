@@ -53,6 +53,7 @@ export const en = {
   noQualityLoss: "No quality loss",
   frameRate: "Frame rate",
   audioOn: "Audio on",
+  cursorOff: "Cursor off",
   audioOff: "Audio off",
   saveFolder: "Save folder",
   apply: "Apply",

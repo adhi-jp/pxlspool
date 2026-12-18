@@ -58,7 +58,12 @@
     language: LanguagePreference;
   };
 
+  type RecordingTargets = Pick<AppSettings,
+    "codec" | "fps" | "with_audio" | "with_cursor" | "with_input_log"
+  > & { video_bitrate_kbps: number | null };
+
   type RecordingStatus = {
+    settings: RecordingTargets | null;
     recording: boolean;
     saved_path: string | null;
     error: string | null;
@@ -223,21 +228,24 @@
       .join(" "),
   );
 
-  // Summarize only the applied settings, leaving out drafts.
-  let qualitySummary = $derived.by(() => {
-    if (settings.codec === "lossless") return messages.noQualityLoss;
-    if (customBitrate) return `${settings.video_bitrate_kbps} kbps`;
-    return messages.presetLabels[settings.preset];
+  // CLI overrides belong to the current session only.
+  let sessionSettings = $state.raw<RecordingTargets | null>(null);
+  let settingsSummary = $derived.by(() => {
+    const current = sessionSettings ?? settings;
+    const quality = current.codec === "lossless"
+      ? messages.noQualityLoss
+      : current.video_bitrate_kbps != null
+        ? `${current.video_bitrate_kbps} kbps`
+        : messages.presetLabels[settings.preset];
+    return [
+      messages.codecLabels[current.codec],
+      quality,
+      `${current.fps}fps`,
+      current.with_audio ? messages.audioOn : messages.audioOff,
+      ...(!current.with_cursor ? [messages.cursorOff] : []),
+      ...(current.with_input_log ? [messages.inputLogSummary] : []),
+    ].join(" · ");
   });
-  let settingsSummary = $derived(
-    [
-      messages.codecLabels[settings.codec],
-      qualitySummary,
-      `${settings.fps}fps`,
-      settings.with_audio ? messages.audioOn : messages.audioOff,
-      ...(settings.with_input_log ? [messages.inputLogSummary] : []),
-    ].join(" · "),
-  );
 
   // Only on WebView2 with base-select support (Chromium 135+), place inside <select>
   // a <button><selectedcontent>. Where it is unsupported, keep the traditional native select
@@ -447,6 +455,7 @@
       errorMessage = commandError;
     } finally {
       recording = false;
+      sessionSettings = null;
       // The backend also clears the warning when recording completes; match it so it does not change at the next poll.
       warningMessage = "";
       busy = false;
@@ -677,6 +686,7 @@
   }
 
   function applyRecordingStatus(status: RecordingStatus) {
+    sessionSettings = status.recording ? status.settings : null;
     const newError = status.error !== lastStatusError && status.error !== commandError
       ? status.error
       : null;
@@ -1339,7 +1349,7 @@
             <span class="elapsed">{formatElapsed(elapsedSeconds)}</span>
           </p>
         {/if}
-        {#if settingsLoaded}
+        {#if settingsLoaded || sessionSettings}
           <p class="summary">{settingsSummary}</p>
         {/if}
       </div>

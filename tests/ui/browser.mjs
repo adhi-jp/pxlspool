@@ -662,6 +662,20 @@ await test("refreshing after a window closes requires a new selection", async ()
   assert(argsOf("start_recording")[0].target.hwnd === 43, "Button and shortcut disagree");
 });
 
+await test("CLI overrides appear only during the recording", async () => {
+  const summary = () => find(".summary").textContent;
+  const original = summary();
+  mock.status = { ...idle, recording: true, settings: {
+    codec: "hevc", video_bitrate_kbps: 7100, fps: 30,
+    with_audio: false, with_cursor: false, with_input_log: true,
+  } };
+  await poll();
+  assert(summary() === "HEVC · 7100 kbps · 30fps · Audio off · Cursor off · Input log", summary());
+  mock.status = { ...idle };
+  await poll();
+  assert(summary() === original, "Overrides leaked into the next recording");
+});
+
 await test("an empty X11 window list cannot leave a desktop hotkey active", async () => {
   assert(same(hotkeyTarget(), { kind: "monitor", monitor_index: 1 }), "Missing monitor target");
   await click(modeRadio("window"));

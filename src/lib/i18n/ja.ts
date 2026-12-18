@@ -47,6 +47,7 @@ export const ja: Messages = {
   noQualityLoss: "画質劣化なし",
   frameRate: "フレームレート",
   audioOn: "音声あり",
+  cursorOff: "カーソルなし",
   audioOff: "音声なし",
   saveFolder: "保存先フォルダー",
   apply: "適用",
