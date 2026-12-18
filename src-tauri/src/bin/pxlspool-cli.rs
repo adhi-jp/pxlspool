@@ -67,6 +67,7 @@ const USAGE_START: &str = "
   start   Starts recording. --max-duration is required: the recording stops by
           itself after that many seconds. Options that are not given use the
           settings saved in the app; the saved settings are never changed.
+          On success, prints settings for this recording and any size warning.
 ";
 
 #[cfg(windows)]
@@ -79,11 +80,19 @@ const USAGE_DEFAULT_TARGET: &str = "          Without a target it records the pr
 const USAGE_OPTIONS: &str = "  stop    Stops recording, waits until the file is saved, and prints saved_path
           and stopped_by_time_limit.
   status  Prints recording, saved_path, error, saved_by_hotkey,
-          stopped_by_time_limit, and warning.
+          stopped_by_time_limit, warning, and settings for the current or last
+          recording. settings is null before the first recording and after
+          a start that failed before recording began.
   quit    Closes the running app and waits for it to exit. If a recording
           is still open, run stop first, then quit.
   list    Prints monitor indexes for --monitor, or window handles, titles, and
           process names for --window.
+
+The settings object gives the targets the app requested after overrides.
+It contains codec, fps, video_bitrate_kbps, with_audio, audio_bitrate_kbps,
+with_cursor, and with_input_log. Both bitrates are null for lossless.
+audio_bitrate_kbps is also null with audio off. These values neither measure
+the result nor confirm that the encoder accepted the targets.
 
 start targets:
   --monitor <INDEX>            A monitor index from `list monitors`.

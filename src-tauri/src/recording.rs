@@ -22,7 +22,10 @@ use crate::lossless::{
     self, KeptTemps, LosslessFlags, LosslessHandler, LosslessShared, LosslessTail, SavedOutput,
     UnmuxedAudio,
 };
-use crate::settings::{Codec, RecordingOverrides, Settings as AppSettings, SettingsState};
+use crate::settings::{
+    Codec, RecordingOverrides, RecordingTargets, Settings as AppSettings, SettingsState,
+    AAC_BITRATE_KBPS,
+};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
@@ -911,6 +914,7 @@ impl Drop for SystemAwake {
 #[derive(Clone, Default, Serialize)]
 pub struct RecordingStatus {
     recording: bool,
+    settings: Option<RecordingTargets>,
     saved_path: Option<String>,
     error: Option<String>,
     saved_by_hotkey: bool,
@@ -930,6 +934,7 @@ enum StopCause {
 #[derive(Default)]
 struct RecordingLifecycle {
     session: Option<ActiveSession>,
+    session_settings: Option<RecordingTargets>,
     status: RecordingStatus,
     // Incremented at each recording start. Matched so that a time-limit stop does not stop a later recording.
     session_serial: u64,
@@ -939,10 +944,37 @@ struct RecordingLifecycle {
 }
 
 impl RecordingLifecycle {
+    fn reset_for_start(&mut self, state: &RecordingState) -> Result<(), String> {
+        // Check this while the caller holds the lock, so that a start that waited for the lock behind the exit
+        // processing, or finalized an ended session meanwhile, does not begin recording after the finalization.
+        state.refuse_start_while_closing()?;
+        self.status = RecordingStatus::default();
+        self.session_settings = None;
+        Ok(())
+    }
+
+    fn mark_started(&mut self, settings: &AppSettings) -> RecordingTargets {
+        let targets = settings.recording_targets();
+        self.status.recording = true;
+        self.status.settings = Some(targets);
+        self.session_settings = Some(targets);
+        targets
+    }
+
+    fn record_start_error(&mut self, error: String) {
+        // Keep the failure in the status so the main window shows it. The held settings stay: a hotkey
+        // without a target can fail while an ended session still waits to be finalized.
+        self.status = RecordingStatus {
+            error: Some(error),
+            ..RecordingStatus::default()
+        };
+    }
+
     fn retain_completion(&mut self, result: &Result<String, String>, cause: StopCause) {
         self.completions.fetch_add(1, Ordering::SeqCst);
         self.status = RecordingStatus {
             recording: false,
+            settings: self.session_settings.take(),
             saved_path: result.as_ref().ok().cloned(),
             error: result.as_ref().err().cloned(),
             saved_by_hotkey: cause == StopCause::Hotkey,
@@ -1138,6 +1170,7 @@ pub fn start_recording(
         &mut state.lifecycle(),
         &app,
     )
+    .map(|_| ())
 }
 
 // If output is None, create the file in the save folder with an automatic name.
@@ -1148,17 +1181,15 @@ fn start_recording_internal(
     origin: StartOrigin,
     lifecycle: &mut RecordingLifecycle,
     app: &AppHandle,
-) -> Result<(), String> {
-    // Check this while the caller holds the lock, so that a start that waited for the lock behind the exit
-    // processing does not begin recording after the finalization.
-    app.state::<RecordingState>().refuse_start_while_closing()?;
+) -> Result<RecordingTargets, String> {
+    let state = app.state::<RecordingState>();
     if let Some(existing) = lifecycle.session.as_ref() {
+        // While closing, neither refuse as already recording nor finalize the ended session here.
+        state.refuse_start_while_closing()?;
         if !existing.capture.is_finished() {
             // Do not write to the status of the ongoing recording. Return the refusal only to the caller.
             return Err("Already recording".to_string());
         }
-    }
-    if lifecycle.session.is_some() {
         // Do not hide the failure of an ended recording behind a new recording. A start from the CLI
         // also does not restore the window that the ended recording minimized.
         let restore = match origin {
@@ -1166,10 +1197,8 @@ fn start_recording_internal(
             StartOrigin::Cli { .. } => WindowRestore::Skipped,
         };
         stop_recording_internal(lifecycle, app, StopCause::Manual, restore)?;
-        // If closing began while finalizing took time, do not start the new recording.
-        app.state::<RecordingState>().refuse_start_while_closing()?;
     }
-    lifecycle.status = RecordingStatus::default();
+    lifecycle.reset_for_start(&state)?;
     #[cfg(target_os = "linux")]
     let result = {
         let limit = match origin {
@@ -1263,7 +1292,7 @@ fn start_recording_internal(
         }
     })();
     if let Err(error) = result {
-        lifecycle.status.error = Some(error.clone());
+        lifecycle.record_start_error(error.clone());
         return Err(error);
     }
     lifecycle.session_serial += 1;
@@ -1285,8 +1314,7 @@ fn start_recording_internal(
             }
         };
     }
-    lifecycle.status.recording = true;
-    Ok(())
+    Ok(lifecycle.mark_started(settings))
 }
 
 #[cfg(windows)]
@@ -1726,7 +1754,7 @@ pub(crate) fn start_for_cli(
     max_duration_secs: u64,
     overrides: &RecordingOverrides,
     output: Option<&Path>,
-) -> Result<Option<String>, String> {
+) -> Result<(RecordingTargets, Option<String>), String> {
     let state = app.state::<RecordingState>();
     let settings = app
         .state::<SettingsState>()
@@ -1736,14 +1764,14 @@ pub(crate) fn start_for_cli(
         #[cfg(target_os = "linux")]
         max_duration_secs,
     };
-    let warning = {
+    let (targets, warning) = {
         let mut lifecycle = state.lifecycle();
         let start_target = target
             .clone()
             .map_or(StartTarget::PrimaryMonitor, StartTarget::Selected);
         // A successful CLI start must never leave an unbounded recording.
         let timer = prepare_time_limit(app, max_duration_secs)?;
-        start_recording_internal(
+        let targets = start_recording_internal(
             start_target,
             &settings,
             output,
@@ -1769,7 +1797,7 @@ pub(crate) fn start_for_cli(
         let dimensions = || Some(session.capture.dimensions);
         let warning = size_warning(&settings, dimensions, max_duration_secs);
         lifecycle.status.warning = warning.clone();
-        warning
+        (targets, warning)
     };
     // Window operations may wait for the main thread, so do them after the lock is released.
     if warning.is_some() {
@@ -1778,7 +1806,7 @@ pub(crate) fn start_for_cli(
         #[cfg(target_os = "linux")]
         request_attention(app);
     }
-    Ok(warning)
+    Ok((targets, warning))
 }
 
 fn wait_for_time_limit(
@@ -1857,8 +1885,7 @@ fn time_limit_stop_cause(capture_finished: bool) -> StopCause {
     }
 }
 
-// Default bitrate of AAC audio in windows-capture.
-const AAC_AUDIO_BITS_PER_SECOND: u128 = 192_000;
+const AAC_AUDIO_BITS_PER_SECOND: u128 = AAC_BITRATE_KBPS as u128 * 1000;
 // Lossless-format audio (equivalent to PCM at 48 kHz / 16 bit / 2 ch).
 const LOSSLESS_AUDIO_BYTES_PER_SECOND: u128 = 192_000;
 // Approximate bytes per pixel per frame in the lossless format (0.46), from about 57 MB/s measured at 1080p60.
@@ -1992,13 +2019,10 @@ pub fn toggle_from_hotkey(app: &AppHandle) -> Result<(), String> {
                 StartOrigin::Interactive,
                 &mut lifecycle,
                 app,
-            ),
+            )
+            .map(|_| ()),
             Err(error) => {
-                // As with a start failure, keep it in the status so the main window shows it.
-                lifecycle.status = RecordingStatus {
-                    error: Some(error.clone()),
-                    ..RecordingStatus::default()
-                };
+                lifecycle.record_start_error(error.clone());
                 Err(error)
             }
         }
@@ -2649,6 +2673,93 @@ pub(crate) mod tests {
         let awake = SystemAwake::new().expect("system-required request should be accepted");
         assert!(!awake.request.as_raw_handle().is_null());
         drop(awake);
+    }
+
+    fn assert_status_settings(lifecycle: &RecordingLifecycle, expected: Option<RecordingTargets>) {
+        let status = serde_json::to_value(&lifecycle.status).unwrap();
+        assert_eq!(status.get("settings"), Some(&serde_json::json!(expected)));
+    }
+
+    #[test]
+    fn settings_stay_with_each_recording_through_completion() {
+        let state = RecordingState::default();
+        let mut lifecycle = state.lifecycle();
+        let mut settings = AppSettings::default();
+        for (cause, result) in [
+            (StopCause::Manual, Ok("manual.mp4".to_string())),
+            (StopCause::Hotkey, Ok("hotkey.mp4".to_string())),
+            (StopCause::TimeLimit, Ok("limit.mp4".to_string())),
+            (StopCause::Manual, Err("Failed to finalize".to_string())),
+        ] {
+            lifecycle.reset_for_start(&state).unwrap();
+            let expected = settings.recording_targets();
+            assert_eq!(lifecycle.mark_started(&settings), expected);
+            assert!(lifecycle.status.recording);
+            assert_eq!(lifecycle.session_settings, Some(expected));
+            assert_status_settings(&lifecycle, Some(expected));
+
+            lifecycle.retain_completion(&result, cause);
+            assert!(!lifecycle.status.recording);
+            assert_eq!(lifecycle.status.saved_path.as_ref(), result.as_ref().ok());
+            assert_eq!(lifecycle.status.error.as_ref(), result.as_ref().err());
+            assert_eq!(lifecycle.session_settings, None);
+            assert_status_settings(&lifecycle, Some(expected));
+
+            settings.with_cursor = !settings.with_cursor;
+            assert_ne!(settings.recording_targets(), expected);
+            assert_status_settings(&lifecycle, Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_missing_hotkey_target_hides_settings_until_the_ended_session_is_finalized() {
+        let state = RecordingState::default();
+        let mut lifecycle = state.lifecycle();
+        lifecycle.reset_for_start(&state).unwrap();
+        let targets = lifecycle.mark_started(&AppSettings::default());
+        let error = HotkeyTarget::Cleared.start_target().err().unwrap();
+        lifecycle.record_start_error(error.clone());
+        assert_eq!(lifecycle.status.error, Some(error));
+        assert_status_settings(&lifecycle, None);
+        assert_eq!(lifecycle.session_settings, Some(targets));
+
+        let saved = Ok("ended.mp4".to_string());
+        lifecycle.retain_completion(&saved, StopCause::Manual);
+        assert_eq!(lifecycle.completed_result(), saved);
+        assert_status_settings(&lifecycle, Some(targets));
+        assert_eq!(lifecycle.session_settings, None);
+    }
+
+    #[test]
+    fn a_reset_refused_while_closing_clears_neither_the_status_nor_the_held_settings() {
+        let state = RecordingState::default();
+        let mut lifecycle = state.lifecycle();
+        lifecycle.reset_for_start(&state).unwrap();
+        let targets = lifecycle.mark_started(&AppSettings::default());
+        let before = serde_json::to_value(&lifecycle.status).unwrap();
+
+        state.begin_closing();
+        assert!(lifecycle.reset_for_start(&state).is_err());
+        assert_eq!(serde_json::to_value(&lifecycle.status).unwrap(), before);
+        assert_eq!(lifecycle.session_settings, Some(targets));
+    }
+
+    #[test]
+    fn settings_are_null_before_recording_and_after_a_failed_launch() {
+        let state = RecordingState::default();
+        let mut lifecycle = state.lifecycle();
+        assert_status_settings(&lifecycle, None);
+        lifecycle.reset_for_start(&state).unwrap();
+        let targets = lifecycle.mark_started(&AppSettings::default());
+        lifecycle.retain_completion(&Ok("first.mp4".to_string()), StopCause::Manual);
+        assert_status_settings(&lifecycle, Some(targets));
+
+        lifecycle.reset_for_start(&state).unwrap();
+        assert_status_settings(&lifecycle, None);
+        lifecycle.record_start_error("Failed to launch".to_string());
+        assert_eq!(lifecycle.status.error.as_deref(), Some("Failed to launch"));
+        assert_status_settings(&lifecycle, None);
+        assert_eq!(lifecycle.session_settings, None);
     }
 
     #[test]

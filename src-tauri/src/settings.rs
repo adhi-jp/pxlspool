@@ -15,6 +15,8 @@ pub use crate::ipc_protocol::{Codec, Preset, Quality};
 
 pub const HOTKEY: &str = "Ctrl+Shift+F9";
 pub(crate) const SETTINGS_FILE_NAME: &str = "settings.json";
+// Default bitrate of AAC audio in windows-capture and the value passed to FFmpeg.
+pub(crate) const AAC_BITRATE_KBPS: u32 = 192;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Settings {
@@ -80,6 +82,17 @@ pub struct RecordingOverrides {
     pub with_input_log: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct RecordingTargets {
+    codec: Codec,
+    fps: u32,
+    video_bitrate_kbps: Option<u32>,
+    with_audio: bool,
+    audio_bitrate_kbps: Option<u32>,
+    with_cursor: bool,
+    with_input_log: bool,
+}
+
 impl Settings {
     // Returns a copy with the overrides applied. The saved settings (settings.json) are not changed.
     pub fn with_overrides(&self, overrides: &RecordingOverrides) -> Result<Self, String> {
@@ -130,6 +143,19 @@ impl Settings {
         match self.video_bitrate_kbps {
             Some(kbps) => kbps * 1000,
             None => self.codec.bitrate(self.preset),
+        }
+    }
+
+    pub(crate) fn recording_targets(&self) -> RecordingTargets {
+        let lossy = self.codec != Codec::Lossless;
+        RecordingTargets {
+            codec: self.codec,
+            fps: self.fps,
+            video_bitrate_kbps: lossy.then(|| self.video_bitrate() / 1000),
+            with_audio: self.with_audio,
+            audio_bitrate_kbps: (lossy && self.with_audio).then_some(AAC_BITRATE_KBPS),
+            with_cursor: self.with_cursor,
+            with_input_log: self.with_input_log,
         }
     }
 }
@@ -612,6 +638,62 @@ mod tests {
             saved.with_overrides(&rejected),
             Err("The frame rate must be 30 or 60".to_string())
         );
+    }
+
+    #[test]
+    fn recording_targets_report_resolved_bitrates_and_capture_options() {
+        let saved = Settings {
+            codec: Codec::Hevc,
+            fps: 30,
+            preset: Preset::Low,
+            with_audio: false,
+            with_cursor: false,
+            with_input_log: true,
+            ..Settings::default()
+        };
+        let recording = saved
+            .with_overrides(&RecordingOverrides {
+                codec: Some(Codec::H264),
+                fps: Some(60),
+                preset: Some(Quality::VideoBitrate { video_bitrate_kbps: 4000 }),
+                with_audio: Some(true),
+                with_cursor: Some(true),
+                with_input_log: Some(false),
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(recording.recording_targets()).unwrap(),
+            serde_json::json!({
+                "codec": "h264", "fps": 60, "video_bitrate_kbps": 4000,
+                "with_audio": true, "audio_bitrate_kbps": 192,
+                "with_cursor": true, "with_input_log": false
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(saved.recording_targets()).unwrap(),
+            serde_json::json!({
+                "codec": "hevc", "fps": 30, "video_bitrate_kbps": 5000,
+                "with_audio": false, "audio_bitrate_kbps": null,
+                "with_cursor": false, "with_input_log": true
+            })
+        );
+        for with_audio in [true, false] {
+            let lossless = saved
+                .with_overrides(&RecordingOverrides {
+                    codec: Some(Codec::Lossless),
+                    with_audio: Some(with_audio),
+                    ..RecordingOverrides::default()
+                })
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(lossless.recording_targets()).unwrap(),
+                serde_json::json!({
+                    "codec": "lossless", "fps": 30, "video_bitrate_kbps": null,
+                    "with_audio": with_audio, "audio_bitrate_kbps": null,
+                    "with_cursor": false, "with_input_log": true
+                })
+            );
+        }
     }
 
     #[test]

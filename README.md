@@ -191,8 +191,12 @@ pxlspool-cli --help
   On XWayland, including WSLg, `list monitors` is empty and you must select a window.
   `--monitor` and `--window` cannot be given together.
   Use the values that `list` returns.
+  On success, `settings` gives the targets the app requested after applying
+  overrides. These values neither measure the result nor confirm that the
+  encoder accepted the targets. Both bitrates are `null` for lossless.
+  `audio_bitrate_kbps` is also `null` when audio is off.
   ```
-  {"ok":true}
+  {"ok":true,"settings":{"audio_bitrate_kbps":192,"codec":"h264","fps":60,"video_bitrate_kbps":15000,"with_audio":true,"with_cursor":true,"with_input_log":false}}
   ```
   - **Choosing a window by name**: `--window-title <TEXT>` matches any title that
     contains the text. `--window-title-exact <TEXT>` matches the whole title.
@@ -281,9 +285,13 @@ pxlspool-cli --help
   `error` are the result of the latest recording (`null` if none), `saved_by_hotkey` tells
   whether it was stopped with the hotkey, `stopped_by_time_limit` tells whether the latest recording
   stopped because `--max-duration` elapsed, and `warning` is the size warning described below
-  (`null` if none).
+  (`null` if none). `settings` keeps the same targets during and after the
+  recording, including recordings started from the GUI or hotkey. It is `null`
+  before the first recording and after a start that failed before recording
+  began. Otherwise it belongs to the recording whose `saved_path` or `error`
+  `status` shows.
   ```
-  {"ok":true,"recording":false,"saved_path":"C:\\...\\pxlspool_20261017_103000.mp4","error":null,"saved_by_hotkey":false,"stopped_by_time_limit":false,"warning":null}
+  {"error":null,"ok":true,"recording":false,"saved_by_hotkey":false,"saved_path":"C:\\...\\pxlspool_20261017_103000.mp4","settings":{"audio_bitrate_kbps":192,"codec":"h264","fps":60,"video_bitrate_kbps":15000,"with_audio":true,"with_cursor":true,"with_input_log":false},"stopped_by_time_limit":false,"warning":null}
   ```
 - `quit` closes the app and returns `{"ok":true}` once the app process has exited.
   If a recording is running or has ended but has yet to be finalized, the app

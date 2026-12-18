@@ -9,7 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 
 use crate::ipc_protocol::Request;
 use crate::recording;
-use crate::settings::RecordingOverrides;
+use crate::settings::{RecordingOverrides, RecordingTargets};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -185,17 +185,14 @@ fn handle_request(app: &AppHandle, request: Request) -> Result<Action, String> {
                 with_cursor,
                 with_input_log,
             };
-            let warning = recording::start_for_cli(
+            let (settings, warning) = recording::start_for_cli(
                 app,
                 target,
                 max_duration_secs,
                 &overrides,
                 output.as_deref(),
             )?;
-            Ok(match warning {
-                Some(warning) => json!({ "warning": warning }),
-                None => json!({}),
-            })
+            Ok(start_body(settings, warning))
         }
         Request::Stop => {
             let (saved_path, stopped_by_time_limit) = recording::stop_for_cli(app)?;
@@ -222,6 +219,14 @@ fn handle_request(app: &AppHandle, request: Request) -> Result<Action, String> {
         Request::Show => show_main_window(app).map(|()| json!({})),
     }
     .map(Action::Reply)
+}
+
+fn start_body(settings: RecordingTargets, warning: Option<String>) -> Value {
+    let mut body = json!({ "settings": settings });
+    if let Some(warning) = warning {
+        body["warning"] = Value::String(warning);
+    }
+    body
 }
 
 fn quit(state: &recording::RecordingState) -> Result<Action, String> {
@@ -542,6 +547,26 @@ mod tests {
                 assert_eq!(serde_json::from_slice::<Value>(&reply).unwrap(), expected);
             }
         });
+    }
+
+    #[test]
+    fn start_reply_includes_settings_and_only_includes_a_warning_when_present() {
+        let settings = crate::settings::Settings {
+            with_audio: false,
+            ..Default::default()
+        }
+        .recording_targets();
+        let body = start_body(settings, None);
+        assert_eq!(body, json!({ "settings": settings }));
+        assert_eq!(response_json(Ok(body)), json!({ "ok": true, "settings": settings }));
+
+        let warning = "The recording is expected to exceed 4 GB";
+        let body = start_body(settings, Some(warning.to_string()));
+        assert_eq!(body, json!({ "settings": settings, "warning": warning }));
+        assert_eq!(
+            response_json(Ok(body)),
+            json!({ "ok": true, "settings": settings, "warning": warning })
+        );
     }
 
     #[test]
