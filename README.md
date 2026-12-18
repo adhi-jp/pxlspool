@@ -179,7 +179,8 @@ call it by its full path.
 
 ```
 pxlspool-cli start --max-duration <SECONDS>
-                     [--monitor <N> | --window <HWND> | --process <NAME>
+                     [--monitor <N> [--region <X,Y,WIDTH,HEIGHT>]
+                      | --window <HWND> | --process <NAME>
                       | --window-title <TEXT> [--process <NAME>]
                       | --window-title-exact <TEXT> [--process <NAME>]]
                      [--codec h264|hevc|lossless]
@@ -200,6 +201,11 @@ pxlspool-cli --help
   On XWayland, including WSLg, `list monitors` is empty and you must select a window.
   `--monitor` and `--window` cannot be given together.
   Use the values that `list` returns.
+  Add `--region` to `--monitor` to crop one monitor without opening the picker.
+  Coordinates are physical pixels from its top-left corner. Width and height
+  must be even and at least 2. The entire rectangle must fit on the monitor.
+  For example, `pxlspool-cli start --max-duration 15 --monitor 1 --region 100,200,1280,720`
+  records a 1280 × 720 area starting at (100, 200) on monitor 1.
   On success, `settings` gives the targets the app requested after applying
   overrides. These values neither measure the result nor confirm that the
   encoder accepted the targets. Both bitrates are `null` for lossless.

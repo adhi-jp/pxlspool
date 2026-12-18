@@ -98,6 +98,9 @@ the result nor confirm that the encoder accepted the targets.
 
 start targets:
   --monitor <INDEX>            A monitor index from `list monitors`.
+  --region <X,Y,WIDTH,HEIGHT>  Crop --monitor in physical pixels from its
+                               top left. Width and height must be even and
+                               at least 2. Example: --monitor 1 --region 0,0,1280,720
   --window <HWND>              A window handle from `list windows`.
   --window-title <TEXT>        The title contains TEXT (any case).
   --window-title-exact <TEXT>  The whole title equals TEXT (any case).
@@ -263,6 +266,7 @@ fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<Invocation, UsageError> {
 fn parse_start(options: &[&str]) -> Result<Invocation, UsageError> {
     let mut max_duration_secs = None;
     let mut target = None;
+    let mut region = None;
     let mut filter = WindowFilter::default();
     let mut codec = None;
     let mut preset = None;
@@ -288,6 +292,10 @@ fn parse_start(options: &[&str]) -> Result<Invocation, UsageError> {
             "--monitor" => {
                 let monitor_index = number_value(&mut options, option, "monitors")?;
                 target = Some(CaptureTarget::Monitor { monitor_index });
+            }
+            "--region" => {
+                let value = option_value(&mut options, option)?;
+                set_once(&mut region, value, option)?;
             }
             "--window" => {
                 let hwnd = number_value(&mut options, option, "windows")?;
@@ -379,6 +387,12 @@ fn parse_start(options: &[&str]) -> Result<Invocation, UsageError> {
     let Some(max_duration_secs) = max_duration_secs else {
         return Err(invalid("start requires --max-duration <SECONDS>"));
     };
+    if let Some(value) = region {
+        let Some(CaptureTarget::Monitor { monitor_index }) = target else {
+            return Err(invalid("--region requires --monitor"));
+        };
+        target = Some(region_target(monitor_index, value)?);
+    }
     let match_window = filter.title.is_some() || filter.process.is_some();
     if match_window && target.is_some() {
         if matches!(filter.title, Some(TitleFilter::Exact(_))) {
@@ -419,6 +433,37 @@ fn parse_start(options: &[&str]) -> Result<Invocation, UsageError> {
         Invocation::StartMatchingWindow { start, filter }
     } else {
         Invocation::Send(start)
+    })
+}
+
+fn region_target(monitor_index: usize, value: &str) -> Result<CaptureTarget, UsageError> {
+    let mut fields = value.split(',');
+    let mut rect = [0_u32; 4];
+    let format_error = || invalid("--region requires X,Y,WIDTH,HEIGHT in whole pixels");
+    for field in &mut rect {
+        *field = fields
+            .next()
+            .and_then(|part| part.parse().ok())
+            .ok_or_else(format_error)?;
+    }
+    if fields.next().is_some() {
+        return Err(format_error());
+    }
+    let [x, y, width, height] = rect;
+    if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(invalid(
+            "--region width and height must be even and at least 2",
+        ));
+    }
+    if x.checked_add(width).is_none() || y.checked_add(height).is_none() {
+        return Err(invalid("--region extends beyond the coordinate range"));
+    }
+    Ok(CaptureTarget::Region {
+        monitor_index,
+        x,
+        y,
+        width,
+        height,
     })
 }
 
@@ -942,6 +987,58 @@ mod tests {
         ];
         for (args, expected) in cases {
             assert_eq!(parse_args(args), Ok(expected), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn region_uses_monitor_relative_pixels_in_either_option_order() {
+        for options in [
+            ["--region", "3,5,640,480", "--monitor", "2"],
+            ["--monitor", "2", "--region", "3,5,640,480"],
+        ] {
+            let mut args = vec!["start", "--max-duration", "10"];
+            args.extend(options);
+            let target = CaptureTarget::Region {
+                monitor_index: 2,
+                x: 3,
+                y: 5,
+                width: 640,
+                height: 480,
+            };
+            assert_eq!(
+                parse_args(&args),
+                Ok(Invocation::Send(start(Some(target), 10)))
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_regions_never_fall_back_to_a_full_monitor() {
+        for rect in [
+            "",
+            "1,2,4",
+            "0,0,2,2,2",
+            "-1,0,2,2",
+            "0,0,0,2",
+            "0,0,2,3",
+            "0,0,3,2",
+            "0,0,2,0",
+            "4294967295,0,2,2",
+            "0,4294967295,2,2",
+        ] {
+            assert!(
+                parse_start(&["--max-duration", "5", "--monitor", "1", "--region", rect]).is_err()
+            );
+        }
+        for extra in [
+            &[][..],
+            &["--window", "42"],
+            &["--monitor", "1", "--process", "app"],
+            &["--monitor", "1", "--region", "0,0,2,2"],
+        ] {
+            let mut args = vec!["--max-duration", "5", "--region", "0,0,2,2"];
+            args.extend_from_slice(extra);
+            assert!(parse_start(&args).is_err());
         }
     }
 
