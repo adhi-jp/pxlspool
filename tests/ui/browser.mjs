@@ -590,26 +590,26 @@ await test("switching display hides the selected region", async () => {
   assert(hotkeyTarget() === null, "Hotkey kept another display's region");
 }, { setup: twoMonitors });
 
-await test("window mode without a window restores the hotkey target cleared by region mode", async () => {
+await test("empty window mode keeps the shortcut cleared after region mode", async () => {
   const monitor = { kind: "monitor", monitor_index: 1 };
   assert(same(hotkeyTarget(), monitor), "Monitor mode did not send its target");
   await click(modeRadio("region"));
   assert(hotkeyTarget() === null, "Region mode kept a hotkey target");
   await click(modeRadio("window"));
-  assert(same(hotkeyTarget(), monitor), `Hotkey target not restored: ${JSON.stringify(hotkeyTarget())}`);
+  assert(hotkeyTarget() === null, "Window mode restored the previous monitor");
 }, { setup: () => mock.handlers.set("list_windows", () => []) });
 
-await test("leaving a selected region for an empty window list restores the monitor hotkey", async () => {
+await test("leaving a selected region for an empty window list clears the hotkey", async () => {
   await click(modeRadio("region"));
   mock.handlers.set("select_region", () => firstRegion);
   await click(regionButton());
   assert(same(hotkeyTarget(), { kind: "region", ...firstRegion }), "Region was not published");
   await click(modeRadio("window"));
   assert(find(".record-button").disabled, "Empty window list enabled recording");
-  assert(same(hotkeyTarget(), { kind: "monitor", monitor_index: 1 }), "Hidden region is still active");
+  assert(hotkeyTarget() === null, "A hidden target is still active");
 }, { setup: () => mock.handlers.set("list_windows", () => []) });
 
-await test("empty window mode after clearing a region restores the preceding monitor target", async () => {
+await test("empty window mode after clearing a region keeps the shortcut cleared", async () => {
   const monitor = { kind: "monitor", monitor_index: 1 };
   assert(same(hotkeyTarget(), monitor), "Initial monitor target missing");
   await click(modeRadio("region"));
@@ -624,21 +624,42 @@ await test("empty window mode after clearing a region restores the preceding mon
   const afterClear = argsOf("set_hotkey_target").length;
   await click(modeRadio("window"));
   assert(find(".record-button").disabled, "Window mode unexpectedly has a selected window");
-  assert(same(hotkeyTarget(), monitor), "Empty window mode did not restore the preceding monitor");
-  assert(argsOf("set_hotkey_target").slice(afterClear).every(({ target }) => same(target, monitor)), "A hidden region was restored as the hotkey target");
+  assert(hotkeyTarget() === null, "Empty window mode restored the preceding monitor");
+  assert(argsOf("set_hotkey_target").slice(afterClear).every(({ target }) => target === null), "A hidden region was restored as the hotkey target");
 }, { setup: () => {
   twoMonitors();
   mock.handlers.set("list_windows", () => []);
 } });
 
 await test("monitor mode without a monitor sends no hotkey target", async () => {
-  assert(!mock.calls.includes("set_hotkey_target"), "Monitor mode sent a hotkey target without a monitor");
+  assert(hotkeyTarget() === null, "Monitor mode left the primary monitor shortcut active");
   await click(modeRadio("region"));
   assert(regionButton().disabled, "Region selection enabled without a display");
   assert(hotkeyTarget() === null, "Region mode kept a hotkey target");
 }, {
   setup: () => mock.handlers.set("list_monitors", () => []),
   ready: () => find(".record-button")?.textContent.includes("Start recording"),
+});
+
+await test("refreshing after a window closes requires a new selection", async () => {
+  await click(modeRadio("window"));
+  assert(hotkeyTarget()?.hwnd === 42, "Initial window missing");
+  const refresh = find(".refresh");
+  mock.handlers.set("list_windows", () => []);
+  await click(refresh);
+  assert(hotkeyTarget() === null, "Empty list kept the previous shortcut");
+  mock.handlers.set("list_windows", () => [{ hwnd: 43, title: "Other" }]);
+  await click(refresh);
+  await click(refresh);
+  const picker = find("#window");
+  assert(picker.selectedOptions[0]?.textContent.trim() === "Select a window to record", "Missing selection prompt");
+  assert(hotkeyTarget() === null && find(".record-button").disabled, "Another window was selected silently");
+  picker.selectedIndex = 1;
+  picker.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  assert(hotkeyTarget()?.hwnd === 43 && !find(".record-button").disabled, "Cannot select the replacement");
+  await click(find(".record-button"));
+  assert(argsOf("start_recording")[0].target.hwnd === 43, "Button and shortcut disagree");
 });
 
 await test("an empty X11 window list cannot leave a desktop hotkey active", async () => {

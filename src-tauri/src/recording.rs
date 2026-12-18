@@ -80,32 +80,6 @@ enum StartTarget {
     PrimaryMonitor,
 }
 
-// The target that the hotkey records.
-#[derive(Clone, Default)]
-enum HotkeyTarget {
-    // Never set from the GUI: record the primary monitor, as before.
-    #[default]
-    Unset,
-    // The GUI explicitly cleared the target. Refuse to start.
-    Cleared,
-    Selected(CaptureTarget),
-}
-
-impl HotkeyTarget {
-    fn start_target(self) -> Result<StartTarget, String> {
-        match self {
-            Self::Unset => Ok(StartTarget::PrimaryMonitor),
-            #[cfg(windows)]
-            Self::Cleared => Err(
-                "No region is selected. Select a region before recording".to_string(),
-            ),
-            #[cfg(target_os = "linux")]
-            Self::Cleared => Err("Select a recording target before using the hotkey".to_string()),
-            Self::Selected(target) => Ok(StartTarget::Selected(target)),
-        }
-    }
-}
-
 // Recording region, in physical pixels with the top-left of the monitor as the origin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub(crate) struct CaptureRegion {
@@ -1004,7 +978,7 @@ impl RecordingLifecycle {
 
 pub struct RecordingState {
     lifecycle: Mutex<RecordingLifecycle>,
-    hotkey_target: Mutex<HotkeyTarget>,
+    hotkey_target: Mutex<Option<CaptureTarget>>,
     hotkey_busy: AtomicBool,
     // Number of times a recording result has been retained, shared with RecordingLifecycle.
     completions: Arc<AtomicU64>,
@@ -1066,11 +1040,14 @@ impl RecordingState {
         }
     }
 
-    fn hotkey_target(&self) -> HotkeyTarget {
+    // The global shortcut can fire before the GUI publishes its initial selection.
+    fn hotkey_start_target(&self) -> Result<StartTarget, String> {
         match self.hotkey_target.lock() {
             Ok(target) => target.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
+        .map(StartTarget::Selected)
+        .ok_or_else(|| "Select a recording target before using the hotkey".to_string())
     }
 
     fn set_hotkey_target(&self, target: Option<CaptureTarget>) {
@@ -1078,7 +1055,7 @@ impl RecordingState {
             Ok(target) => target,
             Err(poisoned) => poisoned.into_inner(),
         };
-        *stored = target.map_or(HotkeyTarget::Cleared, HotkeyTarget::Selected);
+        *stored = target;
     }
 }
 
@@ -1997,7 +1974,7 @@ pub fn toggle_from_hotkey(app: &AppHandle) -> Result<(), String> {
     }
     let _busy_guard = HotkeyBusyGuard(&state.hotkey_busy);
 
-    let target = state.hotkey_target().start_target();
+    let target = state.hotkey_start_target();
     let settings = app.state::<SettingsState>().get();
     let mut lifecycle = state.lifecycle();
     if lifecycle
@@ -2721,7 +2698,7 @@ pub(crate) mod tests {
         let mut lifecycle = state.lifecycle();
         lifecycle.reset_for_start(&state).unwrap();
         let targets = lifecycle.mark_started(&AppSettings::default());
-        let error = HotkeyTarget::Cleared.start_target().err().unwrap();
+        let error = state.hotkey_start_target().err().unwrap();
         lifecycle.record_start_error(error.clone());
         assert_eq!(lifecycle.status.error, Some(error));
         assert_status_settings(&lifecycle, None);
@@ -3778,35 +3755,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn hotkey_records_the_primary_monitor_until_the_gui_chooses_a_target() {
+    fn hotkey_requires_a_gui_target_at_startup_and_after_clearing() {
         let state = RecordingState::default();
-        assert!(matches!(
-            state.hotkey_target().start_target(),
-            Ok(StartTarget::PrimaryMonitor)
-        ));
+        assert!(state.hotkey_start_target().is_err());
 
         let window = CaptureTarget::Window { hwnd: 42 };
         state.set_hotkey_target(Some(window.clone()));
         assert!(matches!(
-            state.hotkey_target().start_target(),
+            state.hotkey_start_target(),
             Ok(StartTarget::Selected(target)) if target == window
         ));
 
         state.set_hotkey_target(None);
-        #[cfg(windows)]
         assert_eq!(
-            state.hotkey_target().start_target().err().as_deref(),
-            Some("No region is selected. Select a region before recording")
-        );
-        #[cfg(target_os = "linux")]
-        assert_eq!(
-            state.hotkey_target().start_target().err().as_deref(),
+            state.hotkey_start_target().err().as_deref(),
             Some("Select a recording target before using the hotkey")
         );
 
         state.set_hotkey_target(Some(window.clone()));
         assert!(matches!(
-            state.hotkey_target().start_target(),
+            state.hotkey_start_target(),
             Ok(StartTarget::Selected(target)) if target == window
         ));
     }

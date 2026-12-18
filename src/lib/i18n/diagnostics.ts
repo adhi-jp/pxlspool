@@ -10,7 +10,6 @@ const exactMessages = new Map([
   ["The selected X11 window is unavailable. Refresh the window list and select again", "選択した X11 ウィンドウを利用できません。一覧を更新して選び直してください。"],
   ["Not recording", "録画中ではありません。"],
   ["Cannot start recording because the app is closing", "アプリの終了処理中のため、録画を開始できません。"],
-  ["No region is selected. Select a region before recording", "録画範囲が選択されていません。録画前に範囲を選択してください。"],
   ["Select a recording target before using the hotkey", "ホットキーを使う前に録画対象を選択してください。"],
   ["The region width and height must be even numbers of 2 or more", "録画範囲の幅と高さは、2 以上の偶数にしてください。"],
   ["The selected region is outside the screen. Select the region again", "選択した範囲が画面の外にあります。範囲を選び直してください。"],

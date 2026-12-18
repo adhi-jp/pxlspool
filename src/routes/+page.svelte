@@ -73,7 +73,8 @@
   const linux = typeof navigator !== "undefined" && navigator.platform.startsWith("Linux");
   let windowOnly = $state(false);
   let selectedMonitorIndex = $state<number | undefined>(undefined);
-  let selectedWindowHwnd = $state<number | undefined>(undefined);
+  // null keeps a lost selection distinct from an initially empty list.
+  let selectedWindowHwnd = $state<number | null | undefined>(undefined);
   let selectedRegion = $state<Region | null>(null);
   let selectingRegion = $state(false);
   let regionButton = $state<HTMLButtonElement>();
@@ -253,9 +254,6 @@
   // already belong to a newer action, such as a failed region selection.
   let lastStatusError: string | null = null;
   let commandError: string | null = null;
-  // The previous monitor or window to restore when leaving region mode.
-  let lastNonRegionHotkeyTarget: CaptureTarget | undefined;
-  let wasRegionMode = false;
 
   onMount(() => {
     startStatusPolling();
@@ -269,15 +267,8 @@
 
   $effect(() => {
     if (!initialized) return;
-    const target = selectedTarget();
-    const inRegionMode = captureMode === "region";
-    const fallback = wasRegionMode ? lastNonRegionHotkeyTarget ?? null : undefined;
-    wasRegionMode = inRegionMode;
-    if (target && target.kind !== "region") lastNonRegionHotkeyTarget = target;
-    // On Linux a missing window must never leave a desktop recording shortcut active.
-    const next = target ?? (inRegionMode || linux ? null : fallback);
-    if (next === undefined) return;
-    void invoke("set_hotkey_target", { target: next }).catch((error) => {
+    // Never start on a hidden target when the record button has no selection.
+    void invoke("set_hotkey_target", { target: selectedTarget() ?? null }).catch((error) => {
       errorMessage = formatError(error);
     });
   });
@@ -481,8 +472,10 @@
   async function loadWindows() {
     const nextWindows = await invoke<WindowInfo[]>("list_windows");
     windows = nextWindows;
-    if (!windows.some((win) => win.hwnd === selectedWindowHwnd)) {
+    if (selectedWindowHwnd === undefined) {
       selectedWindowHwnd = windows[0]?.hwnd;
+    } else if (!windows.some((win) => win.hwnd === selectedWindowHwnd)) {
+      selectedWindowHwnd = null;
     }
   }
 
@@ -515,7 +508,7 @@
     if (captureMode === "region") {
       return currentRegion ? { kind: "region", ...currentRegion } : undefined;
     }
-    return selectedWindowHwnd === undefined
+    return selectedWindowHwnd == null
       ? undefined
       : { kind: "window", hwnd: selectedWindowHwnd };
   }
@@ -1015,8 +1008,11 @@
                     </button>
                   {/if}
                   {#if windows.length === 0}
-                    <option value={undefined}>{messages.noWindows}</option>
+                    <option value={selectedWindowHwnd}>{messages.noWindows}</option>
                   {:else}
+                    {#if selectedWindowHwnd === null}
+                      <option value={null} disabled>{messages.selectTarget.window}</option>
+                    {/if}
                     {#each windows as win (win.hwnd)}
                       <option value={win.hwnd}>{win.title}</option>
                     {/each}

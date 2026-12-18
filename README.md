@@ -25,6 +25,8 @@ capture native Wayland windows or desktops.
    If an app is missing, open a visible window with a title and press
    "Refresh window list". For a GTK app that starts on Wayland, try
    launching the target with `GDK_BACKEND=x11`, then refresh the list.
+   If the selected window disappears from the refreshed list, choose another
+   window. Neither the button nor the hotkey starts without a selected target.
    - **Region**: choose a monitor and press "Select region", and the screen of that monitor
      dims. Drag to draw a region, drag inside it to move it, and use the corner and edge
      handles to resize it (arrow keys move it by 1px, with Shift by 10px, and
