@@ -85,14 +85,16 @@ const USAGE_OPTIONS: &str = "  stop    Stops recording, waits until the file is 
           process names for --window.
 
 start targets:
-  --monitor <INDEX>       A monitor index from `list monitors`.
-  --window <HWND>         A window handle from `list windows`.
-  --window-title <TEXT>   The one window whose title contains TEXT (any case).
-  --process <NAME>        The one window of process NAME (any case; .exe is
-                          optional). --window-title and --process can be
-                          combined, but not with --monitor or --window. When no
-                          window or more than one window matches, start fails
-                          and prints the candidates (hwnd, title, process).
+  --monitor <INDEX>            A monitor index from `list monitors`.
+  --window <HWND>              A window handle from `list windows`.
+  --window-title <TEXT>        The title contains TEXT (any case).
+  --window-title-exact <TEXT>  The whole title equals TEXT (any case).
+  --process <NAME>             The process name is NAME (any case, optional .exe).
+
+  Use at most one title filter. Either can be combined with --process.
+  These filters cannot be combined with --monitor or --window. If no window
+  or more than one window matches, start fails and prints the candidates
+  (hwnd, title, process).
 
 start options (for this recording only):
   --codec h264|hevc|lossless
@@ -144,17 +146,26 @@ enum Invocation {
     StartMatchingWindow { start: Request, filter: WindowFilter },
 }
 
-// The --window-title and --process filter. When both are given, the window must match both.
+#[derive(Debug, PartialEq, Eq)]
+enum TitleFilter {
+    Contains(String),
+    Exact(String),
+}
+
+// When a title and a process are given, the window must match both.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct WindowFilter {
-    title: Option<String>,
+    title: Option<TitleFilter>,
     process: Option<String>,
 }
 
 impl WindowFilter {
     fn matches(&self, window: &WindowCandidate) -> bool {
         let title_matches = match &self.title {
-            Some(title) => window.title.to_lowercase().contains(&title.to_lowercase()),
+            Some(TitleFilter::Contains(title)) => {
+                window.title.to_lowercase().contains(&title.to_lowercase())
+            }
+            Some(TitleFilter::Exact(title)) => window.title.to_lowercase() == title.to_lowercase(),
             None => true,
         };
         // A window whose process name could not be obtained (null) does not match --process.
@@ -200,7 +211,9 @@ fn main() {
     };
     let result = match invocation {
         Invocation::Send(request) => send_request(&request),
-        Invocation::StartMatchingWindow { start, filter } => start_matching_window(start, &filter),
+        Invocation::StartMatchingWindow { start, filter } => {
+            start_matching_window(start, &filter, send_request)
+        }
     };
     let response = result.unwrap_or_else(|error| json!({ "ok": false, "error": error }));
     println!("{}", ascii_json(&response));
@@ -257,8 +270,18 @@ fn parse_start(options: &[&str]) -> Result<Invocation, UsageError> {
                 let hwnd = number_value(&mut options, option, "windows")?;
                 target = Some(CaptureTarget::Window { hwnd });
             }
-            "--window-title" => {
-                let title = option_value(&mut options, option)?.to_string();
+            "--window-title" | "--window-title-exact" => {
+                let text = option_value(&mut options, option)?.to_string();
+                let title = match (option, &filter.title) {
+                    ("--window-title", Some(TitleFilter::Exact(_)))
+                    | ("--window-title-exact", Some(TitleFilter::Contains(_))) => {
+                        return Err(invalid(
+                            "give only one of --window-title or --window-title-exact",
+                        ));
+                    }
+                    ("--window-title", _) => TitleFilter::Contains(text),
+                    _ => TitleFilter::Exact(text),
+                };
                 set_once(&mut filter.title, title, option)?;
             }
             "--process" => {
@@ -314,6 +337,11 @@ fn parse_start(options: &[&str]) -> Result<Invocation, UsageError> {
     };
     let match_window = filter.title.is_some() || filter.process.is_some();
     if match_window && target.is_some() {
+        if matches!(filter.title, Some(TitleFilter::Exact(_))) {
+            return Err(invalid(
+                "--window-title-exact cannot be combined with --monitor or --window",
+            ));
+        }
         return Err(invalid(
             "--window-title and --process cannot be combined with --monitor or --window",
         ));
@@ -404,15 +432,20 @@ fn select_window(windows: &[WindowCandidate], filter: &WindowFilter) -> Result<u
         })),
         _ => Err(json!({
             "ok": false,
-            "error": "More than one window matches the filter. Specify the hwnd with --window",
+            "error": "More than one window matches the filter, so narrow it with \
+                      --window-title-exact or --process, or pass the hwnd with --window",
             "candidates": matched,
         })),
     }
 }
 
 // Send the list and start requests over separate connections (one request per connection).
-fn start_matching_window(mut start: Request, filter: &WindowFilter) -> Result<Value, String> {
-    let listed = send_request(&Request::ListWindows)?;
+fn start_matching_window(
+    mut start: Request,
+    filter: &WindowFilter,
+    mut send: impl FnMut(&Request) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let listed = send(&Request::ListWindows)?;
     if exit_code(&listed) != 0 {
         return Ok(listed);
     }
@@ -426,7 +459,7 @@ fn start_matching_window(mut start: Request, filter: &WindowFilter) -> Result<Va
     if let Request::Start { target, .. } = &mut start {
         *target = Some(CaptureTarget::Window { hwnd });
     }
-    send_request(&start)
+    send(&start)
 }
 
 fn option_value<'a>(
@@ -994,7 +1027,7 @@ mod tests {
                 Invocation::StartMatchingWindow {
                     start: start(None, 5),
                     filter: WindowFilter {
-                        title: Some("pxlspool-cli-test".to_string()),
+                        title: Some(TitleFilter::Contains("pxlspool-cli-test".to_string())),
                         process: None,
                     },
                 },
@@ -1012,7 +1045,7 @@ mod tests {
                 Invocation::StartMatchingWindow {
                     start: start(None, 5),
                     filter: WindowFilter {
-                        title: Some("cli-test".to_string()),
+                        title: Some(TitleFilter::Contains("cli-test".to_string())),
                         process: Some("powershell".to_string()),
                     },
                 },
@@ -1104,9 +1137,120 @@ mod tests {
 
     fn filter(title: Option<&str>, process: Option<&str>) -> WindowFilter {
         WindowFilter {
-            title: title.map(str::to_string),
+            title: title.map(|text| TitleFilter::Contains(text.to_string())),
             process: process.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn an_exact_title_alone_sends_the_matching_window_handle_to_start() {
+        let args = [
+            "start",
+            "--max-duration",
+            "5",
+            "--window-title-exact",
+            "Valheim",
+        ];
+        let Invocation::StartMatchingWindow {
+            start: request,
+            filter,
+        } = parse_args(&args).unwrap()
+        else {
+            panic!("expected window selection");
+        };
+        let windows = [
+            window(1, "BepInEx 5.4.23.5 - Valheim", Some("valheim.exe")),
+            window(2, "Valheim", Some("valheim.exe")),
+        ];
+        let mut sent_start = false;
+        let response = start_matching_window(request, &filter, |request| {
+            if request == &Request::ListWindows {
+                return Ok(json!({ "ok": true, "windows": windows }));
+            }
+            assert_eq!(request, &start(Some(CaptureTarget::Window { hwnd: 2 }), 5));
+            sent_start = true;
+            Ok(json!({ "ok": true }))
+        });
+        assert_eq!(response, Ok(json!({ "ok": true })));
+        assert!(sent_start);
+    }
+
+    #[test]
+    fn exact_title_and_process_must_both_match_ignoring_case() {
+        let args = [
+            "start",
+            "--max-duration",
+            "5",
+            "--process",
+            "valheim",
+            "--window-title-exact",
+            "VALHEIM",
+        ];
+        let Invocation::StartMatchingWindow { filter, .. } = parse_args(&args).unwrap() else {
+            panic!("expected window selection");
+        };
+        let windows = [
+            window(1, "Valheim", Some("other.exe")),
+            window(2, "Valheim", Some("valheim.exe")),
+            window(3, "Valheim console", Some("valheim.exe")),
+        ];
+        assert_eq!(select_window(&windows, &filter), Ok(2));
+    }
+
+    #[test]
+    fn exact_title_rejects_conflicting_targets_in_either_order_and_repeated_use() {
+        let exact = "--window-title-exact";
+        let target_error = "--window-title-exact cannot be combined with --monitor or --window";
+        for (option, value, error) in [
+            (
+                "--window-title",
+                "x",
+                "give only one of --window-title or --window-title-exact",
+            ),
+            ("--monitor", "1", target_error),
+            ("--window", "42", target_error),
+        ] {
+            for args in [
+                ["start", "--max-duration", "5", exact, "x", option, value],
+                ["start", "--max-duration", "5", option, value, exact, "x"],
+            ] {
+                assert_eq!(parse_args(&args), Err(invalid(error)), "{args:?}");
+            }
+        }
+        assert_eq!(
+            parse_args(&["start", "--max-duration", "5", exact, "x", exact, "y"]),
+            Err(invalid("--window-title-exact is given more than once"))
+        );
+    }
+
+    #[test]
+    fn exact_title_failures_list_all_windows_or_only_the_matching_windows() {
+        let windows = [
+            window(1, "Valheim", Some("valheim.exe")),
+            window(2, "Valheim console", Some("valheim.exe")),
+            window(3, "VALHEIM", Some("other.exe")),
+        ];
+        let filter = WindowFilter {
+            title: Some(TitleFilter::Exact("Valheim".to_string())),
+            process: None,
+        };
+        assert_eq!(
+            select_window(&windows[1..2], &filter),
+            Err(json!({
+                "ok": false,
+                "error": "No window matches the filter",
+                "candidates": [windows[1]],
+            }))
+        );
+        assert_eq!(
+            select_window(&windows, &filter),
+            Err(json!({
+                "ok": false,
+                "error": "More than one window matches the filter, so narrow it with \
+                          --window-title-exact or --process, or pass the hwnd with --window",
+                "candidates": [windows[0], windows[2]],
+            }))
+        );
     }
 
     #[test]
@@ -1172,7 +1316,8 @@ mod tests {
             select_window(&windows, &filter(Some("CLI-TEST"), None)),
             Err(json!({
                 "ok": false,
-                "error": "More than one window matches the filter. Specify the hwnd with --window",
+                "error": "More than one window matches the filter, so narrow it with \
+                          --window-title-exact or --process, or pass the hwnd with --window",
                 "candidates": [
                     { "hwnd": 1, "title": "pxlspool-cli-test A", "process": "powershell.exe" },
                     { "hwnd": 3, "title": "pxlspool-cli-test B", "process": null },

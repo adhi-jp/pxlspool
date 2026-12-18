@@ -170,7 +170,9 @@ call it by its full path.
 
 ```
 pxlspool-cli start --max-duration <SECONDS>
-                     [--monitor <N> | --window <HWND> | --window-title <TEXT> [--process <NAME>] | --process <NAME>]
+                     [--monitor <N> | --window <HWND> | --process <NAME>
+                      | --window-title <TEXT> [--process <NAME>]
+                      | --window-title-exact <TEXT> [--process <NAME>]]
                      [--codec h264|hevc|lossless] [--preset low|standard|high]
                      [--fps 30|60] [--audio on|off] [--cursor on|off]
                      [--input-log on|off] [--output <FILE>]
@@ -191,12 +193,13 @@ pxlspool-cli --help
   ```
   {"ok":true}
   ```
-  - **Choosing a window by name**: `--window-title <TEXT>` selects the window whose title
-    contains that text (case-insensitive), and `--process <NAME>`
-    selects the window whose executable name matches (case-insensitive;
-    the match is exact, but `.exe` can be omitted). When both are given, only windows that match
-    both are targets. They cannot be combined with `--monitor` / `--window`
-    (exit code 2). When there are zero or several matches, recording does not
+  - **Choosing a window by name**: `--window-title <TEXT>` matches any title that
+    contains the text. `--window-title-exact <TEXT>` matches the whole title.
+    Both ignore case. `--process <NAME>` matches the executable name exactly,
+    ignoring case, and `.exe` can be omitted. You can combine either title filter
+    with `--process` to select a window that matches both. Using both title filters
+    together or combining any of these filters with `--monitor` or `--window` is a
+    usage error (exit code 2). When there are zero or several matches, recording does not
     start, and `ok:false` and `candidates` are returned (see below).
     A window whose process cannot be opened (such as an app running as administrator)
     has `process` set to `null` and does not match `--process`. Select such
@@ -303,9 +306,11 @@ pxlspool-cli --help
   to stdout. Non-ASCII characters are escaped as `\uXXXX`, so in any shell
   code page the output is not garbled and can be read directly with `jq` or `ConvertFrom-Json`.
 - Success is `{"ok":true,...}`, and failure is `{"ok":false,"error":"<message>"}`.
-- A failure because `--window-title` / `--process` matched zero or several windows includes
-  `candidates` (an array of `{"hwnd","title","process"}`). With zero matches it holds
-  all windows, and with several matches only the matching windows. Recording does not start.
+- If title or process filters match zero or several windows, recording does not start.
+  The failure response includes `candidates` (an array of `{"hwnd","title","process"}`).
+  With zero matches it holds all windows, and with several matches only the matching windows.
+  If several windows match, narrow the filter with `--window-title-exact` or `--process`,
+  or pass the hwnd from `candidates` with `--window`.
   ```
   {"ok":false,"error":"<message>","candidates":[{"hwnd":1234567,"title":"...","process":"notepad.exe"}]}
   ```
