@@ -15,7 +15,7 @@ window.clearInterval = (id) => timers.delete(id);
 const settle = async () => { await tick(); await new Promise((r) => setTimeout(r, 0)); await tick(); };
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
 const find = (selector) => document.querySelector(selector);
-const gear = () => find('button[aria-label="Settings"]');
+const gear = (language = "en") => find(language === "ja" ? 'button[aria-label="設定"]' : 'button[aria-label="Settings"]');
 const click = async (element) => { assert(element, "Missing control"); element.focus(); element.click(); await settle(); };
 const deferred = () => {
   let resolve, reject;
@@ -376,14 +376,17 @@ await test("a settings load failure leaves the page visible in the system langua
   mock.handlers.set("get_settings", () => Promise.reject("read failed"));
 } });
 
-async function changeLanguage(value) {
-  const control = find("#language");
-  assert(control, "Language selector missing");
+async function changeSelect(selector, value) {
+  const control = find(selector);
+  assert(control && !control.matches(":disabled"), `${selector} unavailable`);
   control.focus();
   control.value = value;
+  assert(control.value === value, `${selector} has no ${value} option`);
   control.dispatchEvent(new Event("change", { bubbles: true }));
   await settle();
 }
+
+const changeLanguage = (value) => changeSelect("#language", value);
 
 await test("language follows Windows until overridden and persists across remounts", async () => {
   const japaneseGear = () => find('button[aria-label="設定"]');
@@ -784,6 +787,235 @@ const belowCaption = (app) => {
   const caption = visibleBox(find(".titlebar"), bounds, "Window caption");
   return { left, right, top: caption.bottom, bottom };
 };
+
+const bitrateText = {
+  en: {
+    custom: "Custom", label: "Video bitrate (kbps)", apply: "Apply", lossless: "No quality loss",
+    range: "Enter a whole number from 500 to 200000.",
+    refusal: "The video bitrate must be from 500 to 200000 kbps",
+  },
+  ja: {
+    custom: "カスタム", label: "映像ビットレート (kbps)", apply: "適用", lossless: "画質劣化なし",
+    range: "500～200000 の整数を入力してください。",
+    refusal: "映像ビットレートは 500～200000 kbps にしてください。",
+  },
+};
+const bitrate = () => find("#video-bitrate");
+const bitrateApply = () => bitrate().form.querySelector("button");
+const updates = () => argsOf("update_settings");
+
+async function oneSettingsSave(action) {
+  const before = updates().length;
+  await action();
+  const sent = updates().slice(before);
+  assert(sent.length === 1, `Expected one settings save, got ${sent.length}`);
+  return sent[0].settings;
+}
+
+async function editBitrate(value) {
+  const input = bitrate();
+  input.focus();
+  input.value = value;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+}
+
+async function submitBitrate() {
+  bitrate().form.requestSubmit();
+  await settle();
+}
+
+function checkBitrateError(expected) {
+  const input = bitrate();
+  const error = find("#video-bitrate-error");
+  assert(input.getAttribute("aria-invalid") === String(!!expected), "Wrong bitrate validity");
+  if (expected) {
+    assert(error?.getClientRects().length && error.textContent.trim() === expected, "Bitrate error missing or wrong");
+    assert(input.getAttribute("aria-describedby") === error.id, "Bitrate error is not linked to the field");
+  } else {
+    assert(!error && !input.hasAttribute("aria-describedby"), "Unexpected bitrate error or description");
+  }
+}
+
+async function checkBitratePresets(language) {
+  await click(gear(language));
+  const select = find("#preset");
+  assert(select.value === "standard" && !bitrate(), "Unexpected initial quality");
+  for (const [codec, low, standard, high] of [["h264", 8000, 15000, 30000], ["hevc", 5000, 10000, 20000]]) {
+    if (find("#codec").value !== codec) await changeSelect("#codec", codec);
+    for (const [preset, kbps] of [["low", low], ["standard", standard], ["high", high]]) {
+      if (select.value !== preset) await changeSelect("#preset", preset);
+      const custom = await oneSettingsSave(() => changeSelect("#preset", "custom"));
+      assert(custom.codec === codec && custom.preset === preset && custom.video_bitrate_kbps === kbps,
+        `Wrong Custom save for ${codec} ${preset}`);
+      assert(select.value === "custom" && select.selectedOptions[0].textContent.trim() === bitrateText[language].custom,
+        "Custom choice missing or not localized");
+      assert(bitrate()?.value === String(kbps), `Wrong prefill for ${codec} ${preset}`);
+      const named = await oneSettingsSave(() => changeSelect("#preset", preset));
+      assert(named.preset === preset && !("video_bitrate_kbps" in named), `${preset} kept a custom bitrate`);
+      assert(select.value === preset && !bitrate(), `${preset} left the field visible`);
+    }
+  }
+}
+
+async function checkBitrateCommit(language, via) {
+  await click(gear(language));
+  const input = bitrate();
+  const text = bitrateText[language];
+  assert(find("#preset").value === "custom" && input?.value === "12000", "Saved custom bitrate missing");
+  assert(input.type === "number" && input.inputMode === "numeric" && input.min === "500" &&
+    input.max === "200000" && input.step === "1" && input.form.noValidate, "Wrong bitrate input constraints");
+  assert(input.labels[0].textContent.trim() === text.label, "Wrong bitrate label");
+  assert(bitrateApply().type === "submit" && bitrateApply().textContent.trim() === text.apply, "Wrong Apply button");
+  await editBitrate("30000");
+  input.blur();
+  await settle();
+  assert(!updates().length, "Editing or leaving the bitrate applied the draft");
+  const other = await oneSettingsSave(() => changeSelect("#codec", "hevc"));
+  assert(other.video_bitrate_kbps === 12000 && input.value === "30000", "Changing codec lost or sent the draft");
+  input.focus();
+  const commit = via === "form submission" ? submitBitrate : () => click(bitrateApply());
+  const sent = await oneSettingsSave(commit);
+  assert(sent.video_bitrate_kbps === 30000 && input.value === "30000", "Commit did not apply 30000 kbps");
+  checkBitrateError();
+  await commit();
+  assert(updates().length === 2, "Unchanged bitrate was saved again");
+}
+
+async function checkBitrateValidation(language) {
+  await click(gear(language));
+  const { range } = bitrateText[language];
+  for (const value of ["", "499", "200001", "12.5"]) {
+    const before = updates().length;
+    await editBitrate(value);
+    checkBitrateError();
+    await click(bitrateApply());
+    assert(updates().length === before, `Invalid bitrate sent: ${value}`);
+    assert(bitrate().value === value && document.activeElement === bitrate(), "Invalid entry or focus lost");
+    checkBitrateError(range);
+    if (value === "499") {
+      const sent = await oneSettingsSave(() => changeSelect("#fps", "30"));
+      assert(sent.video_bitrate_kbps === 12000 && bitrate().value === value, "Frame rate change lost or sent the invalid entry");
+      checkBitrateError(range);
+    }
+    await editBitrate("12000");
+    checkBitrateError();
+  }
+  await submitBitrate();
+  assert(updates().length === 1, "Correcting the entry to the saved value caused a save");
+}
+
+async function checkBitrateRefusals(language) {
+  await click(gear(language));
+  const refuse = async (action) => {
+    mock.handlers.set("update_settings", () => Promise.reject(bitrateText.en.refusal));
+    await oneSettingsSave(action);
+    assert(find('.settings-page > [role="alert"]')?.textContent === bitrateText[language].refusal,
+      "Missing or untranslated bitrate refusal");
+    mock.handlers.delete("update_settings");
+  };
+  await refuse(() => changeSelect("#preset", "custom"));
+  assert(find("#preset").value === "standard" && !bitrate(), "Refused Custom choice stayed selected");
+  await changeSelect("#preset", "custom");
+  await editBitrate("30000");
+  await refuse(submitBitrate);
+  assert(find("#preset").value === "custom" && bitrate()?.value === "15000", "Refused bitrate stayed in the field");
+  await refuse(() => changeSelect("#preset", "low"));
+  assert(find("#preset").value === "custom" && bitrate()?.value === "15000", "Refused preset lost the saved bitrate");
+  await editBitrate("499");
+  await submitBitrate();
+  checkBitrateError(bitrateText[language].range);
+  await refuse(() => changeSelect("#fps", "30"));
+  assert(bitrate().value === "15000", "Reload after a refused save kept the invalid draft");
+  checkBitrateError();
+}
+
+async function checkBitrateDraft(language) {
+  await click(gear(language));
+  await editBitrate("30000");
+  await click(find(".hotkey-capture"));
+  await press("r", { code: "KeyR", ctrlKey: true, altKey: true });
+  assert(mock.settings.hotkey === "Ctrl+Alt+KeyR" && bitrate().value === "30000", "Hotkey change lost the draft");
+  mock.handlers.set("update_settings", () => Promise.reject("Save failed"));
+  await changeLanguage(language === "en" ? "ja" : "en");
+  assert(find("#language").value === language && bitrate().value === "30000", "Language rollback lost the draft");
+  assert(updates().length === 1 && updates()[0].settings.video_bitrate_kbps === 12000, "Draft was sent");
+
+  const save = deferred();
+  mock.handlers.set("update_settings", () => save.promise);
+  await changeSelect("#fps", "30");
+  assert(bitrate().matches(":disabled") && bitrateApply().matches(":disabled"), "Pending save left bitrate enabled");
+  await submitBitrate();
+  save.resolve();
+  await settle();
+  assert(updates().length === 2 && bitrate().value === "30000", "Disabled form committed the draft");
+}
+
+async function checkBitrateSummary(language) {
+  const quality = () => find(".summary").textContent.split(" · ")[1];
+  assert(quality() === "30000 kbps", "Summary omitted the saved bitrate");
+  await click(gear(language));
+  await editBitrate("12000");
+  await click(gear(language));
+  assert(quality() === "30000 kbps", "Summary used the draft");
+  await click(gear(language));
+  assert(bitrate().value === "12000", "Navigation lost the draft");
+  const sent = await oneSettingsSave(() => changeSelect("#codec", "lossless"));
+  assert(sent.video_bitrate_kbps === 30000 && find("#preset").value === "custom", "Lossless lost the Custom choice");
+  assert([find("#preset"), bitrate(), bitrateApply()].every((control) => control.matches(":disabled")),
+    "Lossless left quality controls enabled");
+  await submitBitrate();
+  assert(updates().length === 1, "Lossless allowed a bitrate commit");
+  await click(gear(language));
+  assert(quality() === bitrateText[language].lossless, "Lossless summary showed a bitrate");
+}
+
+async function checkBitrateLayout(app, language) {
+  await click(gear(language));
+  await editBitrate("499");
+  await submitBitrate();
+  checkBitrateError(bitrateText[language].range);
+  const content = find(".content");
+  const bounds = visibleBox(content, belowCaption(app), "Settings content");
+  for (const container of [app, content, find(".settings-page"), find("fieldset.settings")]) {
+    assert(container.scrollWidth <= container.clientWidth, "Settings scroll sideways");
+  }
+  const controls = [
+    find("#codec"), find("#preset"), find("#fps"), bitrate().labels[0], bitrate(), bitrateApply(),
+    find("#video-bitrate-error"), find('label[for="save-dir"]'), find("#save-dir"),
+  ];
+  for (const control of controls) {
+    control.scrollIntoView({ block: "center" });
+    visibleBox(control, bounds, control.id || control.textContent.trim());
+  }
+  // Compare all boxes at the same scroll position.
+  const boxes = controls.map((control) => control.getBoundingClientRect());
+  for (const [index, box] of boxes.entries()) {
+    assert(!boxes.slice(index + 1).some((other) => overlap(box, other)),
+      `Settings overlap at ${controls[index].id || controls[index].textContent.trim()}`);
+  }
+  assert(bitrate().getBoundingClientRect().top >= find(".encoding-fields").getBoundingClientRect().bottom,
+    "Bitrate field must be below the encoding controls");
+}
+
+for (const language of ["en", "ja"]) {
+  const setup = () => { mock.settings.language = language; };
+  const custom = { setup: () => { setup(); mock.settings.video_bitrate_kbps = 12000; } };
+  await test(`Custom starts at each preset's bitrate in ${language}`, () => checkBitratePresets(language), { setup });
+  for (const via of ["form submission", "apply button click"]) {
+    await test(`bitrate applies once through ${via} in ${language}`, () => checkBitrateCommit(language, via), custom);
+  }
+  await test(`bitrate errors follow commit and correction in ${language}`, () => checkBitrateValidation(language), custom);
+  await test(`refused quality changes restore saved settings in ${language}`, () => checkBitrateRefusals(language), { setup });
+  await test(`hotkey and language rollback preserve the bitrate draft in ${language}`, () => checkBitrateDraft(language), custom);
+  await test(`summary shows the applied bitrate or lossless in ${language}`, () => checkBitrateSummary(language), {
+    setup: () => { setup(); mock.settings.video_bitrate_kbps = 30000; },
+  });
+  for (const [width, height] of [[320, 200], [420, 336]]) {
+    await test(`bitrate controls fit at ${width} × ${height} in ${language}`, () =>
+      atAppSize(width, height, (app) => checkBitrateLayout(app, language)), custom);
+  }
+}
 
 for (const [width, height] of [[320, 200], [420, 336]]) {
   await test(`the selected region details fit at ${width} × ${height}`, () => atAppSize(width, height, async (app) => {

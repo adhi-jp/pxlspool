@@ -45,10 +45,9 @@ pub struct Settings {
     pub hotkey: String,
     #[serde(default)]
     pub(crate) language: LanguagePreference,
-    // Bitrates for one recording, set only by with_overrides. Skipped so that they never
-    // reach settings.json or the GUI.
-    #[serde(skip)]
-    pub(crate) video_bitrate_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_bitrate_kbps: Option<u32>,
+    // The AAC bitrate override applies to one recording and never reaches settings.json or the GUI.
     #[serde(skip)]
     pub(crate) audio_bitrate_kbps: Option<u32>,
 }
@@ -104,7 +103,10 @@ impl Settings {
             settings.codec = codec;
         }
         match overrides.preset {
-            Some(Quality::Preset(preset)) => settings.preset = preset,
+            Some(Quality::Preset(preset)) => {
+                settings.preset = preset;
+                settings.video_bitrate_kbps = None;
+            }
             // Checked here too, because a request may come from a client other than this CLI.
             Some(Quality::VideoBitrate { video_bitrate_kbps }) => {
                 if !VIDEO_BITRATE_KBPS.contains(&video_bitrate_kbps) {
@@ -152,7 +154,7 @@ impl Settings {
         Ok(settings)
     }
 
-    // The target video bitrate in bit/s: the explicit bitrate of this recording, or the preset's.
+    // H.264 and HEVC use the custom bitrate when set, otherwise the preset's bitrate in bit/s.
     pub fn video_bitrate(&self) -> u32 {
         match self.video_bitrate_kbps {
             Some(kbps) => kbps * 1000,
@@ -231,6 +233,9 @@ pub fn load(path: &Path) -> Settings {
             if !matches!(settings.fps, 30 | 60) {
                 settings.fps = default_fps();
             }
+            settings.video_bitrate_kbps = settings
+                .video_bitrate_kbps
+                .filter(|kbps| VIDEO_BITRATE_KBPS.contains(kbps));
             if hotkey::parse(&settings.hotkey).is_err() {
                 settings.hotkey = default_hotkey();
             }
@@ -281,6 +286,12 @@ pub fn update_settings(
 
 fn validate(settings: &Settings) -> Result<(), String> {
     validate_fps(settings.fps)?;
+    if settings
+        .video_bitrate_kbps
+        .is_some_and(|kbps| !VIDEO_BITRATE_KBPS.contains(&kbps))
+    {
+        return Err("The video bitrate must be from 500 to 200000 kbps".to_string());
+    }
     if settings.save_dir.trim().is_empty() || !Path::new(&settings.save_dir).is_absolute() {
         return Err("The save folder must be an absolute path".to_string());
     }
@@ -783,7 +794,63 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_bitrate_replaces_the_preset_for_one_recording_and_is_never_saved() {
+    fn custom_video_bitrate_round_trips_and_is_omitted_when_unset() {
+        let path = temporary_settings_path("video-bitrate");
+        let mut settings = Settings {
+            preset: Preset::High,
+            video_bitrate_kbps: Some(12_000),
+            ..Settings::default()
+        };
+        save(&path, &settings).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["video_bitrate_kbps"], 12_000);
+        assert_eq!(load(&path), settings);
+
+        settings.video_bitrate_kbps = None;
+        save(&path, &settings).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(json.get("video_bitrate_kbps").is_none());
+        assert_eq!(load(&path), settings);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn invalid_video_bitrates_are_refused_on_save_and_dropped_on_load() {
+        let path = temporary_settings_path("invalid-video-bitrate");
+        let saved = Settings {
+            codec: Codec::Hevc,
+            preset: Preset::High,
+            fps: 30,
+            save_dir: env::temp_dir().to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        for kbps in [499, 500, 200_000, 200_001] {
+            let settings = Settings {
+                video_bitrate_kbps: Some(kbps),
+                ..saved.clone()
+            };
+            fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+            if matches!(kbps, 500 | 200_000) {
+                assert_eq!(validate(&settings), Ok(()));
+                assert_eq!(load(&path), settings);
+            } else {
+                assert_eq!(
+                    validate(&settings),
+                    Err("The video bitrate must be from 500 to 200000 kbps".to_string())
+                );
+                assert_eq!(load(&path), saved);
+            }
+        }
+        for value in ["-1", "12.5", r#""12000""#, "4294967296"] {
+            let json = format!(r#"{{"fps":30,"video_bitrate_kbps":{value}}}"#);
+            fs::write(&path, json).unwrap();
+            assert_eq!(load(&path), Settings::default(), "{value}");
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_custom_video_bitrate_replaces_the_preset_unless_quality_is_overridden() {
         let explicit = |video_bitrate_kbps, codec| RecordingOverrides {
             codec,
             preset: Some(Quality::VideoBitrate { video_bitrate_kbps }),
@@ -811,9 +878,29 @@ mod tests {
                 let saved = Settings {
                     codec: saved_codec,
                     preset,
+                    video_bitrate_kbps: Some(12_000),
                     ..Settings::default()
                 };
                 let before = saved.clone();
+                let recording = saved.with_overrides(&RecordingOverrides::default()).unwrap();
+                assert_eq!(recording, saved);
+                let target = recording.recording_targets().video_bitrate_kbps;
+                if saved_codec == Codec::Lossless {
+                    assert_eq!(target, None);
+                    assert!(validate(&saved).is_ok());
+                } else {
+                    assert_eq!(target, Some(12_000));
+                    assert_eq!(recording.video_bitrate(), 12_000_000);
+                    let low = saved
+                        .with_overrides(&RecordingOverrides {
+                            preset: Some(Quality::Preset(Preset::Low)),
+                            ..RecordingOverrides::default()
+                        })
+                        .unwrap();
+                    assert_eq!(low.preset, Preset::Low);
+                    assert_eq!(low.video_bitrate_kbps, None);
+                    assert_eq!(low.video_bitrate(), saved_codec.bitrate(Preset::Low));
+                }
                 let mut codecs = vec![Some(Codec::H264), Some(Codec::Hevc)];
                 if saved_codec != Codec::Lossless {
                     codecs.push(None);
@@ -823,17 +910,7 @@ mod tests {
                     assert_eq!(recording.video_bitrate(), 4_000_000, "{saved_codec:?} {codec:?}");
                     assert_eq!(recording.codec, codec.unwrap_or(saved_codec));
                     assert_eq!(recording.preset, preset);
-
-                    // The bitrate is carried for this recording but serializes as if absent.
-                    let without = Settings {
-                        video_bitrate_kbps: None,
-                        ..recording.clone()
-                    };
-                    assert_ne!(recording, without);
-                    assert_eq!(
-                        serde_json::to_string(&recording).unwrap(),
-                        serde_json::to_string(&without).unwrap()
-                    );
+                    assert_eq!(recording.recording_targets().video_bitrate_kbps, Some(4000));
                 }
                 assert_eq!(saved, before);
             }
@@ -859,17 +936,12 @@ mod tests {
         );
         let saved_lossless = Settings {
             codec: Codec::Lossless,
+            video_bitrate_kbps: Some(12_000),
             ..Settings::default()
         };
         assert_eq!(saved_lossless.with_overrides(&explicit(4000, None)), lossless);
         // The range is checked before the codec.
         assert_eq!(saved_lossless.with_overrides(&explicit(499, None)), out_of_range);
-
-        // A settings file or GUI update that names the field cannot set it.
-        let loaded: Settings =
-            serde_json::from_str(r#"{"fps":30,"video_bitrate_kbps":4000}"#).unwrap();
-        assert_eq!(loaded.video_bitrate_kbps, None);
-        assert_eq!(loaded.video_bitrate(), 15_000_000);
     }
 
     #[test]

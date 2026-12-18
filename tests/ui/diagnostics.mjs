@@ -80,6 +80,7 @@ export function checkDiagnostics(assert) {
 
   for (const [message, expected] of [
     [fromRust(settings, "The save folder must be an absolute path"), "保存先フォルダーを絶対パスで指定してください。"],
+    [fromRust(settings, "The video bitrate must be from 500 to 200000 kbps"), "映像ビットレートは 500～200000 kbps にしてください。"],
     [fromRust(recording, "Already recording"), "すでに録画中です。"],
     [fromRust(recording, "The selected window has already been closed. Refresh the window list and select again"), "選択したウィンドウはすでに閉じられています。一覧を更新して選び直してください。"],
     [fromRust(region, "Could not open the region selection: {error}", errorDetail), `範囲選択を開けませんでした: ${errorDetail}`],

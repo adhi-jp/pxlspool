@@ -3580,6 +3580,11 @@ pub(crate) mod tests {
                 preset: Preset::High,
                 ..recording_settings(codec, true)
             };
+            let custom = AppSettings {
+                video_bitrate_kbps: Some(12_000),
+                ..saved.clone()
+            };
+            assert_eq!(estimated_size_bytes(&custom, None, 200), Some(304_800_000));
             let explicit = |video_bitrate_kbps| {
                 saved
                     .with_overrides(&RecordingOverrides {

@@ -602,6 +602,22 @@ mod tests {
             assert_eq!(args.last(), Some(&"fd:"));
             assert!(!args.contains(&"-y"));
 
+            let check_video_rates = |settings: &AppSettings, expected: &[&str]| {
+                let command = ffmpeg_command(&source, settings);
+                let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
+                let rates: Vec<_> = args
+                    .windows(2)
+                    .filter(|args| args[0] == "-b:v")
+                    .map(|args| args[1])
+                    .collect();
+                assert_eq!(rates, expected, "{encoder}");
+            };
+            let custom = AppSettings {
+                video_bitrate_kbps: Some(12_000),
+                ..settings.clone()
+            };
+            check_video_rates(&custom, if codec == Codec::Lossless { &[] } else { &["12000000"] });
+
             let silent = AppSettings { with_audio: false, ..settings.clone() };
             assert!(!ffmpeg_command(&source, &silent).get_args().any(|arg| arg == "-b:a"));
             if codec != Codec::Lossless {
@@ -630,17 +646,7 @@ mod tests {
                         ..RecordingOverrides::default()
                     })
                     .unwrap();
-                let command = ffmpeg_command(&source, &explicit);
-                let args: Vec<_> = command
-                    .get_args()
-                    .map(|arg| arg.to_str().unwrap())
-                    .collect();
-                let rates: Vec<_> = args
-                    .windows(2)
-                    .filter(|args| args[0] == "-b:v")
-                    .map(|args| args[1])
-                    .collect();
-                assert_eq!(rates, ["4000000"], "{encoder}");
+                check_video_rates(&explicit, &["4000000"]);
             }
         }
         source.window_id = None;

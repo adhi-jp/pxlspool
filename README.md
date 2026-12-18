@@ -31,13 +31,18 @@ capture native Wayland windows or desktops.
      Ctrl+arrow keys extend or shrink the right and bottom edges). "Confirm" or Enter confirms,
      Esc cancels. The region width and height are made even (in physical pixels).
      The selected region is kept until the app exits.
-2. If needed, change settings in "Settings" (changes are saved immediately and kept after a restart):
+2. If needed, change settings in "Settings". Changes are kept after a restart.
+   Selectors and checkboxes save immediately. For the video bitrate and save
+   folder, use "Apply" or press Enter to save an edit.
    - **Language** defaults to System, which follows the Windows display language
      or the Linux message locale, with English as the fallback. You can select
      English or Japanese directly.
    - **Codec**: H.264 (MP4) / HEVC (MP4) / Lossless (MKV)
-   - **Quality preset** (H.264/HEVC only): Low / Standard / High
-     - H.264: 8 / 15 / 30 Mbps, HEVC: 5 / 10 / 20 Mbps
+   - **Quality preset** (H.264/HEVC only) offers Low / Standard / High / Custom.
+     - Low, Standard and High target 8 / 15 / 30 Mbps for H.264 and 5 / 10 / 20 Mbps for HEVC.
+     - Choosing Custom saves the current preset's bitrate immediately. Enter a whole
+       number from 500 to 200000 kbps and apply it to change the target for both codecs.
+       Lossless ignores the saved bitrate. Choosing a named preset clears it.
    - **Frame rate**: 30 / 60 fps
    - **Save folder**: by default, `pxlspool` in the `Videos` folder (created automatically if missing)
    - **Include cursor** / **Record system audio** (WASAPI loopback on Windows,
@@ -216,12 +221,14 @@ pxlspool-cli --help
     `--preset` (`low` / `standard` / `high`), `--fps` (`30` / `60`),
     `--audio` (`on` / `off` / `on:<KBPS>`), and `--cursor` and `--input-log` (each `on` / `off`)
     override the app settings for one recording. Omitted items use the saved settings.
+    `--preset` selects the named preset for that recording even when a custom video
+    bitrate is saved.
     The saved settings (`settings.json`) are not changed. The settings row in the GUI does
     not reflect the overrides and keeps showing the saved settings.
     The size warning estimate uses the overridden values. An invalid value gives exit code 2.
   - **Explicit video bitrate**: `--video-bitrate <KBPS>` sets the target video bitrate
-    of that H.264 / HEVC recording in place of the preset, as a whole number of
-    kilobits per second (1 kbps = 1000 bit/s) from 500 to 200000. It is a target the
+    of that H.264 / HEVC recording in place of the saved preset or custom bitrate, as a
+    whole number of kilobits per second (1 kbps = 1000 bit/s) from 500 to 200000. It is a target the
     encoder aims for, not a measurement: the bitrate of the file depends on the content.
     It cannot be combined with `--preset` or with `--codec lossless` (exit code 2).
     When the saved codec is lossless, give `--codec h264` or `--codec hevc` as well;
@@ -470,11 +477,13 @@ $r.saved_path
   The lossless estimate is a rough figure that depends on the screen content. After seeing the warning,
   you can review `--max-duration`. A recording started with the record button in the app or the hotkey
   shows no warning.
-- **Settings come from the saved GUI settings**: the codec, preset, frame rate,
-  audio, cursor, save folder, and others, unless overridden with `start` options,
-  use the saved settings of the app. An override applies only to that recording,
-  and the settings are not changed. Use `--output` to specify the complete file path
-  for one recording.
+- **Settings come from the saved GUI settings** unless overridden with `start`
+  options. The app uses the saved codec, frame rate, audio, cursor, input log, save folder
+  and other settings by default.
+  Without `--preset` or `--video-bitrate`, H.264 and HEVC use the saved custom
+  bitrate if set, otherwise the saved preset. Lossless ignores both. Overrides
+  apply only to that recording and leave the saved settings unchanged. Use
+  `--output` to specify the complete file path for one recording.
 - The **Linux CLI** uses an abstract Unix domain socket named for the
   effective user ID and root filesystem identity. The CLI and GUI both check
   the peer's user ID. Other processes running as your Linux user can control recording.

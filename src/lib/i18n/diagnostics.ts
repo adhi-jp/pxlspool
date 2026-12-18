@@ -24,6 +24,7 @@ const exactMessages = new Map([
   ["No hotkey is currently registered", "現在ホットキーは登録されていません。"],
   ["The save folder must be an absolute path", "保存先フォルダーを絶対パスで指定してください。"],
   ["The frame rate must be 30 or 60", "フレームレートは 30 または 60 にしてください。"],
+  ["The video bitrate must be from 500 to 200000 kbps", "映像ビットレートは 500～200000 kbps にしてください。"],
   ["No saved path to open was specified", "開く保存先が指定されていません。"],
   ["Could not create the save folder: Specify an absolute path", "保存先フォルダーを作成できませんでした。絶対パスを指定してください。"],
   ["Invalid save folder", "保存先フォルダーが無効です。"],

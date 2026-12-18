@@ -36,9 +36,16 @@
   type Preset = "low" | "standard" | "high";
   type CaptureMode = CaptureTarget["kind"];
 
+  // Mirror Codec::bitrate in settings.rs, in kbps.
+  const presetBitratesKbps = {
+    h264: { low: 8000, standard: 15000, high: 30000 },
+    hevc: { low: 5000, standard: 10000, high: 20000 },
+  };
+
   type AppSettings = {
     codec: Codec;
     preset: Preset;
+    video_bitrate_kbps?: number;
     fps: number;
     save_dir: string;
     with_audio: boolean;
@@ -93,10 +100,17 @@
   let locale = $derived(resolveLocale(settings.language, systemLocale));
   let messages = $derived(catalogs[locale]);
   let saveDirDraft = $state("");
+  let bitrateDraft = $state("");
+  let bitrateError = $state(false);
+  let bitrateInput = $state<HTMLInputElement>();
+  let draftKbps = $derived(Number(bitrateDraft));
+  let validBitrate = $derived(Number.isInteger(draftKbps) && draftKbps >= 500 && draftKbps <= 200000);
+  let customBitrate = $derived(settings.video_bitrate_kbps !== undefined);
   let settingsLoaded = $state(false);
   let initialized = $state(false);
   let recording = $state(false);
   let busy = $state(false);
+  let settingsDisabled = $derived(busy || recording || !settingsLoaded);
   let elapsedSeconds = $state(0);
   let savedPath = $state("");
   let savedByHotkey = $state(false);
@@ -208,11 +222,16 @@
       .join(" "),
   );
 
-  // Summarize only the applied settings (the unapplied save folder draft is not included).
+  // Summarize only the applied settings, leaving out drafts.
+  let qualitySummary = $derived.by(() => {
+    if (settings.codec === "lossless") return messages.noQualityLoss;
+    if (customBitrate) return `${settings.video_bitrate_kbps} kbps`;
+    return messages.presetLabels[settings.preset];
+  });
   let settingsSummary = $derived(
     [
       messages.codecLabels[settings.codec],
-      settings.codec === "lossless" ? messages.noQualityLoss : messages.presetLabels[settings.preset],
+      qualitySummary,
       `${settings.fps}fps`,
       settings.with_audio ? messages.audioOn : messages.audioOff,
       ...(settings.with_input_log ? [messages.inputLogSummary] : []),
@@ -321,8 +340,7 @@
     const localeRequest = invoke<Locale>("system_locale").catch(() => "en");
 
     try {
-      settings = await invoke<AppSettings>("get_settings");
-      saveDirDraft = settings.save_dir;
+      replaceSettings(await invoke<AppSettings>("get_settings"), true);
       settingsLoaded = true;
     } catch (error) {
       errorMessage = formatError(error);
@@ -506,14 +524,55 @@
     return selectedTarget() !== undefined;
   }
 
+  function replaceSettings(next: AppSettings, resetDrafts = false) {
+    if (resetDrafts) saveDirDraft = next.save_dir;
+    if (resetDrafts || next.video_bitrate_kbps !== settings.video_bitrate_kbps) {
+      bitrateDraft = next.video_bitrate_kbps?.toString() ?? "";
+      bitrateError = false;
+    }
+    settings = next;
+  }
+
   async function changeSetting<K extends keyof AppSettings>(
     key: K,
     value: AppSettings[K],
   ) {
     const previousLanguage =
       key === "language" ? settings.language ?? "system" : undefined;
-    settings = { ...settings, [key]: value };
+    replaceSettings({ ...settings, [key]: value });
     await persistSettings(previousLanguage);
+  }
+
+  async function changeQuality(quality: Preset | "custom") {
+    if (settingsDisabled || settings.codec === "lossless") return;
+    const next = { ...settings };
+    if (quality === "custom") {
+      next.video_bitrate_kbps = presetBitratesKbps[settings.codec][settings.preset];
+    } else {
+      next.preset = quality;
+      delete next.video_bitrate_kbps;
+    }
+    replaceSettings(next);
+    await persistSettings();
+  }
+
+  function editBitrate(value: string) {
+    // Keep the text as entered. A number input's bind:value would coerce it to a number.
+    bitrateDraft = value;
+    if (validBitrate) bitrateError = false;
+  }
+
+  function submitBitrate(event: SubmitEvent) {
+    event.preventDefault();
+    if (settingsDisabled || settings.codec === "lossless") return;
+    if (!validBitrate) {
+      bitrateError = true;
+      bitrateInput?.focus();
+      return;
+    }
+    if (draftKbps !== settings.video_bitrate_kbps) {
+      void changeSetting("video_bitrate_kbps", draftKbps);
+    }
   }
 
   function submitSaveDir(event: SubmitEvent) {
@@ -522,7 +581,7 @@
   }
 
   async function applySaveDir() {
-    settings = { ...settings, save_dir: saveDirDraft };
+    replaceSettings({ ...settings, save_dir: saveDirDraft });
     await persistSettings();
   }
 
@@ -540,15 +599,14 @@
       settingsError = saveError;
       if (previousLanguage !== undefined) {
         // Roll back the language even if reading the saved settings also fails.
-        settings = { ...settings, language: previousLanguage };
+        replaceSettings({ ...settings, language: previousLanguage });
       }
       try {
         const savedSettings = await invoke<AppSettings>("get_settings");
         if (previousLanguage === undefined) {
-          settings = savedSettings;
-          saveDirDraft = settings.save_dir;
+          replaceSettings(savedSettings, true);
         } else {
-          settings = { ...savedSettings, language: previousLanguage };
+          replaceSettings({ ...savedSettings, language: previousLanguage });
         }
       } catch (reloadError) {
         settingsError = { saveError, reloadError: formatError(reloadError) };
@@ -778,9 +836,10 @@
     settingsError = "";
     busy = true;
     try {
-      settings = await queueHotkey(() =>
+      const savedSettings = await queueHotkey(() =>
         invoke<AppSettings>("apply_hotkey", { hotkey }),
       );
+      replaceSettings(savedSettings);
     } catch (error) {
       settingsError = formatError(error);
     } finally {
@@ -1036,7 +1095,7 @@
         <fieldset
           class="settings"
           aria-labelledby="settings-heading"
-          disabled={busy || recording || !settingsLoaded}
+          disabled={settingsDisabled}
         >
           <div class="field">
             <label for="language">{messages.language}</label>
@@ -1083,10 +1142,10 @@
               <label for="preset">{messages.qualityPreset}</label>
               <select
                 id="preset"
-                value={settings.preset}
+                value={customBitrate ? "custom" : settings.preset}
                 disabled={settings.codec === "lossless"}
                 onchange={(event) =>
-                  void changeSetting("preset", event.currentTarget.value as Preset)}
+                  void changeQuality(event.currentTarget.value as Preset | "custom")}
               >
                 {#if supportsBaseSelect}
                   <button type="button">
@@ -1097,6 +1156,7 @@
                 <option value="low">{messages.presetLabels.low}</option>
                 <option value="standard">{messages.presetLabels.standard}</option>
                 <option value="high">{messages.presetLabels.high}</option>
+                <option value="custom">{messages.presetLabels.custom}</option>
               </select>
             </div>
 
@@ -1119,6 +1179,34 @@
               </select>
             </div>
           </div>
+
+          {#if customBitrate}
+            <div class="field">
+              <label for="video-bitrate">{messages.videoBitrate}</label>
+              <form class="inline" novalidate onsubmit={submitBitrate}>
+                <input
+                  id="video-bitrate"
+                  type="number"
+                  inputmode="numeric"
+                  min="500"
+                  max="200000"
+                  step="1"
+                  value={bitrateDraft}
+                  oninput={(event) => editBitrate(event.currentTarget.value)}
+                  bind:this={bitrateInput}
+                  disabled={settings.codec === "lossless"}
+                  aria-invalid={bitrateError}
+                  aria-describedby={bitrateError ? "video-bitrate-error" : undefined}
+                />
+                <button type="submit" class="secondary" disabled={settings.codec === "lossless"}>
+                  {messages.apply}
+                </button>
+              </form>
+              {#if bitrateError}
+                <p id="video-bitrate-error" class="error" role="alert">{messages.videoBitrateRange}</p>
+              {/if}
+            </div>
+          {/if}
 
           <div class="field">
             <label for="save-dir">{messages.saveFolder}</label>
@@ -1572,6 +1660,7 @@
   }
 
   select,
+  input[type="number"],
   input[type="text"] {
     box-sizing: border-box;
     width: 100%;
@@ -1944,6 +2033,7 @@
 
   button:disabled,
   select:disabled,
+  input[type="number"]:disabled,
   input[type="text"]:disabled {
     border-color: var(--panel-border);
     color: var(--text-muted);
