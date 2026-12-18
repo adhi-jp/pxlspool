@@ -908,7 +908,12 @@ impl VideoEncoder {
         let (video_encoding_properties_cfg, is_video_disabled) = video_settings.build()?;
         media_encoding_profile.SetVideo(&video_encoding_properties_cfg)?;
         let (audio_encoding_properties_cfg, is_audio_disabled) = audio_settings.build()?;
-        media_encoding_profile.SetAudio(&audio_encoding_properties_cfg)?;
+        // pxlspool patch: leave disabled audio out of the profile and, below, out of the stream
+        // source. With both present the MP4 lists an AAC track with no samples. Only this
+        // file-path constructor is patched because it is the only one pxlspool uses.
+        if !is_audio_disabled {
+            media_encoding_profile.SetAudio(&audio_encoding_properties_cfg)?;
+        }
         let container_encoding_properties = container_settings.build()?;
         media_encoding_profile.SetContainer(&container_encoding_properties)?;
 
@@ -929,7 +934,6 @@ impl VideoEncoder {
             audio_encoding_properties_cfg.ChannelCount()?,
             audio_encoding_properties_cfg.BitsPerSample()?,
         )?;
-        let audio_stream_descriptor = AudioStreamDescriptor::Create(&audio_desc_props)?;
 
         // Compute audio block align/sample-rate for monotonic clock
         let audio_sr = audio_desc_props.SampleRate()?;
@@ -937,8 +941,14 @@ impl VideoEncoder {
         let audio_bps = audio_desc_props.BitsPerSample()?;
         let audio_block_align = (audio_bps / 8) * audio_ch;
 
-        let media_stream_source =
-            MediaStreamSource::CreateFromDescriptors(&video_stream_descriptor, &audio_stream_descriptor)?;
+        // pxlspool patch: no stream descriptor for disabled audio. This and the profile change
+        // above were verified together only, so keep both.
+        let media_stream_source = if is_audio_disabled {
+            MediaStreamSource::CreateFromDescriptor(&video_stream_descriptor)?
+        } else {
+            let audio_stream_descriptor = AudioStreamDescriptor::Create(&audio_desc_props)?;
+            MediaStreamSource::CreateFromDescriptors(&video_stream_descriptor, &audio_stream_descriptor)?
+        };
         // Keep a modest buffer (30ms)
         media_stream_source.SetBufferTime(Duration::from_millis(30).into())?;
 

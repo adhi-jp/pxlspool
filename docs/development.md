@@ -135,5 +135,6 @@ change is marked `// pxlspool patch:`.
 To update it, copy the new release's `Cargo.toml`, `LICENCE`, `README.md`,
 `src/` and `examples/` into the vendor directory, re-apply the marked
 patches, keep `LICENCE`, and re-verify MP4 recordings (pauses, steady motion,
-colors, and encoder failure). While the patch entry exists, do not run
-`cargo update -p windows-capture` expecting it to pick up a registry version.
+colors, encoder failure, and the absence of an audio track in audio-off MP4s).
+While the patch entry exists, do not run `cargo update -p windows-capture`
+expecting it to pick up a registry version.
