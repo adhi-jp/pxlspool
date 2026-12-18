@@ -1088,19 +1088,15 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
 
 #[cfg(windows)]
 #[tauri::command]
-pub fn list_windows(app: AppHandle) -> Result<Vec<WindowInfo>, String> {
-    let own_hwnd = app
-        .get_webview_window("main")
-        .ok_or_else(|| "Could not find the main window".to_string())?
-        .hwnd()
-        .map_err(|error| format!("Could not get the main window handle: {error}"))?
-        .0 as usize;
+pub fn list_windows(_app: AppHandle) -> Result<Vec<WindowInfo>, String> {
+    // Exclude our windows without a round trip to the main thread.
+    let own_pid = std::process::id();
     let windows = Window::enumerate()
         .map_err(|error| format!("Could not get the window list: {error}"))?;
 
     Ok(windows
         .into_iter()
-        .filter(|window| window.as_raw_hwnd() as usize != own_hwnd)
+        .filter(|window| window.process_id().ok() != Some(own_pid))
         .filter_map(|window| {
             let title = window.title().ok()?;
             if title.is_empty() {
