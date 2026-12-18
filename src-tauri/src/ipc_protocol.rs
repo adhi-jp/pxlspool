@@ -1,5 +1,6 @@
 // Both the app and the CLI compile this file to share the local IPC protocol.
 
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,18 @@ pub enum Preset {
     High,
 }
 
+// Accepted explicit video bitrates in kbps (1 kbps = 1000 bit/s), checked by the CLI and the app.
+pub const VIDEO_BITRATE_KBPS: RangeInclusive<u32> = 500..=200_000;
+
+// The start request's quality: a preset name, or an explicit video bitrate for that recording only.
+// Never saved; settings.json keeps a Preset.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(untagged)]
+pub enum Quality {
+    Preset(Preset),
+    VideoBitrate { video_bitrate_kbps: u32 },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CaptureTarget {
@@ -54,8 +67,10 @@ pub enum Request {
         max_duration_secs: u64,
         #[serde(default)]
         codec: Option<Codec>,
+        // An explicit bitrate travels in this field, not in a new one, so an app that knows only
+        // the preset names fails to parse the request instead of recording at its saved preset.
         #[serde(default)]
-        preset: Option<Preset>,
+        preset: Option<Quality>,
         #[serde(default)]
         fps: Option<u32>,
         #[serde(default)]
@@ -119,6 +134,12 @@ mod tests {
                 output: None,
             }
         );
+
+        let null_preset: Request = serde_json::from_str(
+            r#"{"cmd":"start","target":null,"max_duration_secs":5,"preset":null}"#,
+        )
+        .unwrap();
+        assert_eq!(null_preset, primary);
     }
 
     #[test]
@@ -133,7 +154,7 @@ mod tests {
                 target: None,
                 max_duration_secs: 3,
                 codec: Some(Codec::Lossless),
-                preset: Some(Preset::High),
+                preset: Some(Quality::Preset(Preset::High)),
                 fps: Some(30),
                 with_audio: Some(false),
                 with_cursor: Some(true),
@@ -145,6 +166,118 @@ mod tests {
         let round_trip: Request =
             serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
         assert_eq!(round_trip, request);
+
+        let explicit = Request::Start {
+            target: None,
+            max_duration_secs: 5,
+            codec: Some(Codec::H264),
+            preset: Some(Quality::VideoBitrate {
+                video_bitrate_kbps: 4000,
+            }),
+            fps: None,
+            with_audio: None,
+            with_cursor: None,
+            with_input_log: None,
+            output: None,
+        };
+        let line = r#"{"cmd":"start","target":null,"max_duration_secs":5,"codec":"h264","preset":{"video_bitrate_kbps":4000},"fps":null,"with_audio":null,"with_cursor":null,"with_input_log":null,"output":null}"#;
+        assert_eq!(serde_json::to_string(&explicit).unwrap(), line);
+        assert_eq!(serde_json::from_str::<Request>(line).unwrap(), explicit);
+    }
+
+    #[test]
+    fn an_explicit_bitrate_that_is_not_a_32_bit_whole_number_is_unreadable() {
+        for value in ["-1", "4294967296", "1.5"] {
+            let line = format!(
+                r#"{{"cmd":"start","max_duration_secs":5,"preset":{{"video_bitrate_kbps":{value}}}}}"#
+            );
+            assert!(serde_json::from_str::<Request>(&line).is_err(), "{line}");
+        }
+    }
+
+    // The start request exactly as apps declared it before the explicit bitrate existed.
+    #[allow(dead_code)]
+    #[derive(Debug, Deserialize)]
+    #[serde(tag = "cmd", rename_all = "snake_case")]
+    enum PresetNamesOnlyRequest {
+        Start {
+            target: Option<CaptureTarget>,
+            max_duration_secs: u64,
+            #[serde(default)]
+            codec: Option<Codec>,
+            #[serde(default)]
+            preset: Option<Preset>,
+            #[serde(default)]
+            fps: Option<u32>,
+            #[serde(default)]
+            with_audio: Option<bool>,
+            #[serde(default)]
+            with_cursor: Option<bool>,
+            #[serde(default)]
+            with_input_log: Option<bool>,
+            #[serde(default)]
+            output: Option<PathBuf>,
+        },
+    }
+
+    #[test]
+    fn an_app_that_knows_only_preset_names_refuses_an_explicit_bitrate() {
+        let start = |preset| Request::Start {
+            target: Some(CaptureTarget::Window { hwnd: 42 }),
+            max_duration_secs: 5,
+            codec: Some(Codec::H264),
+            preset,
+            fps: Some(60),
+            with_audio: Some(false),
+            with_cursor: None,
+            with_input_log: None,
+            output: Some(PathBuf::from("/tmp/demo.mp4")),
+        };
+        let older_forms = [
+            None,
+            Some(Quality::Preset(Preset::Low)),
+            Some(Quality::Preset(Preset::Standard)),
+            Some(Quality::Preset(Preset::High)),
+        ];
+        let explicit = start(Some(Quality::VideoBitrate {
+            video_bitrate_kbps: 4000,
+        }));
+
+        // Requests in the older forms still decode, so a refusal below comes from the bitrate.
+        let without_preset = r#"{"cmd":"start","target":null,"max_duration_secs":5}"#;
+        assert!(
+            serde_json::from_str::<PresetNamesOnlyRequest>(without_preset).is_ok(),
+            "{without_preset}"
+        );
+        for preset in older_forms {
+            let line = serde_json::to_string(&start(preset)).unwrap();
+            let decoded = serde_json::from_str::<PresetNamesOnlyRequest>(&line);
+            assert!(decoded.is_ok(), "{line}: {decoded:?}");
+        }
+        let line = serde_json::to_string(&explicit).unwrap();
+        let decoded = serde_json::from_str::<PresetNamesOnlyRequest>(&line);
+        assert!(
+            decoded.is_err(),
+            "an app that knows only preset names accepted {line}: {decoded:?}"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            use linux::{encode_request, RequestWithDisplay};
+            for preset in older_forms {
+                let line = encode_request(&start(preset)).unwrap();
+                let decoded =
+                    serde_json::from_str::<RequestWithDisplay<PresetNamesOnlyRequest>>(&line);
+                assert!(decoded.is_ok(), "{line}");
+            }
+            let line = encode_request(&explicit).unwrap();
+            let decoded =
+                serde_json::from_str::<RequestWithDisplay<PresetNamesOnlyRequest>>(&line);
+            assert!(
+                decoded.is_err(),
+                "an app that knows only preset names accepted {line}"
+            );
+        }
     }
 
     #[test]

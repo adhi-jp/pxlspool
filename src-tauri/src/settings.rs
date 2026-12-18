@@ -8,9 +8,10 @@ use tauri::{AppHandle, State};
 
 use crate::hotkey::{self, HotkeyState, PluginRegistrar};
 use crate::i18n::LanguagePreference;
+use crate::ipc_protocol::VIDEO_BITRATE_KBPS;
 
 // Defined in the protocol module in order to use the same types as the CLI overrides.
-pub use crate::ipc_protocol::{Codec, Preset};
+pub use crate::ipc_protocol::{Codec, Preset, Quality};
 
 pub const HOTKEY: &str = "Ctrl+Shift+F9";
 pub(crate) const SETTINGS_FILE_NAME: &str = "settings.json";
@@ -42,6 +43,10 @@ pub struct Settings {
     pub hotkey: String,
     #[serde(default)]
     pub(crate) language: LanguagePreference,
+    // An explicit bitrate for one recording, set only by with_overrides. Skipped so that it never
+    // reaches settings.json or the GUI, and the saved settings never carry one.
+    #[serde(skip)]
+    pub(crate) video_bitrate_kbps: Option<u32>,
 }
 
 impl Default for Settings {
@@ -59,6 +64,7 @@ impl Default for Settings {
             hotkey_enabled: default_true(),
             hotkey: default_hotkey(),
             language: LanguagePreference::System,
+            video_bitrate_kbps: None,
         }
     }
 }
@@ -67,7 +73,7 @@ impl Default for Settings {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RecordingOverrides {
     pub codec: Option<Codec>,
-    pub preset: Option<Preset>,
+    pub preset: Option<Quality>,
     pub fps: Option<u32>,
     pub with_audio: Option<bool>,
     pub with_cursor: Option<bool>,
@@ -81,8 +87,27 @@ impl Settings {
         if let Some(codec) = overrides.codec {
             settings.codec = codec;
         }
-        if let Some(preset) = overrides.preset {
-            settings.preset = preset;
+        match overrides.preset {
+            Some(Quality::Preset(preset)) => settings.preset = preset,
+            // Checked here too, because a request may come from a client other than this CLI.
+            Some(Quality::VideoBitrate { video_bitrate_kbps }) => {
+                if !VIDEO_BITRATE_KBPS.contains(&video_bitrate_kbps) {
+                    return Err(format!(
+                        "The explicit video bitrate must be from {} to {} kbps",
+                        VIDEO_BITRATE_KBPS.start(),
+                        VIDEO_BITRATE_KBPS.end()
+                    ));
+                }
+                // The codec override has already been applied, so a saved lossless codec counts.
+                if settings.codec == Codec::Lossless {
+                    return Err(
+                        "The explicit video bitrate applies only to h264 and hevc, not to lossless"
+                            .to_string(),
+                    );
+                }
+                settings.video_bitrate_kbps = Some(video_bitrate_kbps);
+            }
+            None => {}
         }
         if let Some(fps) = overrides.fps {
             settings.fps = fps;
@@ -98,6 +123,14 @@ impl Settings {
         }
         validate_fps(settings.fps)?;
         Ok(settings)
+    }
+
+    // The target video bitrate in bit/s: the explicit bitrate of this recording, or the preset's.
+    pub fn video_bitrate(&self) -> u32 {
+        match self.video_bitrate_kbps {
+            Some(kbps) => kbps * 1000,
+            None => self.codec.bitrate(self.preset),
+        }
     }
 }
 
@@ -290,6 +323,7 @@ mod tests {
             hotkey_enabled: false,
             hotkey: "Ctrl+Alt+R".to_string(),
             language: LanguagePreference::System,
+            video_bitrate_kbps: None,
         };
 
         for (language, code) in [
@@ -368,6 +402,7 @@ mod tests {
                 hotkey_enabled: false,
                 hotkey: HOTKEY.to_string(),
                 language: LanguagePreference::System,
+                video_bitrate_kbps: None,
             }
         );
         fs::remove_file(path).expect("test settings should be removed");
@@ -389,6 +424,7 @@ mod tests {
             hotkey_enabled: false,
             hotkey: "Ctrl+Alt+R".to_string(),
             language: LanguagePreference::System,
+            video_bitrate_kbps: None,
         };
         for invalid in [
             serde_json::json!("fr"),
@@ -458,6 +494,7 @@ mod tests {
                 hotkey_enabled: false,
                 hotkey: hotkey.to_string(),
                 language: LanguagePreference::En,
+                video_bitrate_kbps: None,
             };
             fs::write(&path, serde_json::to_vec(&expected).unwrap())
                 .expect("test settings should be written");
@@ -498,6 +535,7 @@ mod tests {
             hotkey_enabled: false,
             hotkey: "Ctrl+Alt+R".to_string(),
             language: LanguagePreference::Ja,
+            video_bitrate_kbps: None,
         };
         let cases = [
             (RecordingOverrides::default(), saved.clone()),
@@ -523,7 +561,7 @@ mod tests {
             ),
             (
                 RecordingOverrides {
-                    preset: Some(Preset::High),
+                    preset: Some(Quality::Preset(Preset::High)),
                     ..RecordingOverrides::default()
                 },
                 Settings {
@@ -574,6 +612,96 @@ mod tests {
             saved.with_overrides(&rejected),
             Err("The frame rate must be 30 or 60".to_string())
         );
+    }
+
+    #[test]
+    fn an_explicit_bitrate_replaces_the_preset_for_one_recording_and_is_never_saved() {
+        let explicit = |video_bitrate_kbps, codec| RecordingOverrides {
+            codec,
+            preset: Some(Quality::VideoBitrate { video_bitrate_kbps }),
+            ..RecordingOverrides::default()
+        };
+        for (codec, preset, bitrate) in [
+            (Codec::H264, Preset::Low, 8_000_000),
+            (Codec::H264, Preset::Standard, 15_000_000),
+            (Codec::H264, Preset::High, 30_000_000),
+            (Codec::Hevc, Preset::Low, 5_000_000),
+            (Codec::Hevc, Preset::Standard, 10_000_000),
+            (Codec::Hevc, Preset::High, 20_000_000),
+        ] {
+            let saved = Settings {
+                codec,
+                preset,
+                ..Settings::default()
+            };
+            let recording = saved.with_overrides(&RecordingOverrides::default()).unwrap();
+            assert_eq!(recording.video_bitrate(), bitrate, "{codec:?} {preset:?}");
+        }
+
+        for saved_codec in [Codec::H264, Codec::Hevc, Codec::Lossless] {
+            for preset in [Preset::Low, Preset::Standard, Preset::High] {
+                let saved = Settings {
+                    codec: saved_codec,
+                    preset,
+                    ..Settings::default()
+                };
+                let before = saved.clone();
+                let mut codecs = vec![Some(Codec::H264), Some(Codec::Hevc)];
+                if saved_codec != Codec::Lossless {
+                    codecs.push(None);
+                }
+                for codec in codecs {
+                    let recording = saved.with_overrides(&explicit(4000, codec)).unwrap();
+                    assert_eq!(recording.video_bitrate(), 4_000_000, "{saved_codec:?} {codec:?}");
+                    assert_eq!(recording.codec, codec.unwrap_or(saved_codec));
+                    assert_eq!(recording.preset, preset);
+
+                    // The bitrate is carried for this recording but serializes as if absent.
+                    let without = Settings {
+                        video_bitrate_kbps: None,
+                        ..recording.clone()
+                    };
+                    assert_ne!(recording, without);
+                    assert_eq!(
+                        serde_json::to_string(&recording).unwrap(),
+                        serde_json::to_string(&without).unwrap()
+                    );
+                }
+                assert_eq!(saved, before);
+            }
+        }
+
+        let saved = Settings::default();
+        for (kbps, bitrate) in [(500, 500_000), (200_000, 200_000_000)] {
+            let recording = saved.with_overrides(&explicit(kbps, None)).unwrap();
+            assert_eq!(recording.video_bitrate(), bitrate);
+        }
+        let out_of_range =
+            Err("The explicit video bitrate must be from 500 to 200000 kbps".to_string());
+        for kbps in [0, 499, 200_001, u32::MAX] {
+            assert_eq!(saved.with_overrides(&explicit(kbps, None)), out_of_range, "{kbps}");
+        }
+
+        let lossless = Err(
+            "The explicit video bitrate applies only to h264 and hevc, not to lossless".to_string(),
+        );
+        assert_eq!(
+            saved.with_overrides(&explicit(4000, Some(Codec::Lossless))),
+            lossless
+        );
+        let saved_lossless = Settings {
+            codec: Codec::Lossless,
+            ..Settings::default()
+        };
+        assert_eq!(saved_lossless.with_overrides(&explicit(4000, None)), lossless);
+        // The range is checked before the codec.
+        assert_eq!(saved_lossless.with_overrides(&explicit(499, None)), out_of_range);
+
+        // A settings file or GUI update that names the field cannot set it.
+        let loaded: Settings =
+            serde_json::from_str(r#"{"fps":30,"video_bitrate_kbps":4000}"#).unwrap();
+        assert_eq!(loaded.video_bitrate_kbps, None);
+        assert_eq!(loaded.video_bitrate(), 15_000_000);
     }
 
     #[test]

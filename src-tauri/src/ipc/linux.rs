@@ -278,4 +278,46 @@ mod tests {
         }
         assert_eq!(parse_request(br#"{"cmd":"status"}"#), Ok(Request::Status));
     }
+
+    #[test]
+    fn the_app_decodes_an_explicit_bitrate_and_the_older_preset_forms() {
+        use crate::ipc_protocol::{Codec, Preset, Quality};
+        let start = |preset| Request::Start {
+            target: None,
+            max_duration_secs: 5,
+            codec: Some(Codec::Hevc),
+            preset,
+            fps: None,
+            with_audio: None,
+            with_cursor: None,
+            with_input_log: None,
+            output: None,
+        };
+        for preset in [
+            Some(Quality::VideoBitrate {
+                video_bitrate_kbps: 4000,
+            }),
+            Some(Quality::Preset(Preset::High)),
+            None,
+        ] {
+            let line = encode_request(&start(preset)).unwrap();
+            assert_eq!(parse_request(line.as_bytes()), Ok(start(preset)), "{line}");
+        }
+        for (line, preset) in [
+            (
+                r#"{"cmd":"start","max_duration_secs":5,"codec":"hevc"}"#,
+                None,
+            ),
+            (
+                r#"{"cmd":"start","max_duration_secs":5,"codec":"hevc","preset":null}"#,
+                None,
+            ),
+            (
+                r#"{"cmd":"start","max_duration_secs":5,"codec":"hevc","preset":"low"}"#,
+                Some(Quality::Preset(Preset::Low)),
+            ),
+        ] {
+            assert_eq!(parse_request(line.as_bytes()), Ok(start(preset)), "{line}");
+        }
+    }
 }

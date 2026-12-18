@@ -190,7 +190,7 @@ fn ffmpeg_command(source: &Source, settings: &AppSettings) -> Command {
                     "zerolatency",
                 ])
                 .arg("-b:v")
-                .arg(settings.codec.bitrate(settings.preset).to_string())
+                .arg(settings.video_bitrate().to_string())
                 .args(["-f", "mp4"]);
         }
     }
@@ -504,7 +504,7 @@ impl Progress {
 mod tests {
     use super::*;
     use crate::recording::tests::{claim_output_file, temporary_directory};
-    use crate::settings::Preset;
+    use crate::settings::{Preset, Quality, RecordingOverrides};
 
     #[test]
     fn command_uses_the_selected_input_and_encoder_with_seekable_output() {
@@ -598,6 +598,28 @@ mod tests {
             assert_eq!(inputs, [":17", "@DEFAULT_MONITOR@"]);
             assert_eq!(args.last(), Some(&"fd:"));
             assert!(!args.contains(&"-y"));
+
+            if codec != Codec::Lossless {
+                let explicit = settings
+                    .with_overrides(&RecordingOverrides {
+                        preset: Some(Quality::VideoBitrate {
+                            video_bitrate_kbps: 4000,
+                        }),
+                        ..RecordingOverrides::default()
+                    })
+                    .unwrap();
+                let command = ffmpeg_command(&source, &explicit);
+                let args: Vec<_> = command
+                    .get_args()
+                    .map(|arg| arg.to_str().unwrap())
+                    .collect();
+                let rates: Vec<_> = args
+                    .windows(2)
+                    .filter(|args| args[0] == "-b:v")
+                    .map(|args| args[1])
+                    .collect();
+                assert_eq!(rates, ["4000000"], "{encoder}");
+            }
         }
         source.window_id = None;
         source.x = 1925;

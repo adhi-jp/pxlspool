@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use ipc_protocol::linux::{encode_request, Endpoint};
 #[cfg(windows)]
 use ipc_protocol::windows::{pipe_name, pipe_owned_by, UserSid};
-use ipc_protocol::{CaptureTarget, Codec, Preset, Request};
+use ipc_protocol::{CaptureTarget, Codec, Preset, Quality, Request, VIDEO_BITRATE_KBPS};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 #[cfg(windows)]
@@ -47,6 +47,7 @@ use windows_sys::Win32::System::Threading::{CreateProcessW, PROCESS_INFORMATION,
 const USAGE_COMMANDS: &str = "\
 Usage:
   pxlspool-cli start --max-duration <SECONDS> [TARGET] [OPTIONS]
+                     [--preset low|standard|high | --video-bitrate <KBPS>]
   pxlspool-cli stop
   pxlspool-cli status
   pxlspool-cli quit
@@ -99,6 +100,12 @@ start targets:
 start options (for this recording only):
   --codec h264|hevc|lossless
   --preset low|standard|high
+  --video-bitrate <KBPS>  Target video bitrate in kbps (1000 bit/s) from
+                          500 to 200000, h264 and hevc only: if lossless is
+                          saved, also give --codec h264 or hevc. Cannot be used
+                          with --preset. A target: the result depends on the
+                          content, and an encoder can still refuse a value in
+                          the range.
   --fps 30|60
   --audio on|off          Record system audio.
   --cursor on|off         Draw the mouse cursor.
@@ -244,6 +251,7 @@ fn parse_start(options: &[&str]) -> Result<Invocation, UsageError> {
     let mut filter = WindowFilter::default();
     let mut codec = None;
     let mut preset = None;
+    let mut video_bitrate_kbps = None;
     let mut fps = None;
     let mut with_audio = None;
     let mut with_cursor = None;
@@ -306,6 +314,19 @@ fn parse_start(options: &[&str]) -> Result<Invocation, UsageError> {
                 };
                 set_once(&mut preset, value, option)?;
             }
+            "--video-bitrate" => {
+                let value = match option_value(&mut options, option)?.parse::<u32>() {
+                    Ok(kbps) if VIDEO_BITRATE_KBPS.contains(&kbps) => kbps,
+                    _ => {
+                        return Err(invalid(format!(
+                            "--video-bitrate must be a whole number of kbps from {} to {}",
+                            VIDEO_BITRATE_KBPS.start(),
+                            VIDEO_BITRATE_KBPS.end()
+                        )))
+                    }
+                };
+                set_once(&mut video_bitrate_kbps, value, option)?;
+            }
             "--fps" => {
                 let value = match option_value(&mut options, option)?.parse::<u32>() {
                     Ok(value @ (30 | 60)) => value,
@@ -346,6 +367,17 @@ fn parse_start(options: &[&str]) -> Result<Invocation, UsageError> {
             "--window-title and --process cannot be combined with --monitor or --window",
         ));
     }
+    // Checked after all options are read, so the order of the options does not matter.
+    let preset = match video_bitrate_kbps {
+        Some(_) if preset.is_some() => {
+            return Err(invalid("--video-bitrate cannot be combined with --preset"));
+        }
+        Some(_) if codec == Some(Codec::Lossless) => {
+            return Err(invalid("--video-bitrate cannot be combined with --codec lossless"));
+        }
+        Some(video_bitrate_kbps) => Some(Quality::VideoBitrate { video_bitrate_kbps }),
+        None => preset.map(Quality::Preset),
+    };
     let start = Request::Start {
         target,
         max_duration_secs,
@@ -960,7 +992,7 @@ mod tests {
                     target: Some(CaptureTarget::Monitor { monitor_index: 1 }),
                     max_duration_secs: 3,
                     codec: Some(Codec::Hevc),
-                    preset: Some(Preset::Low),
+                    preset: Some(Quality::Preset(Preset::Low)),
                     fps: Some(30),
                     with_audio: Some(false),
                     with_cursor: Some(true),
@@ -992,7 +1024,7 @@ mod tests {
                     target: None,
                     max_duration_secs: 3,
                     codec: Some(Codec::Lossless),
-                    preset: Some(Preset::High),
+                    preset: Some(Quality::Preset(Preset::High)),
                     fps: Some(60),
                     with_audio: Some(true),
                     with_cursor: Some(false),
@@ -1014,7 +1046,7 @@ mod tests {
                     target: None,
                     max_duration_secs: 3,
                     codec: Some(Codec::H264),
-                    preset: Some(Preset::Standard),
+                    preset: Some(Quality::Preset(Preset::Standard)),
                     fps: None,
                     with_audio: None,
                     with_cursor: None,
@@ -1053,6 +1085,73 @@ mod tests {
         ];
         for (args, expected) in cases {
             assert_eq!(parse_args(args), Ok(expected), "{args:?}");
+        }
+
+        for video_bitrate_kbps in [4000, 500, 200_000] {
+            let value = video_bitrate_kbps.to_string();
+            for codec in [None, Some(("h264", Codec::H264)), Some(("hevc", Codec::Hevc))] {
+                let mut args = vec!["start", "--max-duration", "5", "--video-bitrate", &value];
+                if let Some((name, _)) = codec {
+                    args.extend(["--codec", name]);
+                }
+                let expected = Invocation::Send(Request::Start {
+                    target: None,
+                    max_duration_secs: 5,
+                    codec: codec.map(|(_, codec)| codec),
+                    preset: Some(Quality::VideoBitrate { video_bitrate_kbps }),
+                    fps: None,
+                    with_audio: None,
+                    with_cursor: None,
+                    with_input_log: None,
+                    output: None,
+                });
+                assert_eq!(parse_args(&args), Ok(expected), "{args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn video_bitrate_usage_errors_name_the_option_and_the_reason() {
+        assert!(USAGE_COMMANDS.contains("--video-bitrate <KBPS>"));
+        assert!(USAGE_OPTIONS.contains("--video-bitrate <KBPS>"));
+        assert!(USAGE_OPTIONS.contains(&format!(
+            "{} to {}",
+            VIDEO_BITRATE_KBPS.start(),
+            VIDEO_BITRATE_KBPS.end()
+        )));
+        let range = "--video-bitrate must be a whole number of kbps from 500 to 200000";
+        let with_preset = "--video-bitrate cannot be combined with --preset";
+        let with_lossless = "--video-bitrate cannot be combined with --codec lossless";
+        let cases: &[(&[&str], &str)] = &[
+            (&["--video-bitrate", "499"], range),
+            (&["--video-bitrate", "200001"], range),
+            (&["--video-bitrate", "0"], range),
+            (&["--video-bitrate", "-1"], range),
+            (&["--video-bitrate", "1.5"], range),
+            (&["--video-bitrate", "8M"], range),
+            (&["--video-bitrate"], "--video-bitrate needs a value"),
+            (
+                &["--video-bitrate", "4000", "--video-bitrate", "5000"],
+                "--video-bitrate is given more than once",
+            ),
+            (&["--video-bitrate", "4000", "--preset", "high"], with_preset),
+            (&["--preset", "high", "--video-bitrate", "4000"], with_preset),
+            (
+                &["--video-bitrate", "4000", "--codec", "lossless"],
+                with_lossless,
+            ),
+            (
+                &["--codec", "lossless", "--video-bitrate", "4000"],
+                with_lossless,
+            ),
+        ];
+        for (options, reason) in cases {
+            let args: Vec<&str> = ["start", "--max-duration", "5"]
+                .iter()
+                .chain(options.iter())
+                .copied()
+                .collect();
+            assert_eq!(parse_args(&args), Err(invalid(*reason)), "{args:?}");
         }
     }
 

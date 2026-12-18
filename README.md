@@ -173,7 +173,8 @@ pxlspool-cli start --max-duration <SECONDS>
                      [--monitor <N> | --window <HWND> | --process <NAME>
                       | --window-title <TEXT> [--process <NAME>]
                       | --window-title-exact <TEXT> [--process <NAME>]]
-                     [--codec h264|hevc|lossless] [--preset low|standard|high]
+                     [--codec h264|hevc|lossless]
+                     [--preset low|standard|high | --video-bitrate <KBPS>]
                      [--fps 30|60] [--audio on|off] [--cursor on|off]
                      [--input-log on|off] [--output <FILE>]
 pxlspool-cli stop
@@ -214,6 +215,16 @@ pxlspool-cli --help
     The saved settings (`settings.json`) are not changed. The settings row in the GUI does
     not reflect the overrides and keeps showing the saved settings.
     The size warning estimate uses the overridden values. An invalid value gives exit code 2.
+  - **Explicit video bitrate**: `--video-bitrate <KBPS>` sets the target video bitrate
+    of that H.264 / HEVC recording in place of the preset, as a whole number of
+    kilobits per second (1 kbps = 1000 bit/s) from 500 to 200000. It is a target the
+    encoder aims for, not a measurement: the bitrate of the file depends on the content.
+    It cannot be combined with `--preset` or with `--codec lossless` (exit code 2).
+    When the saved codec is lossless, give `--codec h264` or `--codec hevc` as well;
+    otherwise `start` returns `ok:false` and nothing is recorded.
+    An encoder can still refuse a value inside the range. On Linux, `start` then
+    fails. On Windows, the failure appears in `status` or `stop` after `start`
+    has succeeded.
   - **Choosing the output file**: `--output <FILE>` lets you specify the file to create
     directly. When it is omitted, the file is named automatically in the save folder,
     as before.

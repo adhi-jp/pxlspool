@@ -1349,9 +1349,7 @@ where
                     with_audio: recording_settings.with_audio,
                     codec: recording_settings.codec,
                     fps: recording_settings.fps,
-                    bitrate: recording_settings
-                        .codec
-                        .bitrate(recording_settings.preset),
+                    bitrate: recording_settings.video_bitrate(),
                 },
             );
             launch_lossy_session(
@@ -1901,7 +1899,7 @@ fn estimated_size_bytes(
             } else {
                 0
             };
-            let video = u128::from(settings.codec.bitrate(settings.preset));
+            let video = u128::from(settings.video_bitrate());
             Some((video + audio) * secs / 8)
         }
         Codec::Lossless => {
@@ -2638,7 +2636,7 @@ fn push_unique_error(errors: &mut Vec<String>, error: String) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::settings::Preset;
+    use crate::settings::{Preset, Quality};
 
     pub(crate) fn claim_output_file(codec: Codec, output: &Path) -> Result<OutputClaim, String> {
         claim_explicit_output(codec, output, false)
@@ -3439,6 +3437,30 @@ pub(crate) mod tests {
                 - estimated_size_bytes(&without_audio, full_hd, 80).unwrap(),
             15_360_000
         );
+    }
+
+    #[test]
+    fn h264_and_hevc_estimate_uses_an_explicit_bitrate_instead_of_the_preset() {
+        for codec in [Codec::H264, Codec::Hevc] {
+            let saved = AppSettings {
+                preset: Preset::High,
+                ..recording_settings(codec, true)
+            };
+            let explicit = |video_bitrate_kbps| {
+                saved
+                    .with_overrides(&RecordingOverrides {
+                        preset: Some(Quality::VideoBitrate { video_bitrate_kbps }),
+                        ..RecordingOverrides::default()
+                    })
+                    .unwrap()
+            };
+            let highest = explicit(200_000);
+            assert_eq!(estimated_size_bytes(&highest, None, 200), Some(5_004_800_000));
+            assert!(size_warning(&highest, || None, 200).is_some());
+            let lowest = explicit(500);
+            assert_eq!(estimated_size_bytes(&lowest, None, 200), Some(17_300_000));
+            assert!(size_warning(&lowest, || None, 200).is_none());
+        }
     }
 
     #[test]
