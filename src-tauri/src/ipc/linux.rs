@@ -9,7 +9,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 use super::{serve_connection, show_reply, Handoff, ListenError, HANDOFF_RETRY_INTERVAL};
 use crate::ipc_protocol::{
-    linux::{encode_request, Endpoint, RequestWithDisplay},
+    linux::{display_independent, encode_request, Endpoint, RequestWithDisplay},
     Request,
 };
 
@@ -77,7 +77,7 @@ pub(super) fn request_for_display(
     current_display: Option<&OsStr>,
 ) -> Result<Request, String> {
     if let Some(display) = envelope.display {
-        if !matches!(envelope.request, Request::Stop | Request::Status)
+        if !display_independent(&envelope.request)
             && Some(OsStr::new(&display)) != current_display
         {
             return Err("pxlspool is running on a different X11 display".to_string());
@@ -249,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn display_mismatch_rejects_capture_and_show_but_keeps_stop_and_status() {
+    fn display_mismatch_rejects_capture_and_show_but_keeps_stop_status_and_quit() {
         let current = Some(OsStr::new(":31"));
         for (json, matches_display) in [
             (r#"{"cmd":"list_monitors","display":":31"}"#, true),
@@ -266,6 +266,7 @@ mod tests {
             ),
             (r#"{"cmd":"stop","display":":32"}"#, true),
             (r#"{"cmd":"status","display":":32"}"#, true),
+            (r#"{"cmd":"quit","display":":32"}"#, true),
             (r#"{"cmd":"show"}"#, true),
         ] {
             let envelope = serde_json::from_str(json).unwrap();

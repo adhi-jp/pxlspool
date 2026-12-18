@@ -991,7 +991,7 @@ impl Default for RecordingState {
 
 impl RecordingState {
     // Begin closing the app. Only the first call returns the completions value at that moment.
-    // Called from the UI thread, so it does not wait for the lock that stopping a recording holds.
+    // The UI thread also calls this, so it does not wait for the lock held by a stop.
     pub fn begin_closing(&self) -> Option<u64> {
         let mut began = false;
         let since = *self.closing_since.get_or_init(|| {
@@ -999,6 +999,16 @@ impl RecordingState {
             self.completions.load(Ordering::SeqCst)
         });
         began.then_some(since)
+    }
+
+    // Hold the lock through begin_closing so a start cannot slip in after the idle check.
+    pub(crate) fn begin_closing_if_idle(&self) -> Result<bool, String> {
+        let lifecycle = self.lifecycle();
+        // Even an ended capture still needs its result collected by the caller.
+        if lifecycle.session.is_some() {
+            return Err("A recording is still open. Run stop first, then quit".to_string());
+        }
+        Ok(self.begin_closing().is_some())
     }
 
     // No recording starts while closing. The recording status is not written; only the caller gets the refusal.
@@ -2711,6 +2721,74 @@ pub(crate) mod tests {
         retain_completion_in(&state, &saved, StopCause::Manual);
         assert_eq!(state.begin_closing(), None);
         assert_eq!(state.begin_closing(), None);
+    }
+
+    #[test]
+    fn idle_quit_begins_closing_once_and_refuses_later_starts() {
+        let state = RecordingState::default();
+        assert_eq!(state.begin_closing_if_idle(), Ok(true));
+        assert!(state.is_closing());
+        assert_eq!(state.begin_closing_if_idle(), Ok(false));
+        assert!(state.refuse_start_while_closing().is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quit_leaves_a_running_or_unfinalized_session_for_stop() {
+        let state = RecordingState::default();
+        let boundary = Arc::new(OnceLock::new());
+        // Stand in for the capture thread until the test ends the capture.
+        let (finish, wait) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let _ = wait.recv();
+            Ok(())
+        });
+        let capture = ActiveCapture::Lossy {
+            control: CaptureControl::new(
+                worker,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(idle_handler(boundary.clone()).into()),
+            ),
+            keep_alive: KeepAlive::spawn(boundary, || true).unwrap(),
+            callback_finalizer: Box::new(|| panic!("quit finalized the recording")),
+        };
+        state.lifecycle().session = Some(ActiveSession {
+            input_log: None,
+            capture,
+            audio: None,
+            wav: None,
+            output_path: PathBuf::new(),
+            started_at: Instant::now(),
+            minimized_on_start: false,
+            awake: None,
+            time_limit: None,
+        });
+        let refused = || {
+            let error = state.begin_closing_if_idle().unwrap_err();
+            assert!(error.contains("stop first, then quit"));
+            assert!(!state.is_closing());
+        };
+        refused();
+        finish.send(()).unwrap();
+        {
+            let lifecycle = state.lifecycle();
+            let capture = &lifecycle.session.as_ref().unwrap().capture;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !capture.is_finished() {
+                assert!(Instant::now() < deadline, "capture did not end");
+                std::thread::yield_now();
+            }
+        }
+        refused();
+        let session = state.lifecycle().session.take().unwrap();
+        let ActiveCapture::Lossy {
+            control, keep_alive, ..
+        } = session.capture
+        else {
+            unreachable!()
+        };
+        control.wait().unwrap();
+        assert_eq!(keep_alive.join(), None);
     }
 
     #[test]

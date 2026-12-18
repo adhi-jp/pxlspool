@@ -176,6 +176,7 @@ pxlspool-cli start --max-duration <SECONDS>
                      [--input-log on|off] [--output <FILE>]
 pxlspool-cli stop
 pxlspool-cli status
+pxlspool-cli quit
 pxlspool-cli list monitors
 pxlspool-cli list windows
 pxlspool-cli --help
@@ -270,6 +271,13 @@ pxlspool-cli --help
   ```
   {"ok":true,"recording":false,"saved_path":"C:\\...\\pxlspool_20261017_103000.mp4","error":null,"saved_by_hotkey":false,"stopped_by_time_limit":false,"warning":null}
   ```
+- `quit` closes the app and returns `{"ok":true}` once the app process has exited.
+  If a recording is running or has ended but has yet to be finalized, the app
+  refuses to quit and leaves the recording alone. Run `stop` first, then `quit`.
+  If the app accepts the request but has not exited after 10 seconds, the CLI
+  returns `ok:false` with exit code 1. The app may still be closing.
+  `quit` never launches the app. If it is closed, the CLI returns
+  `{"ok":false,"error":"pxlspool is not running"}` with exit code 1.
 - `list monitors` / `list windows`: the list of targets that can be passed to `start`.
   ```
   {"ok":true,"monitors":[{"index":1,"name":"...","width":1920,"height":1080}]}
@@ -309,6 +317,10 @@ pxlspool-cli --help
 `start` → task → `stop`. Pass the longest time the task can take as `--max-duration`.
 When that time has passed, the app stops and saves the recording by itself (even if `stop` is forgotten,
 the recording does not keep running).
+
+If your script launched the app, it can optionally run `quit` after `stop`.
+Check `status` before the first `start` or `list`. A reply of `pxlspool is not running`
+is only a hint that your script will launch the app. Someone could open it in between.
 
 On **Linux and WSLg**, run the CLI from the checkout root after the
 [Linux build](#linux-and-wslg). List windows and replace `5123456789123456` with
@@ -364,11 +376,12 @@ $r.saved_path
 
 - `start` and `list` **launch the GUI automatically** if it is closed. They run
   `pxlspool` or `pxlspool.exe` next to the CLI and wait up to about 10 seconds to
-  connect. `stop` and `status` require a running app. Otherwise they return
+  connect. The app keeps running until you close it, even after recording stops.
+  `stop`, `status`, and `quit` require a running app. Otherwise they return
   `ok:false` with exit code 1.
 - On **Linux**, use the same `DISPLAY` as the running GUI. A different
   supplied value prevents listing targets, starting a recording or bringing
-  the GUI to the front. You can still use `status` and `stop`. The CLI asks the
+  the GUI to the front. You can still use `status`, `stop`, and `quit`. The CLI asks the
   window manager to start the GUI minimized without taking focus. The window
   manager decides how to apply these requests.
 - On **Windows**, operating through the CLI does not move focus away from the window

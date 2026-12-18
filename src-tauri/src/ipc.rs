@@ -41,6 +41,11 @@ struct Deadlines {
     drain: Duration,
 }
 
+enum Action {
+    Reply(Value),
+    Quit,
+}
+
 async fn serve_connection(
     app: &AppHandle,
     stream: impl AsyncRead + AsyncWrite + Unpin,
@@ -50,18 +55,44 @@ async fn serve_connection(
         write_response: WRITE_RESPONSE_TIMEOUT,
         drain: DRAIN_TIMEOUT,
     };
-    exchange(stream, &deadlines, |request| async {
-        let app = app.clone();
-        let task = move || handle_request(&app, request);
-        match tauri::async_runtime::spawn_blocking(task).await {
-            Ok(result) => result,
-            Err(error) => {
+    let handle = app.clone();
+    exchange_with_exit(
+        stream,
+        &deadlines,
+        move |request| handle_request(&handle, request),
+        || crate::close_from_cli(app),
+    )
+    .await
+}
+
+async fn exchange_with_exit(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    deadlines: &Deadlines,
+    handle: impl FnOnce(Request) -> Result<Action, String> + Send + 'static,
+    exit: impl FnOnce(),
+) -> std::io::Result<()> {
+    let mut should_exit = false;
+    let outcome = exchange(stream, deadlines, |request| async {
+        let action = tauri::async_runtime::spawn_blocking(move || handle(request))
+            .await
+            .map_err(|error| {
                 eprintln!("Handling a request from the CLI terminated abnormally: {error}");
-                Err(format!("An internal error occurred while handling the request: {error}"))
+                format!("An internal error occurred while handling the request: {error}")
+            })?;
+        match action? {
+            Action::Reply(body) => Ok(body),
+            Action::Quit => {
+                should_exit = true;
+                Ok(json!({}))
             }
         }
     })
-    .await
+    .await;
+    // Let the client read the reply first. A disconnect or timeout cannot cancel an accepted quit.
+    if should_exit {
+        exit();
+    }
+    outcome
 }
 
 // Returns TimedOut if the future does not finish within the deadline. The caller drops the connection.
@@ -133,7 +164,7 @@ fn parse_request(line: &[u8]) -> Result<Request, String> {
     }
 }
 
-fn handle_request(app: &AppHandle, request: Request) -> Result<Value, String> {
+fn handle_request(app: &AppHandle, request: Request) -> Result<Action, String> {
     match request {
         Request::Start {
             target,
@@ -181,6 +212,7 @@ fn handle_request(app: &AppHandle, request: Request) -> Result<Value, String> {
             serde_json::to_value(status)
                 .map_err(|error| format!("Could not convert the recording status to JSON: {error}"))
         }
+        Request::Quit => return quit(&app.state::<recording::RecordingState>()),
         Request::ListMonitors => {
             recording::list_monitors().map(|monitors| json!({ "monitors": monitors }))
         }
@@ -188,6 +220,15 @@ fn handle_request(app: &AppHandle, request: Request) -> Result<Value, String> {
             recording::list_windows(app.clone()).map(|windows| json!({ "windows": windows }))
         }
         Request::Show => show_main_window(app).map(|()| json!({})),
+    }
+    .map(Action::Reply)
+}
+
+fn quit(state: &recording::RecordingState) -> Result<Action, String> {
+    if state.begin_closing_if_idle()? {
+        Ok(Action::Quit)
+    } else {
+        Ok(Action::Reply(json!({})))
     }
 }
 
@@ -387,6 +428,119 @@ mod tests {
                 .unwrap();
             assert_eq!(outcome.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
             drop(client);
+        });
+    }
+
+    const QUIT: &[u8] = b"{\"cmd\":\"quit\"}\n";
+
+    fn accept_quit(request: Request) -> Result<Action, String> {
+        assert_eq!(request, Request::Quit);
+        quit(&recording::RecordingState::default())
+    }
+
+    #[test]
+    fn quit_exits_once_after_the_client_reads_the_reply_and_closes() {
+        tauri::async_runtime::block_on(async {
+            let (server, mut client) = duplex(1024);
+            client.write_all(QUIT).await.unwrap();
+            let read = Arc::new(AtomicBool::new(false));
+            let flag = read.clone();
+            let task = tauri::async_runtime::spawn(async move {
+                let deadlines = Deadlines {
+                    drain: GUARD / 2,
+                    ..short()
+                };
+                let mut exits = 0;
+                exchange_with_exit(server, &deadlines, accept_quit, || {
+                    assert!(flag.load(Ordering::SeqCst));
+                    exits += 1;
+                })
+                .await
+                .unwrap();
+                exits
+            });
+            let mut reader = BufReader::new(client);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "{\"ok\":true}\n");
+            read.store(true, Ordering::SeqCst);
+            drop(reader);
+            assert_eq!(tokio::time::timeout(GUARD, task).await.unwrap().unwrap(), 1);
+        });
+    }
+
+    #[test]
+    fn quit_still_exits_once_if_the_client_disconnects_or_stalls() {
+        use std::io::ErrorKind;
+
+        async fn check_exit(server: tokio::io::DuplexStream) -> ErrorKind {
+            let mut exits = 0;
+            let outcome = tokio::time::timeout(
+                GUARD,
+                exchange_with_exit(server, &short(), accept_quit, || exits += 1),
+            )
+            .await
+            .expect("write or drain deadline did not take effect");
+            assert_eq!(exits, 1);
+            outcome.unwrap_err().kind()
+        }
+
+        tauri::async_runtime::block_on(async {
+            let (server, mut client) = duplex(32);
+            client.write_all(QUIT).await.unwrap();
+            drop(client);
+            assert_eq!(check_exit(server).await, ErrorKind::BrokenPipe);
+
+            // A full buffer blocks the write.
+            let (mut server, mut client) = duplex(32);
+            client.write_all(QUIT).await.unwrap();
+            server.write_all(&[0; 32]).await.unwrap();
+            assert_eq!(check_exit(server).await, ErrorKind::TimedOut);
+            drop(client);
+
+            // An open client with room for the response blocks the drain.
+            let (server, mut client) = duplex(32);
+            client.write_all(QUIT).await.unwrap();
+            assert_eq!(check_exit(server).await, ErrorKind::TimedOut);
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).await.unwrap();
+            assert_eq!(reply, "{\"ok\":true}\n");
+        });
+    }
+
+    #[test]
+    fn ordinary_requests_refusals_and_repeated_quits_do_not_start_an_exit() {
+        tauri::async_runtime::block_on(async {
+            let closing = recording::RecordingState::default();
+            closing.begin_closing();
+            for (line, result, expected) in [
+                (
+                    b"{\"cmd\":\"status\"}\n".as_slice(),
+                    Ok(Action::Reply(json!({}))),
+                    json!({ "ok": true }),
+                ),
+                (
+                    QUIT,
+                    Err("busy".to_string()),
+                    json!({ "ok": false, "error": "busy" }),
+                ),
+                (QUIT, quit(&closing), json!({ "ok": true })),
+            ] {
+                let (server, mut client) = duplex(1024);
+                client.write_all(line).await.unwrap();
+                client.shutdown().await.unwrap();
+                exchange_with_exit(
+                    server,
+                    &short(),
+                    move |_| result,
+                    || panic!("unexpected exit"),
+                )
+                .await
+                .unwrap();
+                let mut reply = Vec::new();
+                client.read_to_end(&mut reply).await.unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&reply).unwrap(), expected);
+            }
         });
     }
 

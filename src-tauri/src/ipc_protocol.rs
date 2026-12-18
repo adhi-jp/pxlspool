@@ -69,6 +69,7 @@ pub enum Request {
     },
     Stop,
     Status,
+    Quit,
     ListMonitors,
     ListWindows,
     // The second launch of pxlspool asks the running app to bring its main window to the front.
@@ -151,10 +152,12 @@ mod tests {
         for (line, expected) in [
             (r#"{"cmd":"stop"}"#, Request::Stop),
             (r#"{"cmd":"status"}"#, Request::Status),
+            (r#"{"cmd":"quit"}"#, Request::Quit),
             (r#"{"cmd":"list_monitors"}"#, Request::ListMonitors),
             (r#"{"cmd":"list_windows"}"#, Request::ListWindows),
         ] {
             assert_eq!(serde_json::from_str::<Request>(line).unwrap(), expected);
+            assert_eq!(serde_json::to_string(&expected).unwrap(), line);
         }
     }
 

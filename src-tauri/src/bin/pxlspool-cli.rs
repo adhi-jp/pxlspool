@@ -10,17 +10,19 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::{Display, Write as _};
 #[cfg(windows)]
 use std::fs::{File, OpenOptions};
-#[cfg(windows)]
-use std::io;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 #[cfg(windows)]
 use std::mem;
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd as ProcessHandle;
 #[cfg(target_os = "linux")]
 use std::os::unix::{net::UnixStream, process::CommandExt};
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle as ProcessHandle};
 #[cfg(windows)]
 use std::path::Component;
 use std::path::{Path, PathBuf};
@@ -47,6 +49,7 @@ Usage:
   pxlspool-cli start --max-duration <SECONDS> [TARGET] [OPTIONS]
   pxlspool-cli stop
   pxlspool-cli status
+  pxlspool-cli quit
   pxlspool-cli list monitors
   pxlspool-cli list windows
 
@@ -76,6 +79,8 @@ const USAGE_OPTIONS: &str = "  stop    Stops recording, waits until the file is 
           and stopped_by_time_limit.
   status  Prints recording, saved_path, error, saved_by_hotkey,
           stopped_by_time_limit, and warning.
+  quit    Closes the running app and waits for it to exit. If a recording
+          is still open, run stop first, then quit.
   list    Prints monitor indexes for --monitor, or window handles, titles, and
           process names for --window.
 
@@ -209,9 +214,10 @@ fn parse_args<S: AsRef<str>>(args: &[S]) -> Result<Invocation, UsageError> {
         ["start", options @ ..] => parse_start(options),
         ["stop"] => Ok(Invocation::Send(Request::Stop)),
         ["status"] => Ok(Invocation::Send(Request::Status)),
+        ["quit"] => Ok(Invocation::Send(Request::Quit)),
         ["list", "monitors"] => Ok(Invocation::Send(Request::ListMonitors)),
         ["list", "windows"] => Ok(Invocation::Send(Request::ListWindows)),
-        [command @ ("stop" | "status"), ..] => {
+        [command @ ("stop" | "status" | "quit"), ..] => {
             Err(invalid(format!("{command} takes no arguments")))
         }
         ["list", ..] => Err(invalid("list takes exactly one of: monitors, windows")),
@@ -446,12 +452,23 @@ fn invalid(reason: impl Into<String>) -> UsageError {
     UsageError::Invalid(reason.into())
 }
 
-fn send_request(request: &Request) -> Result<Value, String> {
-    let may_launch = matches!(
+fn may_launch(request: &Request) -> bool {
+    matches!(
         request,
         Request::Start { .. } | Request::ListMonitors | Request::ListWindows
-    );
-    let mut stream = connect(may_launch)?;
+    )
+}
+
+fn send_request(request: &Request) -> Result<Value, String> {
+    let mut stream = connect(may_launch(request))?;
+    // Take a handle on this instance before asking it to exit. Its PID can be reused later.
+    let process = if matches!(request, Request::Quit) {
+        Some(server_process(&stream).map_err(|error| {
+            format!("Could not open the pxlspool process to wait for exit: {error}")
+        })?)
+    } else {
+        None
+    };
     #[cfg(windows)]
     let mut line = serde_json::to_string(request)
         .map_err(|error| format!("Could not create the request: {error}"))?;
@@ -460,14 +477,96 @@ fn send_request(request: &Request) -> Result<Value, String> {
     line.push('\n');
     stream.write_all(line.as_bytes()).map_err(connection_lost)?;
     let mut response = String::new();
+    // Dropping the reader closes the connection so the server can finish draining it.
     BufReader::new(stream)
         .read_line(&mut response)
         .map_err(connection_lost)?;
     if !response.ends_with('\n') {
         return Err(connection_lost("Could not receive the complete response"));
     }
-    serde_json::from_str(&response)
-        .map_err(|error| format!("Received an invalid response from pxlspool: {error}"))
+    let response = serde_json::from_str(&response)
+        .map_err(|error| format!("Received an invalid response from pxlspool: {error}"))?;
+    if let Some(process) = process {
+        if exit_code(&response) == 0 {
+            wait_for_exit(&process, CONNECT_TIMEOUT)?;
+        }
+    }
+    Ok(response)
+}
+
+#[cfg(windows)]
+fn server_process(pipe: &File) -> io::Result<ProcessHandle> {
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+    let mut pid = 0;
+    // SAFETY: The connected pipe stays open for the call and pid receives the server ID.
+    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == FALSE {
+        return Err(io::Error::last_os_error());
+    }
+    open_process(pid)
+}
+
+#[cfg(windows)]
+fn open_process(pid: u32) -> io::Result<ProcessHandle> {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+
+    // SAFETY: Only a process ID and flags are passed. Request just the right to wait.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, FALSE, pid) };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: OpenProcess returned a new handle. Its sole owner closes it on every path.
+    Ok(unsafe { ProcessHandle::from_raw_handle(handle) })
+}
+
+#[cfg(target_os = "linux")]
+fn server_process(stream: &UnixStream) -> io::Result<ProcessHandle> {
+    use rustix::net::sockopt::socket_peercred;
+    use rustix::process::{pidfd_open, PidfdFlags};
+
+    let pid = socket_peercred(stream)?.pid;
+    Ok(pidfd_open(pid, PidfdFlags::empty())?)
+}
+
+fn wait_for_exit(process: &ProcessHandle, timeout: Duration) -> Result<(), String> {
+    match exited_within(process, timeout) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
+            "pxlspool did not exit within {timeout:?} and may still be closing"
+        )),
+        Err(error) => Err(format!("Could not wait for pxlspool to exit: {error}")),
+    }
+}
+
+#[cfg(windows)]
+fn exited_within(process: &ProcessHandle, timeout: Duration) -> io::Result<bool> {
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    // SAFETY: The process handle has synchronization access and stays open throughout the wait.
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), timeout.as_millis() as u32) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn exited_within(process: &ProcessHandle, timeout: Duration) -> io::Result<bool> {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+    let mut fds = [PollFd::new(process, PollFlags::IN)];
+    let timeout = Timespec {
+        tv_sec: timeout.as_secs() as i64,
+        tv_nsec: timeout.subsec_nanos().into(),
+    };
+    if poll(&mut fds, Some(&timeout))? == 0 {
+        return Ok(false);
+    }
+    if !fds[0].revents().contains(PollFlags::IN) {
+        return Err(io::Error::other("Unexpected event on the pxlspool pidfd"));
+    }
+    Ok(true)
 }
 
 fn connection_lost(detail: impl Display) -> String {
@@ -753,6 +852,46 @@ mod tests {
         for (args, expected) in cases {
             assert_eq!(parse_args(args), Ok(expected), "{args:?}");
         }
+    }
+
+    #[test]
+    fn quit_takes_no_arguments() {
+        assert_eq!(parse_args(&["quit"]), Ok(Invocation::Send(Request::Quit)));
+        assert_eq!(
+            parse_args(&["quit", "now"]),
+            Err(invalid("quit takes no arguments"))
+        );
+    }
+
+    #[test]
+    fn only_start_and_list_may_launch_the_app() {
+        for (request, expected) in [
+            (start(None, 5), true),
+            (Request::ListMonitors, true),
+            (Request::ListWindows, true),
+            (Request::Stop, false),
+            (Request::Status, false),
+            (Request::Quit, false),
+            (Request::Show, false),
+        ] {
+            assert_eq!(may_launch(&request), expected, "{request:?}");
+        }
+    }
+
+    #[test]
+    fn waiting_for_a_live_process_reports_the_exit_timeout() {
+        #[cfg(windows)]
+        let process = open_process(process::id()).unwrap();
+        #[cfg(target_os = "linux")]
+        let process = {
+            let (stream, _peer) = UnixStream::pair().unwrap();
+            server_process(&stream).unwrap()
+        };
+        let error = wait_for_exit(&process, Duration::from_millis(20)).unwrap_err();
+        assert_eq!(
+            error,
+            "pxlspool did not exit within 20ms and may still be closing"
+        );
     }
 
     #[test]

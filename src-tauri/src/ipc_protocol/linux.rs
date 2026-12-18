@@ -62,8 +62,12 @@ pub struct RequestWithDisplay<T> {
     pub display: Option<String>,
 }
 
+pub fn display_independent(request: &Request) -> bool {
+    matches!(request, Request::Stop | Request::Status | Request::Quit)
+}
+
 pub fn encode_request(request: &Request) -> Result<String, String> {
-    let display = if matches!(request, Request::Stop | Request::Status) {
+    let display = if display_independent(request) {
         None
     } else {
         match env::var("DISPLAY") {
@@ -79,6 +83,17 @@ pub fn encode_request(request: &Request) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_status_and_quit_omit_the_display() {
+        for request in [Request::Stop, Request::Status, Request::Quit] {
+            assert!(display_independent(&request));
+            assert_eq!(
+                encode_request(&request).unwrap(),
+                serde_json::to_string(&request).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn endpoint_identity_uses_the_effective_uid_and_both_root_metadata_fields() {

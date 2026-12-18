@@ -158,6 +158,15 @@ fn restore_main_window(app: &tauri::AppHandle) {
     }
 }
 
+fn close_from_cli(app: &tauri::AppHandle) {
+    // Window and tray operations belong on the main thread. Exit even if the event loop is gone.
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || close_app(&handle)) {
+        eprintln!("Could not close pxlspool on the main thread: {error}");
+        finalize_and_exit(app);
+    }
+}
+
 // Closing the main window finalizes the recording, then exits the app. Finalizing
 // can take minutes, so hide the windows and wait on another thread without blocking the UI thread.
 fn close_app(app: &tauri::AppHandle) {
