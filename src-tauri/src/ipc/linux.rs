@@ -281,14 +281,14 @@ mod tests {
 
     #[test]
     fn the_app_decodes_an_explicit_bitrate_and_the_older_preset_forms() {
-        use crate::ipc_protocol::{Codec, Preset, Quality};
-        let start = |preset| Request::Start {
+        use crate::ipc_protocol::{Audio, Codec, Preset, Quality};
+        let start = |preset, with_audio| Request::Start {
             target: None,
             max_duration_secs: 5,
             codec: Some(Codec::Hevc),
             preset,
             fps: None,
-            with_audio: None,
+            with_audio,
             with_cursor: None,
             with_input_log: None,
             output: None,
@@ -300,8 +300,16 @@ mod tests {
             Some(Quality::Preset(Preset::High)),
             None,
         ] {
-            let line = encode_request(&start(preset)).unwrap();
-            assert_eq!(parse_request(line.as_bytes()), Ok(start(preset)), "{line}");
+            for audio in [
+                None,
+                Some(Audio::Enabled(true)),
+                Some(Audio::Enabled(false)),
+                Some(Audio::Bitrate { audio_bitrate_kbps: 128 }),
+            ] {
+                let request = start(preset, audio);
+                let line = encode_request(&request).unwrap();
+                assert_eq!(parse_request(line.as_bytes()), Ok(request), "{line}");
+            }
         }
         for (line, preset) in [
             (
@@ -317,7 +325,7 @@ mod tests {
                 Some(Quality::Preset(Preset::Low)),
             ),
         ] {
-            assert_eq!(parse_request(line.as_bytes()), Ok(start(preset)), "{line}");
+            assert_eq!(parse_request(line.as_bytes()), Ok(start(preset, None)), "{line}");
         }
     }
 }

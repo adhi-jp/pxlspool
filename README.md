@@ -175,7 +175,7 @@ pxlspool-cli start --max-duration <SECONDS>
                       | --window-title-exact <TEXT> [--process <NAME>]]
                      [--codec h264|hevc|lossless]
                      [--preset low|standard|high | --video-bitrate <KBPS>]
-                     [--fps 30|60] [--audio on|off] [--cursor on|off]
+                     [--fps 30|60] [--audio on|off|on:<KBPS>] [--cursor on|off]
                      [--input-log on|off] [--output <FILE>]
 pxlspool-cli stop
 pxlspool-cli status
@@ -214,8 +214,8 @@ pxlspool-cli --help
     check `candidates` and specify the hwnd with `--window`.
   - **Per-recording setting overrides**: `--codec` (`h264` / `hevc` / `lossless`),
     `--preset` (`low` / `standard` / `high`), `--fps` (`30` / `60`),
-    `--audio`, `--cursor`, and `--input-log` (each `on` / `off`) give that recording alone
-    values different from the app settings. Omitted items use the saved settings.
+    `--audio` (`on` / `off` / `on:<KBPS>`), and `--cursor` and `--input-log` (each `on` / `off`)
+    override the app settings for one recording. Omitted items use the saved settings.
     The saved settings (`settings.json`) are not changed. The settings row in the GUI does
     not reflect the overrides and keeps showing the saved settings.
     The size warning estimate uses the overridden values. An invalid value gives exit code 2.
@@ -229,6 +229,11 @@ pxlspool-cli --help
     An encoder can still refuse a value inside the range. On Linux, `start` then
     fails. On Windows, the failure appears in `status` or `stop` after `start`
     has succeeded.
+  - **Audio bitrate** for H.264 and HEVC only. Use `--audio on:96`, `on:128`,
+    `on:160` or `on:192` to record system audio at the chosen AAC target in kbps.
+    The measured bitrate can differ. `--audio on` keeps 192 kbps. The bitrate form
+    is refused with `--codec lossless` (exit code 2) or when the saved lossless
+    codec still applies (exit code 1).
   - **Choosing the output file**: `--output <FILE>` lets you specify the file to create
     directly. When it is omitted, the file is named automatically in the save folder,
     as before.
@@ -459,8 +464,9 @@ $r.saved_path
   exceeds 4 GiB, recording starts, but the JSON includes `warning`.
   The warning also appears in the app. On Windows the taskbar button flashes. A window in the
   tray comes back to the taskbar, minimized and without taking focus, and stays there until you open it.
-  For H.264/HEVC the size is estimated from the configured bitrate (+192kbps with audio),
-  and for lossless from about 0.46 bytes/pixel/frame (about 75 seconds at 1080p60 as a rule of thumb).
+  For H.264/HEVC the estimate adds the audio target (192 kbps by default) to the video
+  bitrate when audio is on. For lossless it uses about 0.46 bytes/pixel/frame
+  (about 75 seconds at 1080p60 as a rule of thumb).
   The lossless estimate is a rough figure that depends on the screen content. After seeing the warning,
   you can review `--max-duration`. A recording started with the record button in the app or the hotkey
   shows no warning.

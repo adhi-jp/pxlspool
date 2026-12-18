@@ -550,6 +550,23 @@ mod tests {
     }
 
     #[test]
+    fn an_unsupported_audio_bitrate_decodes_but_the_app_refuses_it() {
+        let line = br#"{"cmd":"start","max_duration_secs":5,"with_audio":{"audio_bitrate_kbps":64}}"#;
+        let Request::Start { with_audio, .. } = parse_request(line).unwrap() else {
+            panic!("expected a start request");
+        };
+        assert_eq!(with_audio, Some(crate::ipc_protocol::Audio::Bitrate { audio_bitrate_kbps: 64 }));
+        let overrides = RecordingOverrides {
+            with_audio,
+            ..RecordingOverrides::default()
+        };
+        assert_eq!(
+            crate::settings::Settings::default().with_overrides(&overrides),
+            Err("The audio bitrate must be 96, 128, 160 or 192 kbps".to_string())
+        );
+    }
+
+    #[test]
     fn start_reply_includes_settings_and_only_includes_a_warning_when_present() {
         let settings = crate::settings::Settings {
             with_audio: false,

@@ -29,8 +29,9 @@ pub enum Preset {
     High,
 }
 
-// Accepted explicit video bitrates in kbps (1 kbps = 1000 bit/s), checked by the CLI and the app.
+// Accepted bitrates in kbps (1 kbps = 1000 bit/s), checked by the CLI and the app.
 pub const VIDEO_BITRATE_KBPS: RangeInclusive<u32> = 500..=200_000;
+pub const AUDIO_BITRATES_KBPS: [u32; 4] = [96, 128, 160, 192];
 
 // The start request's quality: a preset name, or an explicit video bitrate for that recording only.
 // Never saved; settings.json keeps a Preset.
@@ -39,6 +40,14 @@ pub const VIDEO_BITRATE_KBPS: RangeInclusive<u32> = 500..=200_000;
 pub enum Quality {
     Preset(Preset),
     VideoBitrate { video_bitrate_kbps: u32 },
+}
+
+// A bitrate turns audio on for this recording. Older apps expect a boolean and refuse the object.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(untagged)]
+pub enum Audio {
+    Enabled(bool),
+    Bitrate { audio_bitrate_kbps: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,7 +83,7 @@ pub enum Request {
         #[serde(default)]
         fps: Option<u32>,
         #[serde(default)]
-        with_audio: Option<bool>,
+        with_audio: Option<Audio>,
         #[serde(default)]
         with_cursor: Option<bool>,
         #[serde(default)]
@@ -156,7 +165,7 @@ mod tests {
                 codec: Some(Codec::Lossless),
                 preset: Some(Quality::Preset(Preset::High)),
                 fps: Some(30),
-                with_audio: Some(false),
+                with_audio: Some(Audio::Enabled(false)),
                 with_cursor: Some(true),
                 with_input_log: Some(true),
                 output: Some(PathBuf::from(r"C:\Rec\demo.mkv")),
@@ -195,6 +204,51 @@ mod tests {
         }
     }
 
+    fn start_with_audio(with_audio: Option<Audio>) -> Request {
+        Request::Start {
+            target: None,
+            max_duration_secs: 5,
+            codec: None,
+            preset: None,
+            fps: None,
+            with_audio,
+            with_cursor: None,
+            with_input_log: None,
+            output: None,
+        }
+    }
+
+    #[test]
+    fn start_request_carries_an_audio_switch_or_bitrate() {
+        let explicit = start_with_audio(Some(Audio::Bitrate { audio_bitrate_kbps: 128 }));
+        let line = r#"{"cmd":"start","target":null,"max_duration_secs":5,"codec":null,"preset":null,"fps":null,"with_audio":{"audio_bitrate_kbps":128},"with_cursor":null,"with_input_log":null,"output":null}"#;
+        assert_eq!(serde_json::to_string(&explicit).unwrap(), line);
+        assert_eq!(serde_json::from_str::<Request>(line).unwrap(), explicit);
+
+        for (value, expected) in [
+            ("true", Some(Audio::Enabled(true))),
+            ("false", Some(Audio::Enabled(false))),
+            ("null", None),
+        ] {
+            let line = format!(r#"{{"cmd":"start","max_duration_secs":5,"with_audio":{value}}}"#);
+            let request = start_with_audio(expected);
+            assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+            assert_eq!(serde_json::to_string(&expected).unwrap(), value);
+        }
+        let absent = r#"{"cmd":"start","max_duration_secs":5}"#;
+        assert_eq!(serde_json::from_str::<Request>(absent).unwrap(), start_with_audio(None));
+    }
+
+    #[test]
+    fn an_audio_bitrate_that_is_not_a_32_bit_whole_number_is_unreadable() {
+        for value in ["-1", "4294967296", "1.5", r#""128""#, "null"] {
+            let line = format!(
+                r#"{{"cmd":"start","max_duration_secs":5,"with_audio":{{"audio_bitrate_kbps":{value}}}}}"#
+            );
+            assert!(serde_json::from_str::<Request>(&line).is_err(), "{line}");
+        }
+    }
+
     // The start request exactly as apps declared it before the explicit bitrate existed.
     #[allow(dead_code)]
     #[derive(Debug, Deserialize)]
@@ -228,7 +282,7 @@ mod tests {
             codec: Some(Codec::H264),
             preset,
             fps: Some(60),
-            with_audio: Some(false),
+            with_audio: Some(Audio::Enabled(false)),
             with_cursor: None,
             with_input_log: None,
             output: Some(PathBuf::from("/tmp/demo.mp4")),
@@ -278,6 +332,35 @@ mod tests {
                 "an app that knows only preset names accepted {line}"
             );
         }
+    }
+
+    #[test]
+    fn an_app_that_expects_a_switch_refuses_an_audio_bitrate() {
+        for audio in [None, Some(Audio::Enabled(true)), Some(Audio::Enabled(false))] {
+            let line = serde_json::to_string(&start_with_audio(audio)).unwrap();
+            assert!(serde_json::from_str::<PresetNamesOnlyRequest>(&line).is_ok(), "{line}");
+        }
+        let explicit = start_with_audio(Some(Audio::Bitrate { audio_bitrate_kbps: 128 }));
+        let line = serde_json::to_string(&explicit).unwrap();
+        assert!(
+            serde_json::from_str::<PresetNamesOnlyRequest>(&line).is_err(),
+            "an app expecting a boolean accepted {line}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_app_that_expects_a_switch_refuses_an_audio_bitrate_with_display() {
+        use linux::{encode_request, RequestWithDisplay};
+        for audio in [None, Some(Audio::Enabled(true)), Some(Audio::Enabled(false))] {
+            let line = encode_request(&start_with_audio(audio)).unwrap();
+            let decoded = serde_json::from_str::<RequestWithDisplay<PresetNamesOnlyRequest>>(&line);
+            assert!(decoded.is_ok(), "{line}");
+        }
+        let explicit = start_with_audio(Some(Audio::Bitrate { audio_bitrate_kbps: 128 }));
+        let line = encode_request(&explicit).unwrap();
+        let decoded = serde_json::from_str::<RequestWithDisplay<PresetNamesOnlyRequest>>(&line);
+        assert!(decoded.is_err(), "an app expecting a boolean accepted {line}");
     }
 
     #[test]

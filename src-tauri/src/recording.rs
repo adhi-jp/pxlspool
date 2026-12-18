@@ -24,7 +24,6 @@ use crate::lossless::{
 };
 use crate::settings::{
     Codec, RecordingOverrides, RecordingTargets, Settings as AppSettings, SettingsState,
-    AAC_BITRATE_KBPS,
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -275,6 +274,7 @@ struct RecordingFlags {
     first_frame: FirstFrameSignal,
     end_boundary: EndBoundary,
     with_audio: bool,
+    audio_bitrate: u32,
     codec: Codec,
     fps: u32,
     bitrate: u32,
@@ -527,6 +527,7 @@ struct RecordingHandler {
     region: Option<CaptureRegion>,
     first_frame: FirstFrameSignal,
     with_audio: bool,
+    audio_bitrate: u32,
     codec: Codec,
     fps: u32,
     bitrate: u32,
@@ -641,7 +642,9 @@ impl RecordingHandler {
         drop(output.file);
         let encoder = VideoEncoder::new(
             video_settings,
-            AudioSettingsBuilder::new().disabled(!self.with_audio),
+            AudioSettingsBuilder::new()
+                .bitrate(self.audio_bitrate)
+                .disabled(!self.with_audio),
             ContainerSettingsBuilder::new(),
             &output.path,
         )
@@ -729,6 +732,7 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
             region: ctx.flags.region,
             first_frame: ctx.flags.first_frame,
             with_audio: ctx.flags.with_audio,
+            audio_bitrate: ctx.flags.audio_bitrate,
             codec: ctx.flags.codec,
             fps: ctx.flags.fps,
             bitrate: ctx.flags.bitrate,
@@ -1375,6 +1379,7 @@ where
                     first_frame: first_frame.clone(),
                     end_boundary: end_boundary.clone(),
                     with_audio: recording_settings.with_audio,
+                    audio_bitrate: recording_settings.audio_bitrate(),
                     codec: recording_settings.codec,
                     fps: recording_settings.fps,
                     bitrate: recording_settings.video_bitrate(),
@@ -1885,7 +1890,6 @@ fn time_limit_stop_cause(capture_finished: bool) -> StopCause {
     }
 }
 
-const AAC_AUDIO_BITS_PER_SECOND: u128 = AAC_BITRATE_KBPS as u128 * 1000;
 // Lossless-format audio (equivalent to PCM at 48 kHz / 16 bit / 2 ch).
 const LOSSLESS_AUDIO_BYTES_PER_SECOND: u128 = 192_000;
 // Approximate bytes per pixel per frame in the lossless format (0.46), from about 57 MB/s measured at 1080p60.
@@ -1922,7 +1926,7 @@ fn estimated_size_bytes(
     match settings.codec {
         Codec::H264 | Codec::Hevc => {
             let audio = if settings.with_audio {
-                AAC_AUDIO_BITS_PER_SECOND
+                u128::from(settings.audio_bitrate())
             } else {
                 0
             };
@@ -2660,7 +2664,7 @@ fn push_unique_error(errors: &mut Vec<String>, error: String) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::settings::{Preset, Quality};
+    use crate::settings::{Audio, Preset, Quality};
 
     pub(crate) fn claim_output_file(codec: Codec, output: &Path) -> Result<OutputClaim, String> {
         claim_explicit_output(codec, output, false)
@@ -3551,6 +3555,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn h264_estimate_includes_the_selected_audio_bitrate() {
+        let saved = recording_settings(Codec::H264, true);
+        for (with_audio, bytes) in [
+            (Some(Audio::Enabled(false)), 6_750_000_000),
+            (Some(Audio::Bitrate { audio_bitrate_kbps: 96 }), 6_793_200_000),
+            (Some(Audio::Enabled(true)), 6_836_400_000),
+            (None, 6_836_400_000),
+        ] {
+            let settings = saved
+                .with_overrides(&RecordingOverrides {
+                    with_audio,
+                    ..RecordingOverrides::default()
+                })
+                .unwrap();
+            assert_eq!(estimated_size_bytes(&settings, None, 3600), Some(bytes), "{with_audio:?}");
+        }
+    }
+
+    #[test]
     fn h264_and_hevc_estimate_uses_an_explicit_bitrate_instead_of_the_preset() {
         for codec in [Codec::H264, Codec::Hevc] {
             let saved = AppSettings {
@@ -4167,6 +4190,7 @@ pub(crate) mod tests {
             region: None,
             first_frame: Arc::new(OnceLock::new()),
             with_audio: false,
+            audio_bitrate: AppSettings::default().audio_bitrate(),
             codec: Codec::H264,
             fps: 60,
             bitrate: 0,

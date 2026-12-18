@@ -36,7 +36,9 @@ use std::time::{Duration, Instant};
 use ipc_protocol::linux::{encode_request, Endpoint};
 #[cfg(windows)]
 use ipc_protocol::windows::{pipe_name, pipe_owned_by, UserSid};
-use ipc_protocol::{CaptureTarget, Codec, Preset, Quality, Request, VIDEO_BITRATE_KBPS};
+use ipc_protocol::{
+    Audio, CaptureTarget, Codec, Preset, Quality, Request, AUDIO_BITRATES_KBPS, VIDEO_BITRATE_KBPS,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 #[cfg(windows)]
@@ -116,7 +118,11 @@ start options (for this recording only):
                           content, and an encoder can still refuse a value in
                           the range.
   --fps 30|60
-  --audio on|off          Record system audio.
+  --audio on|off|on:<KBPS>
+                          Record system audio. on keeps 192 kbps for AAC.
+                          on:<KBPS> sets the AAC target to 96, 128, 160 or
+                          192 kbps for H.264 and HEVC only. It is refused
+                          when the codec in effect is lossless.
   --cursor on|off         Draw the mouse cursor.
   --input-log on|off      Save keyboard and mouse input next to the video.
   --output <FILE>         The exact file to create: .mp4 for h264 and hevc, .mkv
@@ -344,7 +350,15 @@ fn parse_start(options: &[&str]) -> Result<Invocation, UsageError> {
                 set_once(&mut fps, value, option)?;
             }
             "--audio" => {
-                let value = switch_value(&mut options, option)?;
+                let value = match option_value(&mut options, option)? {
+                    "on" => Some(Audio::Enabled(true)),
+                    "off" => Some(Audio::Enabled(false)),
+                    value => AUDIO_BITRATES_KBPS
+                        .into_iter()
+                        .find(|kbps| value == format!("on:{kbps}"))
+                        .map(|audio_bitrate_kbps| Audio::Bitrate { audio_bitrate_kbps }),
+                }
+                .ok_or_else(|| invalid("--audio must be on, off, on:96, on:128, on:160 or on:192"))?;
                 set_once(&mut with_audio, value, option)?;
             }
             "--cursor" => {
@@ -387,6 +401,9 @@ fn parse_start(options: &[&str]) -> Result<Invocation, UsageError> {
         Some(video_bitrate_kbps) => Some(Quality::VideoBitrate { video_bitrate_kbps }),
         None => preset.map(Quality::Preset),
     };
+    if matches!(with_audio, Some(Audio::Bitrate { .. })) && codec == Some(Codec::Lossless) {
+        return Err(invalid("--audio on:<KBPS> cannot be combined with --codec lossless"));
+    }
     let start = Request::Start {
         target,
         max_duration_secs,
@@ -1003,7 +1020,7 @@ mod tests {
                     codec: Some(Codec::Hevc),
                     preset: Some(Quality::Preset(Preset::Low)),
                     fps: Some(30),
-                    with_audio: Some(false),
+                    with_audio: Some(Audio::Enabled(false)),
                     with_cursor: Some(true),
                     with_input_log: Some(true),
                     output: Some(PathBuf::from(mp4)),
@@ -1035,7 +1052,7 @@ mod tests {
                     codec: Some(Codec::Lossless),
                     preset: Some(Quality::Preset(Preset::High)),
                     fps: Some(60),
-                    with_audio: Some(true),
+                    with_audio: Some(Audio::Enabled(true)),
                     with_cursor: Some(false),
                     with_input_log: Some(false),
                     output: Some(PathBuf::from(mkv)),
@@ -1116,6 +1133,56 @@ mod tests {
                 });
                 assert_eq!(parse_args(&args), Ok(expected), "{args:?}");
             }
+        }
+    }
+
+    #[test]
+    fn audio_switches_and_bitrates_set_only_the_audio_override() {
+        for (value, audio) in [
+            ("on", Audio::Enabled(true)),
+            ("off", Audio::Enabled(false)),
+            ("on:96", Audio::Bitrate { audio_bitrate_kbps: 96 }),
+            ("on:128", Audio::Bitrate { audio_bitrate_kbps: 128 }),
+            ("on:160", Audio::Bitrate { audio_bitrate_kbps: 160 }),
+            ("on:192", Audio::Bitrate { audio_bitrate_kbps: 192 }),
+        ] {
+            let args = ["start", "--max-duration", "5", "--audio", value];
+            let expected = Invocation::Send(Request::Start {
+                target: None,
+                max_duration_secs: 5,
+                codec: None,
+                preset: None,
+                fps: None,
+                with_audio: Some(audio),
+                with_cursor: None,
+                with_input_log: None,
+                output: None,
+            });
+            assert_eq!(parse_args(&args), Ok(expected), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn audio_usage_errors_name_the_option_and_the_reason() {
+        let values = "--audio must be on, off, on:96, on:128, on:160 or on:192";
+        let lossless = "--audio on:<KBPS> cannot be combined with --codec lossless";
+        let cases: &[(&[&str], &str)] = &[
+            (&["--audio"], "--audio needs a value"),
+            (&["--audio", "on:64"], values),
+            (&["--audio", "on:"], values),
+            (&["--audio", "on:abc"], values),
+            (&["--audio", "128"], values),
+            (&["--audio", "off:128"], values),
+            (&["--audio", "on:0128"], values),
+            (&["--audio", "on:+128"], values),
+            (&["--audio", "on:128", "--audio", "off"], "--audio is given more than once"),
+            (&["--audio", "on:128", "--codec", "lossless"], lossless),
+            (&["--codec", "lossless", "--audio", "on:128"], lossless),
+        ];
+        for (options, reason) in cases {
+            let mut args = vec!["start", "--max-duration", "5"];
+            args.extend_from_slice(options);
+            assert_eq!(parse_args(&args), Err(invalid(*reason)), "{args:?}");
         }
     }
 

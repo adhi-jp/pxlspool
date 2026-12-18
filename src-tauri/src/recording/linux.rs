@@ -153,7 +153,9 @@ fn ffmpeg_command(source: &Source, settings: &AppSettings) -> Command {
         if settings.codec == Codec::Lossless {
             command.args(["-c:a", "flac"]);
         } else {
-            command.args(["-c:a", "aac", "-b:a", "192k"]);
+            command
+                .args(["-c:a", "aac", "-b:a"])
+                .arg(format!("{}k", settings.audio_bitrate() / 1000));
         }
     }
     match settings.codec {
@@ -504,7 +506,7 @@ impl Progress {
 mod tests {
     use super::*;
     use crate::recording::tests::{claim_output_file, temporary_directory};
-    use crate::settings::{Preset, Quality, RecordingOverrides};
+    use crate::settings::{Audio, Preset, Quality, RecordingOverrides};
 
     #[test]
     fn command_uses_the_selected_input_and_encoder_with_seekable_output() {
@@ -567,6 +569,7 @@ mod tests {
             }
             if codec == Codec::Lossless {
                 for option in [
+                    "-b:a",
                     "-vf",
                     "-colorspace",
                     "-color_primaries",
@@ -599,7 +602,26 @@ mod tests {
             assert_eq!(args.last(), Some(&"fd:"));
             assert!(!args.contains(&"-y"));
 
+            let silent = AppSettings { with_audio: false, ..settings.clone() };
+            assert!(!ffmpeg_command(&source, &silent).get_args().any(|arg| arg == "-b:a"));
             if codec != Codec::Lossless {
+                let check_audio_rate = |args: &[&str], rate: &str| {
+                    assert_eq!(args.iter().filter(|&&arg| arg == "-b:a").count(), 1, "{encoder}");
+                    assert!(args.windows(2).any(|pair| pair == ["-b:a", rate]), "{encoder} {rate}");
+                };
+                check_audio_rate(&args, "192k");
+                for audio_bitrate_kbps in [96, 128, 160, 192] {
+                    let recording = silent
+                        .with_overrides(&RecordingOverrides {
+                            with_audio: Some(Audio::Bitrate { audio_bitrate_kbps }),
+                            ..RecordingOverrides::default()
+                        })
+                        .unwrap();
+                    let command = ffmpeg_command(&source, &recording);
+                    let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
+                    check_audio_rate(&args, &format!("{audio_bitrate_kbps}k"));
+                }
+
                 let explicit = settings
                     .with_overrides(&RecordingOverrides {
                         preset: Some(Quality::VideoBitrate {

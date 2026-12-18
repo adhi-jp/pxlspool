@@ -8,14 +8,14 @@ use tauri::{AppHandle, State};
 
 use crate::hotkey::{self, HotkeyState, PluginRegistrar};
 use crate::i18n::LanguagePreference;
-use crate::ipc_protocol::VIDEO_BITRATE_KBPS;
+use crate::ipc_protocol::{AUDIO_BITRATES_KBPS, VIDEO_BITRATE_KBPS};
 
 // Defined in the protocol module in order to use the same types as the CLI overrides.
-pub use crate::ipc_protocol::{Codec, Preset, Quality};
+pub use crate::ipc_protocol::{Audio, Codec, Preset, Quality};
 
 pub const HOTKEY: &str = "Ctrl+Shift+F9";
 pub(crate) const SETTINGS_FILE_NAME: &str = "settings.json";
-// Default bitrate of AAC audio in windows-capture and the value passed to FFmpeg.
+// Default AAC bitrate for H.264 and HEVC recordings.
 pub(crate) const AAC_BITRATE_KBPS: u32 = 192;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -45,10 +45,12 @@ pub struct Settings {
     pub hotkey: String,
     #[serde(default)]
     pub(crate) language: LanguagePreference,
-    // An explicit bitrate for one recording, set only by with_overrides. Skipped so that it never
-    // reaches settings.json or the GUI, and the saved settings never carry one.
+    // Bitrates for one recording, set only by with_overrides. Skipped so that they never
+    // reach settings.json or the GUI.
     #[serde(skip)]
     pub(crate) video_bitrate_kbps: Option<u32>,
+    #[serde(skip)]
+    pub(crate) audio_bitrate_kbps: Option<u32>,
 }
 
 impl Default for Settings {
@@ -67,6 +69,7 @@ impl Default for Settings {
             hotkey: default_hotkey(),
             language: LanguagePreference::System,
             video_bitrate_kbps: None,
+            audio_bitrate_kbps: None,
         }
     }
 }
@@ -77,7 +80,7 @@ pub struct RecordingOverrides {
     pub codec: Option<Codec>,
     pub preset: Option<Quality>,
     pub fps: Option<u32>,
-    pub with_audio: Option<bool>,
+    pub with_audio: Option<Audio>,
     pub with_cursor: Option<bool>,
     pub with_input_log: Option<bool>,
 }
@@ -125,8 +128,19 @@ impl Settings {
         if let Some(fps) = overrides.fps {
             settings.fps = fps;
         }
-        if let Some(with_audio) = overrides.with_audio {
-            settings.with_audio = with_audio;
+        match overrides.with_audio {
+            Some(Audio::Enabled(enabled)) => settings.with_audio = enabled,
+            Some(Audio::Bitrate { audio_bitrate_kbps }) => {
+                if !AUDIO_BITRATES_KBPS.contains(&audio_bitrate_kbps) {
+                    return Err("The audio bitrate must be 96, 128, 160 or 192 kbps".to_string());
+                }
+                if settings.codec == Codec::Lossless {
+                    return Err("The audio bitrate cannot be used with the lossless codec".to_string());
+                }
+                settings.with_audio = true;
+                settings.audio_bitrate_kbps = Some(audio_bitrate_kbps);
+            }
+            None => {}
         }
         if let Some(with_cursor) = overrides.with_cursor {
             settings.with_cursor = with_cursor;
@@ -146,6 +160,11 @@ impl Settings {
         }
     }
 
+    // The target AAC bitrate in bit/s when recording audio with H.264 or HEVC.
+    pub(crate) fn audio_bitrate(&self) -> u32 {
+        self.audio_bitrate_kbps.unwrap_or(AAC_BITRATE_KBPS) * 1000
+    }
+
     pub(crate) fn recording_targets(&self) -> RecordingTargets {
         let lossy = self.codec != Codec::Lossless;
         RecordingTargets {
@@ -153,7 +172,7 @@ impl Settings {
             fps: self.fps,
             video_bitrate_kbps: lossy.then(|| self.video_bitrate() / 1000),
             with_audio: self.with_audio,
-            audio_bitrate_kbps: (lossy && self.with_audio).then_some(AAC_BITRATE_KBPS),
+            audio_bitrate_kbps: (lossy && self.with_audio).then(|| self.audio_bitrate() / 1000),
             with_cursor: self.with_cursor,
             with_input_log: self.with_input_log,
         }
@@ -350,6 +369,7 @@ mod tests {
             hotkey: "Ctrl+Alt+R".to_string(),
             language: LanguagePreference::System,
             video_bitrate_kbps: None,
+            audio_bitrate_kbps: None,
         };
 
         for (language, code) in [
@@ -429,6 +449,7 @@ mod tests {
                 hotkey: HOTKEY.to_string(),
                 language: LanguagePreference::System,
                 video_bitrate_kbps: None,
+                audio_bitrate_kbps: None,
             }
         );
         fs::remove_file(path).expect("test settings should be removed");
@@ -451,6 +472,7 @@ mod tests {
             hotkey: "Ctrl+Alt+R".to_string(),
             language: LanguagePreference::System,
             video_bitrate_kbps: None,
+            audio_bitrate_kbps: None,
         };
         for invalid in [
             serde_json::json!("fr"),
@@ -521,6 +543,7 @@ mod tests {
                 hotkey: hotkey.to_string(),
                 language: LanguagePreference::En,
                 video_bitrate_kbps: None,
+                audio_bitrate_kbps: None,
             };
             fs::write(&path, serde_json::to_vec(&expected).unwrap())
                 .expect("test settings should be written");
@@ -562,6 +585,7 @@ mod tests {
             hotkey: "Ctrl+Alt+R".to_string(),
             language: LanguagePreference::Ja,
             video_bitrate_kbps: None,
+            audio_bitrate_kbps: None,
         };
         let cases = [
             (RecordingOverrides::default(), saved.clone()),
@@ -607,7 +631,7 @@ mod tests {
             ),
             (
                 RecordingOverrides {
-                    with_audio: Some(false),
+                    with_audio: Some(Audio::Enabled(false)),
                     ..RecordingOverrides::default()
                 },
                 Settings {
@@ -651,24 +675,29 @@ mod tests {
             with_input_log: true,
             ..Settings::default()
         };
-        let recording = saved
-            .with_overrides(&RecordingOverrides {
-                codec: Some(Codec::H264),
-                fps: Some(60),
-                preset: Some(Quality::VideoBitrate { video_bitrate_kbps: 4000 }),
-                with_audio: Some(true),
-                with_cursor: Some(true),
-                with_input_log: Some(false),
-            })
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(recording.recording_targets()).unwrap(),
-            serde_json::json!({
-                "codec": "h264", "fps": 60, "video_bitrate_kbps": 4000,
-                "with_audio": true, "audio_bitrate_kbps": 192,
-                "with_cursor": true, "with_input_log": false
-            })
-        );
+        for (audio, kbps) in [
+            (Audio::Enabled(true), 192),
+            (Audio::Bitrate { audio_bitrate_kbps: 128 }, 128),
+        ] {
+            let recording = saved
+                .with_overrides(&RecordingOverrides {
+                    codec: Some(Codec::H264),
+                    fps: Some(60),
+                    preset: Some(Quality::VideoBitrate { video_bitrate_kbps: 4000 }),
+                    with_audio: Some(audio),
+                    with_cursor: Some(true),
+                    with_input_log: Some(false),
+                })
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(recording.recording_targets()).unwrap(),
+                serde_json::json!({
+                    "codec": "h264", "fps": 60, "video_bitrate_kbps": 4000,
+                    "with_audio": true, "audio_bitrate_kbps": kbps,
+                    "with_cursor": true, "with_input_log": false
+                })
+            );
+        }
         assert_eq!(
             serde_json::to_value(saved.recording_targets()).unwrap(),
             serde_json::json!({
@@ -681,7 +710,7 @@ mod tests {
             let lossless = saved
                 .with_overrides(&RecordingOverrides {
                     codec: Some(Codec::Lossless),
-                    with_audio: Some(with_audio),
+                    with_audio: Some(Audio::Enabled(with_audio)),
                     ..RecordingOverrides::default()
                 })
                 .unwrap();
@@ -694,6 +723,63 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn an_audio_bitrate_enables_audio_for_one_recording_and_is_never_saved() {
+        for codec in [Codec::H264, Codec::Hevc] {
+            for with_audio in [true, false] {
+                let saved = Settings { codec, with_audio, ..Settings::default() };
+                let recording = |audio| {
+                    saved
+                        .with_overrides(&RecordingOverrides {
+                            with_audio: Some(audio),
+                            ..RecordingOverrides::default()
+                        })
+                        .unwrap()
+                };
+                for enabled in [true, false] {
+                    let switched = recording(Audio::Enabled(enabled));
+                    assert_eq!(switched.with_audio, enabled);
+                    assert_eq!(switched.audio_bitrate(), 192_000);
+                }
+                let without_bitrate = recording(Audio::Enabled(true));
+                for audio_bitrate_kbps in [96, 128, 160, 192] {
+                    let explicit = recording(Audio::Bitrate { audio_bitrate_kbps });
+                    assert!(explicit.with_audio);
+                    assert_eq!(explicit.audio_bitrate(), audio_bitrate_kbps * 1000);
+                    assert_eq!(
+                        serde_json::to_string(&explicit).unwrap(),
+                        serde_json::to_string(&without_bitrate).unwrap()
+                    );
+                }
+                assert_eq!(saved.with_audio, with_audio);
+                assert_eq!(saved.audio_bitrate_kbps, None);
+            }
+        }
+        let loaded: Settings = serde_json::from_str(r#"{"audio_bitrate_kbps":128}"#).unwrap();
+        assert_eq!(loaded.audio_bitrate(), 192_000);
+    }
+
+    #[test]
+    fn audio_bitrate_checks_the_value_then_the_codec_after_overrides() {
+        let explicit = |audio_bitrate_kbps, codec| RecordingOverrides {
+            codec,
+            with_audio: Some(Audio::Bitrate { audio_bitrate_kbps }),
+            ..RecordingOverrides::default()
+        };
+        let saved = Settings::default();
+        let lossless = Settings { codec: Codec::Lossless, ..Settings::default() };
+        let invalid = Err("The audio bitrate must be 96, 128, 160 or 192 kbps".to_string());
+        for kbps in [0, 64] {
+            assert_eq!(saved.with_overrides(&explicit(kbps, None)), invalid);
+            assert_eq!(lossless.with_overrides(&explicit(kbps, None)), invalid);
+        }
+        let incompatible = Err("The audio bitrate cannot be used with the lossless codec".to_string());
+        assert_eq!(saved.with_overrides(&explicit(128, Some(Codec::Lossless))), incompatible);
+        assert_eq!(lossless.with_overrides(&explicit(128, None)), incompatible);
+        let recording = lossless.with_overrides(&explicit(128, Some(Codec::Hevc))).unwrap();
+        assert_eq!(recording.audio_bitrate(), 128_000);
     }
 
     #[test]
