@@ -85,8 +85,8 @@ Audio is 48 kHz stereo, recorded as AAC in MP4 and as FLAC (lossless) in MKV.
 On Windows, combining audio and video for a lossless recording happens after
 stopping, so "Processing…" may take a few seconds or more.
 
-Settings changes are saved immediately except for the save folder, which
-has an "Apply" button. The Linux edition keeps its own settings in
+Settings changes are saved immediately, except for the video bitrate and the
+save folder, which are saved with "Apply" or Enter. The Linux edition keeps its own settings in
 `$XDG_CONFIG_HOME/jp.adhi.pxlspool/settings.json` (normally
 `~/.config/jp.adhi.pxlspool/settings.json`). Its default output directory
 is `pxlspool` under the configured videos folder or `~/Videos`.
@@ -237,8 +237,9 @@ pxlspool-cli --help
     override the app settings for one recording. Omitted items use the saved settings.
     `--preset` selects the named preset for that recording even when a custom video
     bitrate is saved.
-    The saved settings (`settings.json`) are not changed. The settings row in the GUI does
-    not reflect the overrides and keeps showing the saved settings.
+    The saved settings (`settings.json`) are not changed. During the recording the
+    summary in the GUI shows that recording's settings, and the overrides do not
+    change the controls in "Settings".
     The size warning estimate uses the overridden values. An invalid value gives exit code 2.
   - **Explicit video bitrate**: `--video-bitrate <KBPS>` sets the target video bitrate
     of that H.264 / HEVC recording in place of the saved preset or custom bitrate, as a
