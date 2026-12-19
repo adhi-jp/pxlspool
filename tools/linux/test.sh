@@ -31,6 +31,12 @@ for attempt in {1..100}; do
   sleep 0.1
 done
 cli status | jq -e '.ok and .recording == false'
+# The fixture window can appear after the app answers.
+for attempt in {1..100}; do
+  kill -0 "$fixture"
+  if cli list windows | jq -e '.windows | any(.title == "Recording fixture")' >/dev/null; then break; fi
+  sleep 0.1
+done
 cli list windows | jq -e '.windows | any(.title == "Recording fixture")'
 cli start --max-duration 15 --window-title 'Recording fixture' --codec h264 \
   --fps 30 --audio off --cursor off --output "$work/test.mp4" | jq -e '.ok'
