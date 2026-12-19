@@ -43,7 +43,53 @@ struct Deadlines {
 
 enum Action {
     Reply(Value),
-    Quit,
+    Quit(Value),
+}
+
+// Linux window handles and the last recording result live in this process.
+// Allow time to use them after listing targets or an automatic stop. Only
+// time out between exchanges, never during start, finalization or a reply.
+const CLI_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn wait_for_client<T>(app: &AppHandle, accept: impl Future<Output = T>) -> Option<T> {
+    if app.get_webview_window(crate::MAIN_WINDOW_LABEL).is_some()
+        || app.state::<recording::RecordingState>().is_closing()
+    {
+        return Some(accept.await);
+    }
+
+    let mut accept = std::pin::pin!(accept);
+    loop {
+        // Without the GUI's status polling, collect an early capture end here.
+        let handle = app.clone();
+        let recording = tauri::async_runtime::spawn_blocking(move || {
+            recording::status_snapshot(
+                &handle,
+                &handle.state::<recording::RecordingState>(),
+                recording::WindowRestore::Skipped,
+            )
+            .recording
+        })
+        .await
+        .unwrap_or(true);
+        let wait = if recording {
+            Duration::from_secs(1)
+        } else {
+            CLI_IDLE_TIMEOUT
+        };
+        if let Ok(client) = tokio::time::timeout(wait, &mut accept).await {
+            return Some(client);
+        }
+        if !recording {
+            let state = app.state::<recording::RecordingState>();
+            if let Ok(first) = state.begin_closing_if_idle() {
+                if first {
+                    crate::close_from_cli(app);
+                }
+                return None;
+            }
+        }
+    }
 }
 
 async fn serve_connection(
@@ -81,9 +127,9 @@ async fn exchange_with_exit(
             })?;
         match action? {
             Action::Reply(body) => Ok(body),
-            Action::Quit => {
+            Action::Quit(body) => {
                 should_exit = true;
-                Ok(json!({}))
+                Ok(body)
             }
         }
     })
@@ -195,11 +241,12 @@ fn handle_request(app: &AppHandle, request: Request) -> Result<Action, String> {
             Ok(start_body(settings, warning))
         }
         Request::Stop => {
-            let (saved_path, stopped_by_time_limit) = recording::stop_for_cli(app)?;
-            Ok(json!({
-                "saved_path": saved_path,
-                "stopped_by_time_limit": stopped_by_time_limit,
-            }))
+            let result = recording::stop_for_cli(app);
+            return stop_reply(
+                &app.state::<recording::RecordingState>(),
+                app.get_webview_window(crate::MAIN_WINDOW_LABEL).is_some(),
+                result,
+            );
         }
         Request::Status => {
             let state = app.state::<recording::RecordingState>();
@@ -229,9 +276,27 @@ fn start_body(settings: RecordingTargets, warning: Option<String>) -> Value {
     body
 }
 
+fn stop_reply(
+    state: &recording::RecordingState,
+    interactive: bool,
+    result: Result<(String, bool), String>,
+) -> Result<Action, String> {
+    let body = result.map(|(saved_path, stopped_by_time_limit)| {
+        json!({ "saved_path": saved_path, "stopped_by_time_limit": stopped_by_time_limit })
+    });
+    if interactive || !matches!(state.begin_closing_if_idle(), Ok(true)) {
+        return body.map(Action::Reply);
+    }
+    // Send even a failed finalization to the caller before closing. The client
+    // consumes this private field so an immediate next start sees a free endpoint.
+    let mut reply = response_json(body);
+    reply["_exiting"] = Value::Bool(true);
+    Ok(Action::Quit(reply))
+}
+
 fn quit(state: &recording::RecordingState) -> Result<Action, String> {
     if state.begin_closing_if_idle()? {
-        Ok(Action::Quit)
+        Ok(Action::Quit(json!({})))
     } else {
         Ok(Action::Reply(json!({})))
     }
@@ -243,9 +308,11 @@ fn show_main_window(app: &AppHandle) -> Result<(), String> {
     if app.state::<recording::RecordingState>().is_closing() {
         return Err("pxlspool is closing. Launch it again after it exits".to_string());
     }
-    let window = app
-        .get_webview_window(crate::MAIN_WINDOW_LABEL)
-        .ok_or_else(|| "Could not find the main window".to_string())?;
+    let window = match app.get_webview_window(crate::MAIN_WINDOW_LABEL) {
+        Some(window) => window,
+        None => crate::create_main_window(app)
+            .map_err(|error| format!("Could not open the main window: {error}"))?,
+    };
     focus_main_window(window)
 }
 
@@ -434,6 +501,26 @@ mod tests {
             assert_eq!(outcome.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
             drop(client);
         });
+    }
+
+    #[test]
+    fn stop_only_exits_cli_instances_and_preserves_the_result() {
+        for result in [Ok(("demo.mp4".to_string(), true)), Err("mux failed".to_string())] {
+            let gui = recording::RecordingState::default();
+            let expected = stop_reply(&gui, true, result.clone()).map(|action| {
+                let Action::Reply(body) = action else { panic!("GUI must stay open") };
+                body
+            });
+            assert!(!gui.is_closing());
+
+            let cli = recording::RecordingState::default();
+            let Action::Quit(mut reply) = stop_reply(&cli, false, result).unwrap() else {
+                panic!("CLI instance must exit after stop");
+            };
+            assert!(cli.is_closing());
+            assert_eq!(reply.as_object_mut().unwrap().remove("_exiting"), Some(json!(true)));
+            assert_eq!(reply, response_json(expected));
+        }
     }
 
     const QUIT: &[u8] = b"{\"cmd\":\"quit\"}\n";

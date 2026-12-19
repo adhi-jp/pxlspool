@@ -23,8 +23,7 @@ use tauri::{Manager, RunEvent};
 use tauri_plugin_global_shortcut::{Shortcut, ShortcutEvent, ShortcutState};
 #[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, ShowWindow, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
-    SW_SHOWMINNOACTIVE,
+    MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
 };
 
 const VERSION: &str = concat!("pxlspool ", env!("CARGO_PKG_VERSION"));
@@ -57,8 +56,6 @@ where
 // The argument pxlspool-cli adds when it launches the app.
 const BACKGROUND_ARG: &str = "--background";
 
-// Whether the CLI launched the app. In that case, so as not to take focus, the window is
-// shown minimized without activating it.
 fn launched_in_background<I, S>(args: I) -> bool
 where
     I: IntoIterator<Item = S>,
@@ -70,12 +67,9 @@ where
 // The label of the main window in tauri.conf.json (the default value of label).
 const MAIN_WINDOW_LABEL: &str = "main";
 
-// tauri.conf.json turns off automatic creation of the main window, so it is created here from that config.
-// A normal launch creates it as configured, then shows and activates it as before.
-// A launch from the CLI creates it hidden and not focused on creation,
-// and shows it minimized without activating it.
-// If the window cannot be created, the launch is aborted, as when Tauri fails to create it automatically.
-fn create_main_window(app: &tauri::App, background: bool) -> tauri::Result<()> {
+// A CLI-only instance creates its first window and registers the shortcut only
+// when a normal launch asks it to become an interactive app.
+fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWindow> {
     let config = app
         .config()
         .app
@@ -83,62 +77,21 @@ fn create_main_window(app: &tauri::App, background: bool) -> tauri::Result<()> {
         .iter()
         .find(|config| config.label == MAIN_WINDOW_LABEL)
         .ok_or(tauri::Error::WindowNotFound)?;
-    let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), config)?;
-    if !background {
-        builder.build()?;
-        return Ok(());
+    let window = tauri::WebviewWindowBuilder::from_config(app, config)?.build()?;
+    let settings = app.state::<settings::SettingsState>().get();
+    // Even if another app has taken the hotkey, do not crash;
+    // continue the launch without a hotkey (it can be re-enabled later in the settings).
+    if let Err(error) = app.state::<hotkey::HotkeyState>().lock().register_stored(
+        &settings,
+        &mut hotkey::PluginRegistrar(app),
+    ) {
+        eprintln!(
+            "Could not initialize the global hotkey ({}). \
+             Another app may be using the same key: {error}",
+            settings.hotkey
+        );
     }
-    // Begin hidden without focus so setup can apply the platform's minimized state before activation.
-    let window = builder.visible(false).focused(false).build()?;
-    show_minimized_without_activation(&window);
-    Ok(())
-}
-
-// Shows a window created hidden and not focused on creation, without activating it,
-// in the minimized state. On failure, logs it and continues the launch.
-#[cfg(windows)]
-fn show_minimized_without_activation(window: &tauri::WebviewWindow) {
-    // show on a window with this setting does not activate it.
-    if let Err(error) = window.show() {
-        eprintln!("Could not show the main window: {error}");
-        return;
-    }
-    let hwnd = match window.hwnd() {
-        Ok(hwnd) => hwnd.0,
-        Err(error) => {
-            eprintln!("Could not get the main window handle: {error}");
-            return;
-        }
-    };
-    // Tauri's minimize performs a minimize that activates another window (SW_MINIMIZE),
-    // so minimize directly with Win32 without activating. show restores a minimized
-    // window, so it is done before minimizing.
-    // setup runs on the main thread that owns the window, so ShowWindow completes
-    // here. The return value is the previous visibility state and does not indicate failure.
-    // SAFETY: hwnd is the handle of the main window, which is already created.
-    unsafe { ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
-    // Tauri (tao) operates the window based on the state it recorded itself, so have it
-    // record the minimize. minimize only rereads and records the actual minimized state, and
-    // does nothing to a window that is already minimized.
-    if let Err(error) = window.minimize() {
-        eprintln!("Could not sync the state of the minimized main window: {error}");
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn show_minimized_without_activation(window: &tauri::WebviewWindow) {
-    use gtk::prelude::{GtkWindowExt, WidgetExt};
-
-    // Setup is on the UI thread. Apply the minimize and focus hints before mapping the window.
-    match window.gtk_window() {
-        Ok(window) => {
-            window.set_focus_on_map(false);
-            window.set_accept_focus(true);
-            window.iconify();
-            window.show();
-        }
-        Err(error) => eprintln!("Could not get the main window: {error}"),
-    }
+    Ok(window)
 }
 
 // Run on the UI thread. Tao can discard a focus request made immediately after
@@ -388,19 +341,21 @@ pub fn run() {
     // Check before starting Tauri, so that a second launch does not duplicate recordings or settings.
     let context = tauri::generate_context!();
     let listener = claim_instance(background, &context.config().identifier);
+    // A background instance without a listener could never receive a command.
+    if background && listener.is_none() {
+        std::process::exit(1);
+    }
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(RecordingState::default())
         .manage(hotkey::HotkeyState::default())
         .manage(region::RegionState::default())
         .setup(move |app| {
-            create_main_window(app, background)?;
             let settings_path = app
                 .path()
                 .app_config_dir()?
                 .join(settings::SETTINGS_FILE_NAME);
             let settings_state = settings::SettingsState::new(settings_path);
-            let settings = settings_state.get();
             app.manage(settings_state);
 
             app.handle().plugin(
@@ -408,27 +363,12 @@ pub fn run() {
                     .with_handler(hotkey_handler)
                     .build(),
             )?;
-            // Even if another app has taken the hotkey, do not crash;
-            // continue the launch without a hotkey (it can be re-enabled later in the settings).
-            if let Err(error) = app.state::<hotkey::HotkeyState>().lock().register_stored(
-                &settings,
-                &mut hotkey::PluginRegistrar(app.handle()),
-            ) {
-                eprintln!(
-                    "Could not initialize the global hotkey ({}). \
-                     Another app may be using the same key: {error}",
-                    settings.hotkey
-                );
+            if !background {
+                create_main_window(app.handle())?;
             }
             // The Windows fallback can start without CLI control.
             if let Some(listener) = listener {
                 ipc::spawn_server(app.handle().clone(), listener);
-            }
-            // The window was minimized before the settings were available to move it to the tray.
-            #[cfg(windows)]
-            if background {
-                let locale = settings.language.resolve(i18n::os_locale());
-                tray::store(app.handle(), settings.minimize_to_tray, locale);
             }
             Ok(())
         })

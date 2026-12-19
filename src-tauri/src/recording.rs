@@ -891,7 +891,7 @@ impl Drop for SystemAwake {
 
 #[derive(Clone, Default, Serialize)]
 pub struct RecordingStatus {
-    recording: bool,
+    pub(crate) recording: bool,
     settings: Option<RecordingTargets>,
     saved_path: Option<String>,
     error: Option<String>,
@@ -1280,6 +1280,7 @@ fn start_recording_internal(
     if let Some(session) = lifecycle.session.as_mut() {
         session.minimized_on_start = match origin {
             StartOrigin::Interactive => minimize_after_start(app, settings.minimize_on_start),
+            StartOrigin::Cli { .. } if app.get_webview_window(crate::MAIN_WINDOW_LABEL).is_none() => false,
             // Whether or not it was minimized, no stop restores it.
             #[cfg(windows)]
             StartOrigin::Cli { .. } => {
@@ -1782,7 +1783,7 @@ pub(crate) fn start_for_cli(
         (targets, warning)
     };
     // Window operations may wait for the main thread, so do them after the lock is released.
-    if warning.is_some() {
+    if warning.is_some() && app.get_webview_window(crate::MAIN_WINDOW_LABEL).is_some() {
         #[cfg(windows)]
         crate::tray::request_attention(app);
         #[cfg(target_os = "linux")]

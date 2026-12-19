@@ -65,7 +65,10 @@ const USAGE_LAUNCH: &str =
 #[cfg(target_os = "linux")]
 const USAGE_LAUNCH: &str = "start and list launch pxlspool next to the CLI when it is not running.\n";
 
-const USAGE_START: &str = "
+const USAGE_START: &str = "A CLI-launched app runs without a window and exits after stop. After list or
+an automatic stop, it stays available for 60 idle seconds.
+Open pxlspool normally to keep it running and enable the configured hotkey.
+
   start   Starts recording. --max-duration is required: the recording stops by
           itself after that many seconds. Options that are not given use the
           settings saved in the app; the saved settings are never changed.
@@ -614,14 +617,28 @@ fn send_request(request: &Request) -> Result<Value, String> {
     stream.write_all(line.as_bytes()).map_err(connection_lost)?;
     let mut response = String::new();
     // Dropping the reader closes the connection so the server can finish draining it.
-    BufReader::new(stream)
-        .read_line(&mut response)
-        .map_err(connection_lost)?;
+    let mut reader = BufReader::new(stream);
+    reader.read_line(&mut response).map_err(connection_lost)?;
     if !response.ends_with('\n') {
         return Err(connection_lost("Could not receive the complete response"));
     }
-    let response = serde_json::from_str(&response)
+    let mut response: Value = serde_json::from_str(&response)
         .map_err(|error| format!("Received an invalid response from pxlspool: {error}"))?;
+    // The server waits for EOF before exiting. Never discard a stop result
+    // just because the OS cannot provide a process handle or exit was slow.
+    let stopping = matches!(request, Request::Stop)
+        && response.as_object_mut().and_then(|body| body.remove("_exiting"))
+            == Some(Value::Bool(true));
+    let stopping_process = stopping.then(|| server_process(reader.get_ref()));
+    drop(reader);
+    if let Some(process) = stopping_process {
+        if let Err(error) = process
+            .map_err(|error| error.to_string())
+            .and_then(|process| wait_for_exit(&process, CONNECT_TIMEOUT))
+        {
+            eprintln!("Could not confirm pxlspool exited: {error}");
+        }
+    }
     if let Some(process) = process {
         if exit_code(&response) == 0 {
             wait_for_exit(&process, CONNECT_TIMEOUT)?;
@@ -864,7 +881,7 @@ fn launch_app() -> Result<(), String> {
     Ok(())
 }
 
-// With --background, the app opens minimized so that it does not take focus.
+// With --background, the app starts without a window.
 #[cfg(windows)]
 fn launch_command_line(app: &Path) -> OsString {
     let mut command_line = OsString::from("\"");

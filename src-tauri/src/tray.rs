@@ -56,11 +56,6 @@ pub(crate) fn window_resized(window: &tauri::Window) {
         KEPT_ON_TASKBAR.store(false, Ordering::SeqCst);
         return;
     }
-    // Settings are managed after the main window is created. A launch from the CLI is stored at the
-    // end of setup instead.
-    if window.try_state::<SettingsState>().is_none() {
-        return;
-    }
     // A settings change holds the settings lock while it waits for the main thread to register the
     // hotkey, so the settings are read on another thread. Queuing the store from there also makes it
     // run after the native minimize, which is still running during this event, has returned.

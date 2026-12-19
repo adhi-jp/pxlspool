@@ -45,8 +45,8 @@ pub fn spawn_server(app: AppHandle, listener: Listener) {
 
 async fn serve(app: &AppHandle, listener: Listener) {
     let Listener { endpoint, socket } = listener;
-    loop {
-        let (stream, _) = match socket.accept().await {
+    while let Some(connection) = super::wait_for_client(app, socket.accept()).await {
+        let (stream, _) = match connection {
             Ok(connection) => connection,
             Err(error) => {
                 eprintln!("Could not accept a connection from the CLI: {error}");

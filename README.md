@@ -92,8 +92,8 @@ has an "Apply" button. The Linux edition keeps its own settings in
 is `pxlspool` under the configured videos folder or `~/Videos`.
 
 Recordings can also be started and stopped from the command line (for AI agents and scripts;
-see "CLI" below). A recording started from the CLI can also
-be stopped with the record button in the app or the hotkey.
+see "CLI" below). Open the app during a CLI recording to stop it with
+the record button or the configured hotkey.
 
 ## Input log
 
@@ -170,7 +170,8 @@ start time, the log fails. If the video succeeds but the log fails,
 
 ## CLI (for AI agents and scripts)
 
-The CLI controls the GUI app and returns JSON. The GUI owns the recording.
+The CLI returns JSON and shares one recorder with the desktop app.
+If the app is closed, the recorder starts without a window or global hotkey.
 Use `pxlspool-cli` for the Linux app and `pxlspool-cli.exe` for the Windows
 app. Both can be run from bash in WSL. The Windows CLI also works from PowerShell.
 
@@ -339,7 +340,7 @@ pxlspool-cli --help
   The monitor `index` is the Windows display number (starting at 1) or the
   Linux X11 output identifier. Numbers can be skipped. Pass the value shown
   to `--monitor` as is. On Linux, pass the numeric `hwnd` from `list windows`
-  to `--window`. The running GUI assigns this handle to a particular window
+  to `--window`. The running app assigns this handle to a particular window
   because X11 can reuse a window ID. List the windows again after reopening
   the target or restarting pxlspool.
 - `--help` or no arguments: prints the usage to stderr and exits with code 2.
@@ -372,9 +373,9 @@ stdout, for example through a pipe.
 When that time has passed, the app stops and saves the recording by itself (even if `stop` is forgotten,
 the recording does not keep running).
 
-If your script launched the app, it can optionally run `quit` after `stop`.
-Check `status` before the first `start` or `list`. A reply of `pxlspool is not running`
-is only a hint that your script will launch the app. Someone could open it in between.
+Save the result of `stop`. It closes a CLI-only instance after finalization,
+including on failure. A later `status` or `stop` then reports that pxlspool
+is not running. Scripts should omit `quit` because it can close a user's app.
 
 On **Linux and WSLg**, run the CLI from the checkout root after the
 [Linux build](#linux-and-wslg). List windows and replace `5123456789123456` with
@@ -428,20 +429,22 @@ $r.saved_path
 
 ### Things to know
 
-- `start` and `list` **launch the GUI automatically** if it is closed. They run
-  `pxlspool` or `pxlspool.exe` next to the CLI and wait up to about 10 seconds to
-  connect. The app keeps running until you close it, even after recording stops.
-  `stop`, `status`, and `quit` require a running app. Otherwise they return
-  `ok:false` with exit code 1.
-- On **Linux**, use the same `DISPLAY` as the running GUI. A different
+- `start` and `list` launch the adjacent `pxlspool` or `pxlspool.exe` if needed
+  and wait up to about 10 seconds to connect. Opening the app normally at
+  any point shows the window, enables the configured hotkey and keeps the
+  app open after `stop`. An already open app also stays open.
+- A CLI-only instance exits on `stop`. The CLI waits up to 10 seconds for
+  exit after receiving the result. If it cannot confirm exit, it warns on
+  stderr and still prints the recording result on stdout.
+- Without `stop`, a CLI-only instance exits after 60 seconds with no recording
+  and no requests. This gives you time to use Linux window handles after
+  `list windows` or collect a result after an automatic stop. Each request
+  resets the idle timer. After exit, list windows again for fresh handles.
+  `stop`, `status`, and `quit` require a running app.
+- On **Linux**, use the same `DISPLAY` as the running app. A different
   supplied value prevents listing targets, starting a recording or bringing
-  the GUI to the front. You can still use `status`, `stop`, and `quit`. The CLI asks the
-  window manager to start the GUI minimized without taking focus. The window
-  manager decides how to apply these requests.
-- On **Windows**, operating through the CLI does not move focus away from the window
-  you are working in. An app launched by the CLI opens minimized without being
-  activated (it can be opened from the taskbar, or from the tray icon when
-  "Minimize to the system tray" is ON). For a recording started from the CLI,
+  the GUI to the front. You can still use `status`, `stop`, and `quit`.
+- On **Windows**, when the GUI is open and a recording starts from the CLI,
   if "Minimize when recording starts" is ON, the window is minimized without activating another
   window, and however the recording stops, the window is not restored or brought to the front.
   Even when a recording started with the record button in the app or the hotkey is ended by the CLI `stop`,
@@ -482,7 +485,7 @@ $r.saved_path
   (exit code 1).
 - **Size warning**: if, at `start`, the estimated file size for recording the full `--max-duration`
   exceeds 4 GiB, recording starts, but the JSON includes `warning`.
-  The warning also appears in the app. On Windows the taskbar button flashes. A window in the
+  If the GUI is open, it also shows the warning. On Windows the taskbar button flashes. A window in the
   tray comes back to the taskbar, minimized and without taking focus, and stays there until you open it.
   For H.264/HEVC the estimate adds the audio target (192 kbps by default) to the video
   bitrate when audio is on. For lossless it uses about 0.46 bytes/pixel/frame

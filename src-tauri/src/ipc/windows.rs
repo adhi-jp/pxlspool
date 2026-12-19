@@ -2,7 +2,7 @@ use std::io::ErrorKind;
 use std::os::windows::io::{AsHandle, AsRawHandle};
 use std::ptr;
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, FALSE};
@@ -103,6 +103,12 @@ pub fn spawn_server(app: AppHandle, listener: Listener) {
             eprintln!(
                 "Could not create the named pipe for the CLI. The app cannot be controlled from the CLI: {error}"
             );
+            // A windowless app has no other way to receive a stop or quit.
+            if app.get_webview_window(crate::MAIN_WINDOW_LABEL).is_none()
+                && app.state::<crate::recording::RecordingState>().begin_closing().is_some()
+            {
+                crate::close_from_cli(&app);
+            }
         }
     });
 }
@@ -113,7 +119,9 @@ async fn serve(app: &AppHandle, listener: Listener) -> std::io::Result<()> {
         first: mut listener,
     } = listener;
     loop {
-        let connected = listener.connect().await;
+        let Some(connected) = super::wait_for_client(app, listener.connect()).await else {
+            return Ok(());
+        };
         // Create the next instance first so the next connection can be awaited while this one is handled.
         let next = endpoint.create(false)?;
         let pipe = std::mem::replace(&mut listener, next);
