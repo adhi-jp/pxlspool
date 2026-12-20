@@ -1,14 +1,13 @@
 //! Captures real audio with WASAPI loopback.
 //! The audio clock of the encoder advances by the cumulative sample count, so
 //! the shortfall against the wall clock is filled with silence to keep in sync with the video.
-//! The constants are a 0.2 s buffer allowance, a 0.1 s push chunk, a 0.8 s queue limit, and a 10 ms hysteresis.
+//! The constants are a 0.2 s capture buffer, a 0.1 s push chunk, a 0.8 s queue limit, and a 10 ms hysteresis.
 //! On an audio capture error, fall back to supplying silence; the recording itself continues.
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -22,12 +21,14 @@ const CHANNELS: usize = 2;
 const BITS: usize = 16;
 const SAMPLE_RATE: u64 = SAMPLE_RATE_HZ as u64;
 const BLOCK_ALIGN: usize = CHANNELS * BITS / 8;
-const CAPTURE_BUFFER_SAMPLES: u64 = 9_600;
 const PUSH_CHUNK_SAMPLES: u64 = 4_800;
+const PUSH_CHUNK_BYTES: usize = PUSH_CHUNK_SAMPLES as usize * BLOCK_ALIGN;
 const MAX_QUEUED_SAMPLES: usize = 38_400;
 const HYSTERESIS_SAMPLES: u64 = 480;
 
 pub type FirstFrameSignal = Arc<OnceLock<Instant>>;
+// The first video end wins, including a target closing before a manual stop.
+pub type EndBoundary = Arc<OnceLock<Instant>>;
 pub type AudioSink = Arc<dyn Fn(&[u8]) -> AudioSinkResult + Send + Sync>;
 pub type AudioErrorSink = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -41,7 +42,7 @@ pub enum AudioSinkResult {
 
 pub struct AudioCapture {
     thread: JoinHandle<()>,
-    stop: Arc<AtomicBool>,
+    stop: EndBoundary,
 }
 
 pub struct PcmWavFile {
@@ -183,7 +184,7 @@ impl AudioCapture {
         sink: AudioSink,
         error_sink: AudioErrorSink,
         first_frame: FirstFrameSignal,
-        stop: Arc<AtomicBool>,
+        stop: EndBoundary,
     ) -> Result<Self, String> {
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
         let thread_stop = stop.clone();
@@ -210,12 +211,8 @@ impl AudioCapture {
         }
     }
 
-    pub fn signal_stop(&self) {
-        self.stop.store(true, Ordering::Release);
-    }
-
     pub fn stop(self) -> Result<(), String> {
-        self.signal_stop();
+        self.stop.get_or_init(Instant::now);
         let Self { thread, .. } = self;
         thread
             .join()
@@ -227,7 +224,7 @@ fn run_audio_thread(
     sink: AudioSink,
     error_sink: AudioErrorSink,
     first_frame: FirstFrameSignal,
-    stop: Arc<AtomicBool>,
+    stop: EndBoundary,
     ready_sender: mpsc::SyncSender<Result<(), String>>,
 ) {
     if let Err(error) = initialize_mta().ok() {
@@ -305,10 +302,11 @@ fn run_audio_thread(
     }
 
     let mut queued_audio = VecDeque::new();
+    let mut scratch = Vec::new();
     let mut capture_state = Some((event_handle, capture_client));
     let mut wasapi_error_reported = false;
     let t0 = loop {
-        if stop.load(Ordering::Acquire) {
+        if stop.get().is_some() {
             let _ = audio_client.stop_stream();
             return;
         }
@@ -322,7 +320,7 @@ fn run_audio_thread(
                     if let Some(first_frame) = first_frame.get() {
                         break *first_frame;
                     }
-                    drain_capture_packets(capture_client, &mut queued_audio)
+                    drain_capture_packets(capture_client, &mut queued_audio, &mut scratch)
                         .err()
                         .map(|error| format!("Failed to capture system audio: {error}"))
                 }
@@ -340,7 +338,7 @@ fn run_audio_thread(
     };
 
     if let Some((_, capture_client)) = capture_state.as_ref() {
-        if let Err(error) = drain_capture_packets(capture_client, &mut queued_audio) {
+        if let Err(error) = drain_capture_packets(capture_client, &mut queued_audio, &mut scratch) {
             report_wasapi_error_once(
                 &error_sink,
                 &mut wasapi_error_reported,
@@ -353,14 +351,14 @@ fn run_audio_thread(
 
     let mut pushed_samples = 0_u64;
     let stopped_by_flag = loop {
-        if stop.load(Ordering::Acquire) {
+        if stop.get().is_some() {
             break true;
         }
 
         let capture_error = if let Some((event_handle, capture_client)) = capture_state.as_ref() {
             match event_handle.wait_for_event(100) {
                 Ok(()) | Err(WasapiError::EventTimeout) => {
-                    drain_capture_packets(capture_client, &mut queued_audio)
+                    drain_capture_packets(capture_client, &mut queued_audio, &mut scratch)
                         .err()
                         .map(|error| format!("Failed to capture system audio: {error}"))
                 }
@@ -376,12 +374,12 @@ fn run_audio_thread(
             queued_audio.clear();
         }
 
-        if stop.load(Ordering::Acquire) {
+        if stop.get().is_some() {
             break true;
         }
 
         trim_excess_audio(&mut queued_audio);
-        let target_samples = elapsed_samples(t0);
+        let target_samples = elapsed_samples(t0, Instant::now());
         let queued_frames = (queued_audio.len() / BLOCK_ALIGN) as u64;
         let silence_target = target_samples.saturating_sub(queued_frames);
         if pushed_samples.saturating_add(HYSTERESIS_SAMPLES) < silence_target {
@@ -408,7 +406,7 @@ fn run_audio_thread(
 
     if stopped_by_flag {
         if let Some((_, capture_client)) = capture_state.as_ref() {
-            if let Err(error) = drain_capture_packets(capture_client, &mut queued_audio) {
+            if let Err(error) = drain_capture_packets(capture_client, &mut queued_audio, &mut scratch) {
                 report_wasapi_error_once(
                     &error_sink,
                     &mut wasapi_error_reported,
@@ -418,7 +416,9 @@ fn run_audio_thread(
             }
         }
         trim_excess_audio(&mut queued_audio);
-        let target_samples = elapsed_samples(t0);
+        // An event timeout, slow capture teardown or a device failure must
+        // not add extra samples to the recording after the video has stopped.
+        let target_samples = elapsed_samples(t0, *stop.get().expect("latched video end"));
         if push_real_audio(
             &sink,
             &stop,
@@ -440,13 +440,14 @@ fn run_audio_thread(
 fn drain_capture_packets(
     capture_client: &wasapi::AudioCaptureClient,
     queued_audio: &mut VecDeque<u8>,
+    scratch: &mut Vec<u8>,
 ) -> Result<(), WasapiError> {
     loop {
         match capture_client.get_next_packet_size()? {
             Some(0) | None => return Ok(()),
             Some(packet_frames) => {
-                let mut scratch = vec![0_u8; packet_frames as usize * BLOCK_ALIGN];
-                let (frames, buffer_info) = capture_client.read_from_device(&mut scratch)?;
+                scratch.resize(packet_frames as usize * BLOCK_ALIGN, 0);
+                let (frames, buffer_info) = capture_client.read_from_device(scratch)?;
                 let byte_len = frames as usize * BLOCK_ALIGN;
                 if buffer_info.flags.silent {
                     queued_audio.resize(queued_audio.len().saturating_add(byte_len), 0_u8);
@@ -469,8 +470,8 @@ fn report_wasapi_error_once(
     }
 }
 
-fn elapsed_samples(t0: Instant) -> u64 {
-    let elapsed = t0.elapsed();
+fn elapsed_samples(t0: Instant, end: Instant) -> u64 {
+    let elapsed = end.saturating_duration_since(t0);
     elapsed
         .as_secs()
         .saturating_mul(SAMPLE_RATE)
@@ -488,25 +489,26 @@ fn trim_excess_audio(queued_audio: &mut VecDeque<u8>) {
 
 fn push_real_audio(
     sink: &AudioSink,
-    stop: &Arc<AtomicBool>,
+    stop: &OnceLock<Instant>,
     queued_audio: &mut VecDeque<u8>,
     pushed_samples: &mut u64,
     target_samples: u64,
     observe_stop: bool,
 ) -> PushResult {
-    let maximum_samples = target_samples.saturating_add(CAPTURE_BUFFER_SAMPLES);
-    let mut allowed_samples = maximum_samples.saturating_sub(*pushed_samples);
+    // A packet can straddle the clock boundary. Leave its remaining
+    // samples queued until due, or discard them when draining at stop.
+    let mut allowed_samples = target_samples.saturating_sub(*pushed_samples);
 
     while allowed_samples > 0 && queued_audio.len() >= BLOCK_ALIGN {
-        if observe_stop && stop.load(Ordering::Acquire) {
+        if observe_stop && stop.get().is_some() {
             return PushResult::StopRequested;
         }
         let queued_samples = (queued_audio.len() / BLOCK_ALIGN) as u64;
         let chunk_samples = queued_samples.min(allowed_samples).min(PUSH_CHUNK_SAMPLES);
         let chunk_bytes = chunk_samples as usize * BLOCK_ALIGN;
-        let buffer: Vec<u8> = queued_audio.drain(..chunk_bytes).collect();
-
-        match sink(&buffer) {
+        let result = sink(&queued_audio.make_contiguous()[..chunk_bytes]);
+        drop(queued_audio.drain(..chunk_bytes));
+        match result {
             AudioSinkResult::Sent => {
                 *pushed_samples = pushed_samples.saturating_add(chunk_samples);
                 allowed_samples -= chunk_samples;
@@ -521,21 +523,20 @@ fn push_real_audio(
 
 fn push_silence(
     sink: &AudioSink,
-    stop: &Arc<AtomicBool>,
+    stop: &OnceLock<Instant>,
     pushed_samples: &mut u64,
     target_samples: u64,
     observe_stop: bool,
 ) -> PushResult {
     while *pushed_samples < target_samples {
-        if observe_stop && stop.load(Ordering::Acquire) {
+        if observe_stop && stop.get().is_some() {
             return PushResult::StopRequested;
         }
         let chunk_samples = target_samples
             .saturating_sub(*pushed_samples)
             .min(PUSH_CHUNK_SAMPLES);
-        let silence = vec![0_u8; chunk_samples as usize * BLOCK_ALIGN];
-
-        match sink(&silence) {
+        static SILENCE: [u8; PUSH_CHUNK_BYTES] = [0; PUSH_CHUNK_BYTES];
+        match sink(&SILENCE[..chunk_samples as usize * BLOCK_ALIGN]) {
             AudioSinkResult::Sent => {
                 *pushed_samples = pushed_samples.saturating_add(chunk_samples);
             }
@@ -552,4 +553,62 @@ enum PushResult {
     Continue,
     StopRequested,
     SinkGone,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_cannot_run_past_the_video_end_while_waiting_for_a_device() {
+        let start = Instant::now();
+        let stop = OnceLock::new();
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let output = bytes.clone();
+        let sink: AudioSink = Arc::new(move |packet| {
+            output.lock().unwrap().extend_from_slice(packet);
+            AudioSinkResult::Sent
+        });
+        let mut queue = (0..48).collect::<VecDeque<u8>>();
+        let mut pushed = 0;
+        // 125 microseconds is exactly six samples. Hold the packet tail.
+        let now = start + Duration::from_micros(125);
+        let due = elapsed_samples(start, now);
+        assert!(push_real_audio(&sink, &stop, &mut queue, &mut pushed, due, true) == PushResult::Continue);
+        assert_eq!((pushed, queue.len()), (6, 24));
+
+        let end = *stop.get_or_init(|| start + Duration::from_micros(188));
+        assert_eq!(elapsed_samples(end, start), 0);
+        let due = elapsed_samples(start, end);
+        assert!(push_real_audio(&sink, &stop, &mut queue, &mut pushed, due, true) == PushResult::StopRequested);
+        assert!(push_real_audio(&sink, &stop, &mut queue, &mut pushed, due, false) == PushResult::Continue);
+        assert!(push_silence(&sink, &stop, &mut pushed, due, false) == PushResult::Continue);
+        assert_eq!((pushed, queue.len()), (9, 12));
+        assert_eq!(*bytes.lock().unwrap(), (0..36).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn wrapped_pcm_and_partial_silence_reach_the_sink_in_sample_order() {
+        let mut queue = VecDeque::with_capacity(16);
+        queue.extend(0..16);
+        drop(queue.drain(..12));
+        queue.extend(16..24);
+        assert!(!queue.as_slices().1.is_empty());
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let output = bytes.clone();
+        let sink: AudioSink = Arc::new(move |packet| {
+            output.lock().unwrap().extend_from_slice(packet);
+            AudioSinkResult::Sent
+        });
+        let stop = OnceLock::new();
+        let mut pushed = 0;
+        assert!(push_real_audio(&sink, &stop, &mut queue, &mut pushed, 3, true) == PushResult::Continue);
+        assert!(queue.is_empty());
+        assert_eq!(pushed, 3);
+        assert!(push_silence(&sink, &stop, &mut pushed, PUSH_CHUNK_SAMPLES + 4, true) == PushResult::Continue);
+        let mut expected: Vec<_> = (12..24).collect();
+        expected.resize(PUSH_CHUNK_BYTES + 4 * BLOCK_ALIGN, 0);
+        assert_eq!(*bytes.lock().unwrap(), expected);
+        assert_eq!(pushed, PUSH_CHUNK_SAMPLES + 4);
+    }
 }

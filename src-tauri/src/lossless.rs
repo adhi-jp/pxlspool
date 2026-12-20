@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::audio::FirstFrameSignal;
+use crate::audio::{EndBoundary, FirstFrameSignal};
 use crate::recording::{pack_bgra_rows, read_back, readback_size, CaptureCadence, CaptureRegion, OutputClaim};
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::{Frame, Readback};
@@ -36,9 +36,7 @@ struct LosslessSharedInner {
     // A writer problem that does not stop the recording. Unlike pipeline_error, the video is saved.
     writer_note: Mutex<Option<String>>,
     stop_capture: AtomicBool,
-    writer_stop: AtomicBool,
-    writer_stop_at: Mutex<Option<Instant>>,
-    audio_stop: Arc<AtomicBool>,
+    end: EndBoundary,
 }
 
 #[derive(Default)]
@@ -322,9 +320,7 @@ impl LosslessShared {
                 audio_error: Mutex::new(None),
                 writer_note: Mutex::new(None),
                 stop_capture: AtomicBool::new(false),
-                writer_stop: AtomicBool::new(false),
-                writer_stop_at: Mutex::new(None),
-                audio_stop: Arc::new(AtomicBool::new(false)),
+                end: EndBoundary::default(),
             }),
         }
     }
@@ -396,31 +392,18 @@ impl LosslessShared {
     }
 
     fn signal_downstream_stop(&self) {
-        {
-            let mut stop_at = match self.inner.writer_stop_at.lock() {
-                Ok(stop_at) => stop_at,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            let at = *stop_at.get_or_insert_with(Instant::now);
-            if let Some(clock) = &self.input_clock {
-                let _ = clock.end.set(at);
-            }
+        let at = *self.inner.end.get_or_init(Instant::now);
+        if let Some(clock) = &self.input_clock {
+            let _ = clock.end.set(at);
         }
-        // Publish the stop time first. Keep the audio stop flag separate so that even when a manual
-        // stop halts only the audio first, the video stop time is not lost.
-        self.inner.writer_stop.store(true, Ordering::Release);
-        self.inner.audio_stop.store(true, Ordering::Release);
     }
 
     fn writer_stop_instant(&self) -> Option<Instant> {
-        match self.inner.writer_stop_at.lock() {
-            Ok(stop_at) => *stop_at,
-            Err(poisoned) => *poisoned.into_inner(),
-        }
+        self.inner.end.get().copied()
     }
 
-    pub fn audio_stop_handle(&self) -> Arc<AtomicBool> {
-        self.inner.audio_stop.clone()
+    pub fn end_boundary(&self) -> EndBoundary {
+        self.inner.end.clone()
     }
 
     fn take_capture_stop_request(&self) -> bool {
@@ -881,7 +864,7 @@ fn run_writer(
         if let Some(first_frame) = shared.first_frame().get() {
             break *first_frame;
         }
-        if shared.inner.writer_stop.load(Ordering::Acquire) {
+        if shared.writer_stop_instant().is_some() {
             return;
         }
         thread::sleep(Duration::from_millis(5));
@@ -1799,7 +1782,7 @@ mod tests {
         let first = publish_test_frame(&shared, stop_at - Duration::from_millis(50));
         shared.mailbox().publish(2, (16, 16), &mut vec![255; 16 * 16 * 4]);
         shared.mailbox().publish(4, (16, 16), &mut vec![0; 16 * 16 * 4]);
-        *shared.inner.writer_stop_at.lock().unwrap() = Some(stop_at);
+        shared.end_boundary().set(stop_at).unwrap();
         handler(shared.clone()).on_closed().unwrap();
         let mut tail = LosslessTail::start(
             shared, Arc::new(AtomicBool::new(false)), directory.output(), false, 60,
@@ -1857,19 +1840,15 @@ mod tests {
     #[test]
     fn natural_stop_preserves_the_first_boundary_and_reaches_audio() {
         let shared = LosslessShared::new(Arc::new(OnceLock::new()));
-        let audio_stop = shared.audio_stop_handle();
-        // stop_session signals audio before signaling the lossless writer.
-        audio_stop.store(true, Ordering::Release);
-        assert!(!shared.inner.writer_stop.load(Ordering::Acquire));
+        let audio_stop = shared.end_boundary();
+        assert!(audio_stop.get().is_none());
         assert!(shared.writer_stop_instant().is_none());
-        audio_stop.store(false, Ordering::Release);
 
         let before_close = Instant::now();
         handler(shared.clone()).on_closed().unwrap();
         let after_close = Instant::now();
-        assert!(shared.inner.writer_stop.load(Ordering::Acquire));
-        assert!(audio_stop.load(Ordering::Acquire));
         let first_stop = shared.writer_stop_instant().unwrap();
+        assert_eq!(audio_stop.get(), Some(&first_stop));
         assert!((before_close..=after_close).contains(&first_stop));
 
         shared.request_capture_stop();
@@ -1885,13 +1864,9 @@ mod tests {
         assert!(!capture.stop_for_geometry_change(16, 16));
         capture.geometry = Some((16, 16));
         assert!(!capture.stop_for_geometry_change(16, 16));
-        assert!(!shared.inner.writer_stop.load(Ordering::Acquire));
-        assert!(!shared.audio_stop_handle().load(Ordering::Acquire));
         assert!(shared.writer_stop_instant().is_none());
 
         assert!(capture.stop_for_geometry_change(32, 16));
-        assert!(shared.inner.writer_stop.load(Ordering::Acquire));
-        assert!(shared.audio_stop_handle().load(Ordering::Acquire));
         assert!(shared.writer_stop_instant().is_some());
         assert!(shared.take_capture_stop_request());
         assert!(shared.take_error().is_none());
@@ -1905,8 +1880,6 @@ mod tests {
         shared.record_error("later callback error".to_string());
         assert_eq!(shared.take_error().as_deref(), Some("first callback error"));
         assert_eq!(shared.writer_stop_instant(), Some(first_stop));
-        assert!(shared.inner.writer_stop.load(Ordering::Acquire));
-        assert!(shared.audio_stop_handle().load(Ordering::Acquire));
         assert!(shared.take_capture_stop_request());
     }
 
@@ -1969,8 +1942,6 @@ mod tests {
         let halt = Arc::new(AtomicBool::new(false));
         report_writer_error(&shared, &halt, "encoder error".to_string());
         assert!(halt.load(Ordering::Acquire));
-        assert!(shared.inner.writer_stop.load(Ordering::Acquire));
-        assert!(shared.audio_stop_handle().load(Ordering::Acquire));
         assert!(shared.take_capture_stop_request());
         assert_eq!(shared.take_error().as_deref(), Some("encoder error"));
     }

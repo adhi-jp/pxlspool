@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use crate::audio::{
-    AudioCapture, AudioErrorSink, AudioSink, AudioSinkResult, FirstFrameSignal, PcmWavFile,
+    AudioCapture, AudioErrorSink, AudioSink, AudioSinkResult, EndBoundary, FirstFrameSignal, PcmWavFile,
 };
 use crate::input_log::{self, InputLog};
 use crate::ipc_protocol::CaptureTarget;
@@ -276,10 +276,6 @@ struct RecordingFlags {
     fps: u32,
     bitrate: u32,
 }
-
-// Video end time of an H.264/HEVC recording. Uses whichever of the stop operation and the target ending is latched first.
-#[cfg(windows)]
-type EndBoundary = Arc<OnceLock<Instant>>;
 
 // WGC delivers frames only when the screen changes. The fix in the vendored
 // windows-capture (src-tauri/vendor/windows-capture) gives each video sample a one-frame length,
@@ -661,7 +657,6 @@ struct RecordingHandler {
     // Failure to capture system audio. Missing audio is filled with silence, and video writing continues.
     audio_error: Option<String>,
     encoder_failed: bool,
-    closed: bool,
     end_boundary: EndBoundary,
     timeline: Option<LossyTimeline>,
 }
@@ -885,7 +880,6 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
             pipeline_error: None,
             audio_error: None,
             encoder_failed: false,
-            closed: false,
             end_boundary: ctx.flags.end_boundary,
             timeline: None,
         })
@@ -913,7 +907,6 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
     }
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
-        self.closed = true;
         // The video runs up to the time of the close. The time of a later stop does not overwrite it.
         let _ = self.end_boundary.set(Instant::now());
         Ok(())
@@ -1635,7 +1628,7 @@ where
         }
     });
     let keep_alive_callback = callback.clone();
-    let keep_alive = match KeepAlive::spawn(end_boundary, move || {
+    let keep_alive = match KeepAlive::spawn(end_boundary.clone(), move || {
         let mut handler = keep_alive_callback.lock();
         handler.send_keep_alive();
         !handler.encoder_failed
@@ -1663,9 +1656,6 @@ where
         let sink_callback = callback.clone();
         let sink: AudioSink = Arc::new(move |buffer| {
             let mut handler = sink_callback.lock();
-            if handler.closed {
-                return AudioSinkResult::Done;
-            }
             if handler.encoder_failed {
                 return AudioSinkResult::Failed;
             }
@@ -1689,8 +1679,7 @@ where
         let error_sink: AudioErrorSink = Arc::new(move |error| {
             error_callback.lock().record_audio_error(error);
         });
-        let audio_stop = Arc::new(AtomicBool::new(false));
-        match AudioCapture::start(sink, error_sink, first_frame, audio_stop) {
+        match AudioCapture::start(sink, error_sink, first_frame, end_boundary) {
             Ok(audio) => Some(audio),
             Err(audio_error) => {
                 let failed_session = ActiveSession {
@@ -1784,7 +1773,7 @@ where
                 return Err(format!("Could not start recording: {error}"));
             }
         };
-        match AudioCapture::start(sink, error_sink, first_frame, shared.audio_stop_handle()) {
+        match AudioCapture::start(sink, error_sink, first_frame, shared.end_boundary()) {
             Ok(audio) => (Some(audio), Some(wav)),
             Err(error) => {
                 cleanup_failed_lossless_start(control, Some(wav), &mut tail);
@@ -2544,11 +2533,7 @@ fn stop_session(session: ActiveSession) -> Result<String, String> {
     if let ActiveCapture::Lossy { keep_alive, .. } = &capture {
         keep_alive.begin_stop();
     }
-    // Set the audio stop flag first so that, in either format, the audio thread does not keep
-    // supplying data during the capture join.
-    if let Some(audio) = audio.as_ref() {
-        audio.signal_stop();
-    }
+    // Each format shares the video end with audio before joining capture.
     let video = match capture {
         ActiveCapture::Lossy {
             control,
@@ -4506,7 +4491,6 @@ pub(crate) mod tests {
             pipeline_error: None,
             audio_error: None,
             encoder_failed: false,
-            closed: false,
             end_boundary,
             timeline: None,
         }
