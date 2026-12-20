@@ -649,6 +649,11 @@ partial or empty file. An unfinished MP4 may be unplayable.
   the target, especially during rapid changes. H.264 also requests a keyframe
   every 60 frames. During setup, pxlspool can retry without that interval and
   fall back to the encoder's default rate control if needed.
+- **Frame timing** depends on how often Windows delivers new images. MP4
+  recording starts its clock when the encoder is ready. The recorder can
+  place two closely timestamped updates in adjacent frames when the display
+  is updating at the recording rate. If capture or encoding falls behind,
+  the video may repeat images or skip intermediate changes.
 - **Lossless recordings are huge**: in one measured example, a 1080p60 recording of about 2 min 9 s
   was about 7.4GB (about 57MB/s). The size depends strongly on the screen content and can in theory
   approach the uncompressed size (about 370MB/s at 1080p60; Ut Video stores 3 bytes per pixel).

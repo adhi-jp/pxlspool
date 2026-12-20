@@ -292,9 +292,77 @@ type EndBoundary = Arc<OnceLock<Instant>>;
 const KEEP_ALIVE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 #[cfg(windows)]
 const KEEP_ALIVE_AFTER: Duration = Duration::from_millis(250);
+// One 30 Hz or two 60 Hz refreshes, allowing for clock rounding.
+#[cfg(windows)]
+const OPENING_GRACE: Duration = Duration::from_millis(34);
 // Number of VideoEncoder time units (100 ns) per second.
 #[cfg(windows)]
 const TICKS_PER_SECOND: u128 = 10_000_000;
+
+// WGC sometimes timestamps consecutive refreshes a few microseconds apart
+// and leaves a gap of two periods before or after them. At the recording
+// rate these can be distinct images. At higher rates keep sampling the
+// latest image per slot as usual.
+#[cfg(windows)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CaptureCadence {
+    previous: Option<i64>,
+    phase: CapturePhase,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Default)]
+enum CapturePhase {
+    #[default]
+    Unknown,
+    Regular,
+    Gap,
+    OneAhead,
+}
+
+#[cfg(windows)]
+impl CaptureCadence {
+    pub(crate) fn place(
+        &mut self,
+        timestamp: i64,
+        fps: u32,
+        slot: u128,
+        pending: Option<u128>,
+        preceding: Option<u128>,
+    ) -> (u128, Option<u128>) {
+        use CapturePhase::*;
+        let Some(previous) = self.previous.replace(timestamp) else {
+            return (slot, pending);
+        };
+        let delta = (i128::from(timestamp) - i128::from(previous)) * i128::from(fps);
+        let period = TICKS_PER_SECOND as i128;
+        // Much shorter than the requested WGC interval of 1/5 frame.
+        let tied = (0..=period / 64).contains(&delta);
+        let regular = (delta - period).abs() <= period / 8;
+        let gap = (delta - 2 * period).abs() <= period / 8;
+        if matches!(self.phase, Gap) && tied && pending == Some(slot)
+            && preceding.is_some_and(|old| old.checked_add(2) == Some(slot))
+        {
+            // Both images are still available. Fill only an actual vacancy.
+            self.phase = Regular;
+            return (slot, Some(slot - 1));
+        }
+        self.phase = match self.phase {
+            Regular if tied => OneAhead,
+            OneAhead if regular || tied => OneAhead,
+            OneAhead if gap => Regular,
+            Regular if gap => Gap,
+            _ if regular => Regular,
+            _ => Unknown,
+        };
+        // The offset cannot accumulate. A pause or rate change resets it.
+        let slot = slot + u128::from(matches!(self.phase, OneAhead));
+        // A faster refresh may end the correction before the grid catches up.
+        // Let that newer image replace the pending one even if no more arrive.
+        let slot = if delta >= 0 { slot.max(pending.unwrap_or(0)) } else { slot };
+        (slot, pending)
+    }
+}
 
 // Both clocks start at the last whole frame boundary at or before encoder readiness.
 // send_buffer holds either the pending image or the last image submitted.
@@ -302,7 +370,9 @@ const TICKS_PER_SECOND: u128 = 10_000_000;
 #[derive(Clone, Copy)]
 struct LossyTimeline {
     origin_ts: i128,
+    cadence: CaptureCadence,
     ready_at: Instant,
+    opening_fallback: bool,
     fps: u32,
     pending: Option<u128>,
     last_submitted: Option<(u128, Instant)>,
@@ -333,7 +403,9 @@ impl LossyTimeline {
         };
         Self {
             origin_ts: i128::from(first_capture_ts) + offset(TICKS_PER_SECOND) as i128,
+            cadence: CaptureCadence::default(),
             ready_at: first_callback_at + Duration::from_nanos(offset(1_000_000_000) as u64),
+            opening_fallback: startup_frames > 0,
             fps,
             pending: Some(0),
             last_submitted: None,
@@ -369,23 +441,35 @@ impl LossyTimeline {
             .saturating_sub(1)
     }
 
-    fn plan_frame(&self, timestamp: i64, end: Option<Instant>) -> Option<FramePlan> {
+    fn plan_frame(&mut self, timestamp: i64, end: Option<Instant>) -> Option<FramePlan> {
         let limit = end.map_or(u128::MAX, |end| self.final_slot(end));
+        let (slot, pending) = self.cadence.place(
+            timestamp, self.fps, self.capture_slot(timestamp), self.pending,
+            self.last_submitted.map(|(slot, _)| slot),
+        );
+        // The first capture and queued WGC frames may predate the recording
+        // by hundreds of milliseconds. Keep them for a still screen, but
+        // prefer a fresh opening image very close to the clock origin.
+        if self.opening_fallback {
+            let ticks = i128::from(timestamp) - self.origin_ts;
+            self.opening_fallback = ticks * i128::from(self.fps) < -(TICKS_PER_SECOND as i128 / 8);
+            if !self.opening_fallback && ticks * 100 <= OPENING_GRACE.as_nanos() as i128 {
+                return Some(FramePlan { submit: None, slot: 0 });
+            }
+        }
         // A late capture can still replace an unsent image, including one moved past a repeat.
-        let mut slot = self
-            .capture_slot(timestamp)
-            .max(self.pending.unwrap_or(0))
-            .min(limit);
+        let mut slot = slot.max(pending.unwrap_or(0)).min(limit);
         if let Some((last, _)) = self.last_submitted {
             slot = slot.max(last + 1);
         }
         (slot <= limit).then_some(FramePlan {
-            submit: self.pending.filter(|&pending| pending < slot),
+            submit: pending.filter(|&pending| pending < slot),
             slot,
         })
     }
 
     fn record_submission(&mut self, slot: u128, submitted_at: Instant) {
+        self.opening_fallback = false;
         self.pending = None;
         self.last_submitted = Some((slot, submitted_at));
     }
@@ -418,6 +502,13 @@ impl RepeatState {
         let retained = timeline
             .pending
             .or_else(|| timeline.last_submitted.map(|(slot, _)| slot))?;
+        // Anchor the opening image for a second slot if the next capture
+        // starts at slot 2 or 3. Otherwise Media Foundation displays the
+        // second image as early as slot 1 and may hold it for three frames.
+        // This can enqueue just one extra reference, only at the start.
+        if retained == 0 && matches!(next, 2 | 3) {
+            return Some(1);
+        }
         let repeat = next.checked_sub(1)?;
         (repeat.saturating_sub(retained) > 2 && take_progress()).then_some(repeat)
     }
@@ -434,6 +525,9 @@ impl RepeatState {
         }
         let current = timeline.wall_slot(now);
         if let Some(pending) = timeline.pending {
+            if timeline.opening_fallback && now.saturating_duration_since(timeline.ready_at) <= OPENING_GRACE {
+                return None;
+            }
             return (pending < current).then_some(pending);
         }
         // Only synthetic repeats consume credit, so a stalled consumer cannot queue more copies.
@@ -3960,6 +4054,76 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn tied_capture_times_keep_both_images_on_either_side_of_a_gap() {
+        let now = Instant::now();
+        for fps in [30, 60] {
+            for slots in [
+                [1, 2, 2, 3, 4, 6, 7, 8],
+                [1, 2, 4, 4, 5, 6, 7, 8],
+                [1, 2, 2, 4, 4, 6, 8, 8],
+            ] {
+                let mut timeline = LossyTimeline::start(0, now, now, fps);
+                let mut submitted = Vec::new();
+                let mut previous = 0;
+                for slot in slots {
+                    // Some tied WGC times differ by a few microseconds.
+                    let jitter = if slot == previous { 30 } else { 0 };
+                    let stamp = slot * 10_000_000 / i64::from(fps) + jitter;
+                    let plan = timeline.plan_frame(stamp, None).unwrap();
+                    if let Some(index) = plan.submit {
+                        submitted.push(index);
+                        timeline.record_submission(index, now);
+                    }
+                    timeline.pending = Some(plan.slot);
+                    previous = slot;
+                }
+                submitted.extend(timeline.pending);
+                assert_eq!(submitted, (0..=8).collect::<Vec<_>>(), "{slots:?} at {fps}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn last_faster_refresh_can_still_replace_a_shifted_image() {
+        let mut cadence = CaptureCadence::default();
+        cadence.place(0, 60, 0, None, None);
+        cadence.place(166_667, 60, 1, Some(0), None);
+        assert_eq!(cadence.place(166_667, 60, 1, Some(1), Some(0)), (2, Some(1)));
+        assert_eq!(cadence.place(250_000, 60, 1, Some(2), Some(1)), (2, Some(2)));
+        // Keep rejecting out-of-order captures in the lossless mailbox.
+        assert_eq!(cadence.place(100_000, 60, 0, Some(2), Some(1)), (0, Some(2)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cadence_does_not_accumulate_offsets_or_fill_real_pauses() {
+        let mut cadence = CaptureCadence::default();
+        for (timestamp, slot, expected) in [
+            (0, 0, 0), (166_667, 1, 1), (166_667, 1, 2),
+            (166_667, 1, 2), (333_333, 2, 3),
+            (10_000_000, 60, 60), (10_000_000, 60, 60),
+            (10_166_667, 61, 61), (10_333_333, 62, 62),
+            (10_333_333, 62, 63), (10_416_667, 62, 62),
+        ] {
+            assert_eq!(cadence.place(timestamp, 60, slot, None, None).0, expected);
+        }
+        // At higher refresh rates, multiple distinct times in one slot
+        // must continue to pick the last image in that slot.
+        for fps in [30, 60] {
+            for hz in [90, 120, 144, 240] {
+                let mut cadence = CaptureCadence::default();
+                for i in 0..hz * 10 {
+                    let ts = i * 10_000_000 / hz;
+                    let slot = (ts as u128 * fps as u128 + 1_250_000) / 10_000_000;
+                    assert_eq!(cadence.place(ts, fps, slot, None, None), (slot, None));
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn encoder_startup_preserves_the_phase_of_60_hz_captures() {
         let callback = Instant::now();
         let first_capture = 7_000;
@@ -4013,7 +4177,7 @@ pub(crate) mod tests {
     #[cfg(windows)]
     #[test]
     fn a_frame_replaces_the_pending_image_or_submits_it_before_readback() {
-        let timeline = timeline_from(Instant::now(), 1_000);
+        let mut timeline = timeline_from(Instant::now(), 1_000);
         assert_eq!(timeline.pending, Some(0));
         assert_eq!(timeline.last_submitted, None);
         assert_eq!(
@@ -4024,6 +4188,22 @@ pub(crate) mod tests {
             timeline.plan_frame(167_667, None),
             Some(FramePlan { submit: Some(0), slot: 1 })
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_opening_can_hold_a_second_slot_before_consumer_progress() {
+        let base = Instant::now();
+        let mut timeline = timeline_from(base, 0);
+        timeline.record_submission(0, base);
+        assert_eq!(running(timeline).repeat_before(1, || false), None);
+        for next in [2, 3] {
+            assert_eq!(running(timeline).repeat_before(next, || false), Some(1));
+        }
+        timeline.record_submission(1, base);
+        for next in 2..=6 {
+            assert_eq!(running(timeline).repeat_before(next, || false), None);
+        }
     }
 
     #[cfg(windows)]
@@ -4081,6 +4261,46 @@ pub(crate) mod tests {
         timeline.record_submission(59, end);
         assert_eq!(timeline.plan_frame(change, Some(end)), None);
         assert_eq!(running(timeline).final_slots(end), [None, None]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn opening_prefers_a_current_image_over_queued_preparation_frames() {
+        let now = Instant::now();
+        for fps in [30, 60] {
+            let mut timeline = LossyTimeline::start(0, now, now + Duration::from_millis(400), fps);
+            let first = FramePlan { submit: None, slot: 0 };
+            assert_eq!(timeline.plan_frame(166_667, None).unwrap(), first);
+            let due = timeline.ready_at + Duration::from_millis(1_000 / u64::from(fps) + 1);
+            assert_eq!(running(timeline).keep_alive_slot(None, due, || false), None);
+            let live = u128::from(fps / 30);
+            let next = timeline.timestamp(live).unwrap() + 1;
+            assert_eq!(timeline.plan_frame(next, None).unwrap(), first);
+            assert_eq!(running(timeline).keep_alive_slot(None, due, || false), Some(0));
+            assert_eq!(
+                timeline.plan_frame(timeline.timestamp(live + 1).unwrap(), None),
+                Some(FramePlan { submit: Some(0), slot: live + 1 })
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn opening_never_advances_a_late_change_or_replaces_a_current_first_image() {
+        let now = Instant::now();
+        let mut timeline = LossyTimeline::start(0, now, now + Duration::from_millis(400), 60);
+        let elapsed = timeline.ready_at + Duration::from_millis(35);
+        assert_eq!(running(timeline).keep_alive_slot(None, elapsed, || false), Some(0));
+        let mut still = timeline;
+        assert_eq!(
+            still.plan_frame(4_350_000, None),
+            Some(FramePlan { submit: Some(0), slot: 2 })
+        );
+        assert_eq!(timeline.plan_frame(4_000_000, None).unwrap().slot, 0);
+        assert_eq!(
+            timeline.plan_frame(timeline.timestamp(1).unwrap(), None),
+            Some(FramePlan { submit: Some(0), slot: 1 })
+        );
     }
 
     #[cfg(windows)]

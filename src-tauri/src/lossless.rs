@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::audio::FirstFrameSignal;
-use crate::recording::{pack_bgra_rows, read_back, readback_size, CaptureRegion, OutputClaim};
+use crate::recording::{pack_bgra_rows, read_back, readback_size, CaptureCadence, CaptureRegion, OutputClaim};
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::{Frame, Readback};
 use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -45,7 +45,9 @@ struct LosslessSharedInner {
 struct FrameMailbox {
     dimensions: (u32, u32),
     // Newest first. Sequence zero marks an unused buffer.
-    frames: [CapturedFrame; 3],
+    frames: [CapturedFrame; 5],
+    extra: usize,
+    last_read: Option<u128>,
 }
 
 #[derive(Default)]
@@ -64,7 +66,19 @@ impl FrameMailbox {
         }
         let sequence = newest.sequence.wrapping_add(1).max(1);
         if slot > newest.slot {
-            self.frames.rotate_right(1);
+            // Start with the three images needed by the two-frame delay.
+            // Grow only when startup or a stall would evict an unread slot. Keep
+            // at most two extra images and at most 64 MiB of extra pixels.
+            let depth = 3 + self.extra;
+            let oldest = &self.frames[depth - 1];
+            if depth < self.frames.len()
+                && oldest.sequence != 0
+                && self.last_read.is_none_or(|read| oldest.slot > read)
+                && staging.len() <= (64 * 1024 * 1024) / (self.extra + 1)
+            {
+                self.extra += 1;
+            }
+            self.frames[..3 + self.extra].rotate_right(1);
         }
         let frame = &mut self.frames[0];
         frame.slot = slot;
@@ -74,6 +88,7 @@ impl FrameMailbox {
     }
 
     fn select(&mut self, slot: u128, last: bool) -> &mut CapturedFrame {
+        self.last_read = Some(slot);
         let [newest, history @ ..] = &mut self.frames;
         let mut frame = newest;
         if last {
@@ -114,6 +129,7 @@ pub struct LosslessHandler {
     region: Option<CaptureRegion>,
     fps: u32,
     first_capture_ts: Option<i64>,
+    cadence: CaptureCadence,
     // Dimensions of the first frame (the whole frame before cropping, even with a region).
     geometry: Option<(u32, u32)>,
     readback: Readback,
@@ -459,6 +475,7 @@ impl GraphicsCaptureApiHandler for LosslessHandler {
             region: ctx.flags.region,
             fps: ctx.flags.fps,
             first_capture_ts: None,
+            cadence: CaptureCadence::default(),
             geometry: None,
             readback: Readback::default(),
             staging: Vec::new(),
@@ -529,9 +546,18 @@ impl GraphicsCaptureApiHandler for LosslessHandler {
         }
         let origin = *self.first_capture_ts.get_or_insert(timestamp);
         let slot = capture_slot(timestamp, origin, self.fps);
-        self.shared
-            .mailbox()
-            .publish(slot, (output_width, output_height), &mut self.staging);
+        {
+            let mut mailbox = self.shared.mailbox();
+            let [newest, older, ..] = &mut mailbox.frames;
+            let (slot, pending) = self.cadence.place(
+                timestamp, self.fps, slot, Some(newest.slot),
+                (older.sequence != 0).then_some(older.slot),
+            );
+            if let Some(pending) = pending {
+                newest.slot = pending;
+            }
+            mailbox.publish(slot, (output_width, output_height), &mut self.staging);
+        }
 
         if let Some(first_frame_at) = first_frame_at {
             self.geometry = Some((width, height));
@@ -1346,6 +1372,7 @@ mod tests {
             region: None,
             fps: 30,
             first_capture_ts: None,
+            cadence: CaptureCadence::default(),
             geometry: None,
             readback: Readback::default(),
             staging: Vec::new(),
@@ -1399,7 +1426,9 @@ mod tests {
     #[test]
     fn mailbox_chooses_the_latest_eligible_slot_or_the_oldest_if_behind() {
         let mut mailbox = FrameMailbox::default();
-        for slot in [0, 4, 7, 9] {
+        mailbox.publish(0, (1, 1), &mut vec![0]);
+        assert_eq!(mailbox.select(0, false).slot, 0);
+        for slot in [4, 7, 9] {
             mailbox.publish(slot, (1, 1), &mut vec![slot as u8]);
         }
         // A late callback for an older slot must not reorder the retained frames.
@@ -1408,6 +1437,42 @@ mod tests {
             assert_eq!(mailbox.select(index, false).slot, expected);
         }
         assert_eq!(mailbox.select(8, true).slot, 9);
+    }
+
+    #[test]
+    fn slow_encoder_start_can_still_read_the_first_five_images() {
+        let mut mailbox = FrameMailbox::default();
+        for slot in 0..5 {
+            mailbox.publish(slot, (1, 1), &mut vec![slot as u8]);
+            assert_eq!(mailbox.extra, (slot as usize).saturating_sub(2));
+        }
+        for slot in 0..5 {
+            assert_eq!(mailbox.select(slot, false).pixels, [slot as u8]);
+        }
+    }
+
+    #[test]
+    fn mailbox_extends_only_for_unread_images_and_stays_bounded() {
+        let mut mailbox = FrameMailbox::default();
+        for slot in 0..60 {
+            mailbox.publish(slot, (1, 1), &mut vec![slot as u8]);
+            mailbox.select(slot, false);
+        }
+        assert_eq!(mailbox.extra, 0);
+        // The pipe stalls for five more captures. Keep all five, then
+        // discard the oldest unread image on any further overrun.
+        for slot in 60..65 {
+            mailbox.publish(slot, (1, 1), &mut vec![slot as u8]);
+        }
+        assert_eq!(mailbox.extra, 2);
+        assert_eq!(mailbox.select(60, false).pixels, [60]);
+        for slot in 65..100 {
+            mailbox.publish(slot, (1, 1), &mut vec![slot as u8]);
+        }
+        assert_eq!(mailbox.extra, 2);
+        assert_eq!(mailbox.select(61, false).pixels, [95]);
+        assert_eq!(mailbox.select(96, false).pixels, [96]);
+        assert_eq!(mailbox.select(97, true).pixels, [99]);
     }
 
     #[test]
