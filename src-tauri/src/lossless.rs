@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +21,25 @@ const MAX_STOP_CATCH_UP_FRAMES: u32 = 300;
 // If the writer lag at stop reaches this, the recording is still completed and the user is told.
 const WRITER_LAG_NOTE_THRESHOLD: Duration = Duration::from_secs(2);
 const STDERR_LIMIT: usize = 500;
+
+// Both the FFmpeg process and the video writer signal their handles at
+// exit. Wake then, keeping the old short poll if a handle is unavailable.
+fn wait_for_exit(handle: Option<BorrowedHandle<'_>>, deadline: Instant) {
+    use windows_sys::Win32::Foundation::WAIT_FAILED;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    let left = deadline.saturating_duration_since(Instant::now());
+    if let Some(handle) = handle {
+        let ms = left.as_nanos().div_ceil(1_000_000) as u32;
+        // SAFETY: the borrowed thread or process handle stays open for
+        // this wait. Both deadlines are at most 15 seconds away.
+        let result = unsafe { WaitForSingleObject(handle.as_raw_handle(), ms) };
+        if result != WAIT_FAILED {
+            return;
+        }
+    }
+    thread::sleep(left.min(Duration::from_millis(25)));
+}
 
 #[derive(Clone)]
 pub struct LosslessShared {
@@ -621,7 +641,7 @@ impl LosslessTail {
         };
         let deadline = Instant::now() + WRITER_JOIN_TIMEOUT;
         while !self.writer_finished.load(Ordering::Acquire) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(25));
+            wait_for_exit(Some(writer.as_handle()), deadline);
         }
         if !self.writer_finished.load(Ordering::Acquire) {
             let child = {
@@ -1132,6 +1152,10 @@ fn wait_for_child_timeout(
     operation: &str,
 ) -> Result<ChildReport, String> {
     let deadline = Instant::now() + FFMPEG_WAIT_TIMEOUT;
+    // Release the process lock before waiting so the outer stop timeout
+    // can still kill FFmpeg. The duplicate is only used for notification.
+    let handle = process.process.lock().unwrap_or_else(|e| e.into_inner())
+        .child.as_handle().try_clone_to_owned().ok();
     loop {
         let wait_result = {
             let mut child = match process.process.lock() {
@@ -1154,7 +1178,7 @@ fn wait_for_child_timeout(
                 });
             }
             Ok(None) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(25));
+                wait_for_exit(handle.as_ref().map(AsHandle::as_handle), deadline);
             }
             Ok(None) => {
                 let (kill_error, wait_result, reaped) = {
