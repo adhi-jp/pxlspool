@@ -643,6 +643,12 @@ partial or empty file. An unfinished MP4 may be unplayable.
 
 - **Yellow border**: while recording, by Windows design (Windows Graphics Capture),
   a yellow border is shown around the recording target. Unpackaged apps cannot remove it.
+- **MP4 file size and motion**: pxlspool requests variable bitrate for H.264 and HEVC
+  so that simple scenes can take less space. It uses the selected target for both the
+  average and requested peak. Actual rates depend on the encoder and can exceed
+  the target, especially during rapid changes. H.264 also requests a keyframe
+  every 60 frames. During setup, pxlspool can retry without that interval and
+  fall back to the encoder's default rate control if needed.
 - **Lossless recordings are huge**: in one measured example, a 1080p60 recording of about 2 min 9 s
   was about 7.4GB (about 57MB/s). The size depends strongly on the screen content and can in theory
   approach the uncompressed size (about 370MB/s at 1080p60; Ut Video stores 3 bytes per pixel).

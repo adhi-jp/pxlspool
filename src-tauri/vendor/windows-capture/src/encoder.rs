@@ -42,6 +42,30 @@ fn video_frame_duration_ticks(properties: &VideoEncodingProperties) -> Result<i6
     Ok(if numerator == 0 { 0 } else { 10_000_000 * i64::from(denominator) / i64::from(numerator) })
 }
 
+// pxlspool patch: ask for peak-constrained VBR instead of writing filler NAL
+// units on simple scenes. Keep the original profile available for fallback.
+fn variable_bitrate(video: &VideoEncodingProperties, set_gop: bool) -> windows::core::Result<VideoEncodingProperties> {
+    use windows::Foundation::PropertyValue;
+    use windows::core::GUID;
+
+    const CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE: GUID = GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c42423);
+    const CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE: GUID = GUID::from_u128(0x9651eae4_39b9_4ebf_85ef_d7f444ec7465);
+    const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
+    const PEAK_CONSTRAINED_VBR: u32 = 1;
+
+    let profile = video.Copy()?;
+    let attributes = profile.Properties()?;
+    attributes.Insert(CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &PropertyValue::CreateUInt32(PEAK_CONSTRAINED_VBR)?)?;
+    attributes.Insert(CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, &PropertyValue::CreateUInt32(video.Bitrate()?)?)?;
+    // pxlspool patch: fewer full pictures leave more bits for motion and
+    // scrolling text. Keep H.264 seek intervals at 1 s (60 fps) or 2 s (30 fps).
+    // HEVC already used longer groups in testing.
+    if set_gop {
+        attributes.Insert(CODECAPI_AV_ENC_MPV_GOP_SIZE, &PropertyValue::CreateUInt32(60)?)?;
+    }
+    Ok(profile)
+}
+
 type VideoFrameReceiver = Arc<Mutex<mpsc::Receiver<Option<(VideoEncoderSource, TimeSpan)>>>>;
 type AudioFrameReceiver = Arc<Mutex<mpsc::Receiver<Option<(AudioEncoderSource, TimeSpan)>>>>;
 
@@ -905,6 +929,10 @@ impl VideoEncoder {
         let path = path.as_ref();
         let media_encoding_profile = MediaEncodingProfile::new()?;
 
+        // pxlspool patch: only change rate control for file recordings using our MP4 codecs.
+        let prefer_vbr = !video_settings.disabled
+            && matches!(video_settings.sub_type, VideoSettingsSubType::H264 | VideoSettingsSubType::HEVC);
+        let set_gop = video_settings.sub_type == VideoSettingsSubType::H264;
         let (video_encoding_properties_cfg, is_video_disabled) = video_settings.build()?;
         media_encoding_profile.SetVideo(&video_encoding_properties_cfg)?;
         let (audio_encoding_properties_cfg, is_audio_disabled) = audio_settings.build()?;
@@ -992,13 +1020,35 @@ impl VideoEncoder {
         let file = StorageFile::GetFileFromPathAsync(path)?.join()?;
         let media_stream_output = file.OpenAsync(FileAccessMode::ReadWrite)?.join()?;
 
-        let transcode = media_transcoder
-            .PrepareMediaStreamSourceTranscodeAsync(
-                &media_stream_source,
-                &media_stream_output,
-                &media_encoding_profile,
-            )?
-            .join()?;
+        // pxlspool patch: retry without the GOP hint, then with the original profile, only during preparation.
+        // Never reopen or truncate the file, or retry after starting the stream.
+        let prepare = || {
+            media_transcoder
+                .PrepareMediaStreamSourceTranscodeAsync(
+                    &media_stream_source,
+                    &media_stream_output,
+                    &media_encoding_profile,
+                )?
+                .join()
+        };
+        let transcode = if prefer_vbr {
+            let try_vbr = |gop| {
+                let video = variable_bitrate(&video_encoding_properties_cfg, gop).ok()?;
+                media_encoding_profile.SetVideo(&video).ok()?;
+                let result = prepare().ok()?;
+                result.CanTranscode().ok()?.then_some(result)
+            };
+            let prepared = if set_gop { try_vbr(true).or_else(|| try_vbr(false)) } else { try_vbr(false) };
+            match prepared {
+                Some(result) => result,
+                None => {
+                    media_encoding_profile.SetVideo(&video_encoding_properties_cfg)?;
+                    prepare()?
+                }
+            }
+        } else {
+            prepare()?
+        };
 
         let transcode_thread = thread::spawn(move || {
             transcode.TranscodeAsync()?.join()?;
