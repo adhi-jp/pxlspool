@@ -7,6 +7,11 @@ writes BGRA frames to Ut Video in Matroska and adds FLAC from a stereo WAV.
 The test suite also needs RGB and PCM output, frame timestamps and MP4
 decoding for H.264 and HEVC. Windows handles MP4 encoding.
 
+[build.sh](build.sh) patches the Ut Video encoder's packet allocation to
+allow for 32-bit padding at the end of each slice. The source ZIP includes
+the original archive, the patch in the build script and a description in
+`BUILD.txt`. Review the allocation when changing the pinned revision.
+
 ## Get the sidecar
 
 For normal development, use the [prebuilt artifact](../../docs/development.md#ffmpeg-sidecar-for-windows).
@@ -41,7 +46,8 @@ node tools/ffmpeg/test.mjs
 The first command checks the manifest against the recipe, licenses, executable,
 notices and source ZIP. The second tests the recording and finalization
 commands with synthetic pixels and samples. It compares RGB bytes, frame
-timestamps and decoded PCM.
+timestamps and decoded PCM, including the RGB round trip for incompressible
+frames with partial 32-bit words.
 
 [Build and release Windows and Linux](../../.github/workflows/release.yml) builds and
 tests the sidecar in the same run as the installers. It checks both payloads

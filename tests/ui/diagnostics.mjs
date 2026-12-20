@@ -85,6 +85,7 @@ export function checkDiagnostics(assert) {
     [fromRust(recording, "The selected window has already been closed. Refresh the window list and select again"), "選択したウィンドウはすでに閉じられています。一覧を更新して選び直してください。"],
     [fromRust(region, "Could not open the region selection: {error}", errorDetail), `範囲選択を開けませんでした: ${errorDetail}`],
     [fromRust(x11, "Only X11 windows can be recorded on XWayland"), "XWayland では X11 ウィンドウを録画できます。"],
+    [fromRust(linux, "Resize the two-pixel window before recording lossless video"), "1×2 または 2×1 ピクセルのウィンドウは、サイズを変更してからロスレスで録画してください。"],
     [fromRust(recording, "Select a recording target before using the hotkey"), "ホットキーを使う前に録画対象を選択してください。"],
     [fromRust(x11, "The selected X11 window is unavailable. Refresh the window list and select again"), "選択した X11 ウィンドウを利用できません。一覧を更新して選び直してください。"],
     [fromRust(x11, "Could not connect to X11: {error}", errorDetail), `X11 に接続できませんでした: ${errorDetail}`],

@@ -52,6 +52,11 @@ pub(super) fn launch(
         StartTarget::Selected(target) => Some(target),
         StartTarget::PrimaryMonitor => None,
     })?;
+    // Even an empty fourth plane cannot make room for three 32-bit words
+    // in a two-pixel Ut Video packet on affected system FFmpeg versions.
+    if settings.codec == Codec::Lossless && matches!((source.width, source.height), (1, 2) | (2, 1)) {
+        return Err("Resize the two-pixel window before recording lossless video".into());
+    }
     let command = ffmpeg_command(&source, settings);
     let mut input_log = if settings.with_input_log {
         Some(InputLog::start(Target {
@@ -160,7 +165,25 @@ fn ffmpeg_command(source: &Source, settings: &AppSettings) -> Command {
     }
     match settings.codec {
         Codec::Lossless => {
-            command.args(["-c:v", "utvideo", "-pix_fmt", "gbrp", "-f", "matroska"]);
+            // System FFmpeg can allocate only one byte per pixel per plane
+            // for the payload, without allowing for 32-bit slice padding.
+            // A single slice avoids interior padding. For a partial final
+            // word, a compressible opaque plane provides room for the tail.
+            // Discard any X11 padding byte before creating the opaque plane.
+            command.args(["-c:v", "utvideo", "-slices:v", "1"]);
+            if super::lossless_opaque_plane(source.width, source.height) {
+                command.args(["-vf", "format=bgr0", "-pix_fmt", "gbrap"]);
+            } else {
+                command.args(["-pix_fmt", "gbrp"]);
+            }
+            // Three pixels leave exactly three words. Keep alpha constant
+            // even at the first pixel so it needs no payload in that case.
+            let pred = if matches!((source.width, source.height), (1, 3) | (3, 1)) {
+                "none"
+            } else {
+                "median"
+            };
+            command.args(["-pred:v", pred, "-f", "matroska"]);
         }
         Codec::H264 | Codec::Hevc => {
             let encoder = if settings.codec == Codec::H264 {
@@ -507,6 +530,40 @@ mod tests {
     use super::*;
     use crate::recording::tests::{claim_output_file, temporary_directory};
     use crate::settings::{Audio, Preset, Quality, RecordingOverrides};
+
+    #[test]
+    fn lossless_preserves_the_exact_extent_for_partial_ut_video_words() {
+        let settings = AppSettings { codec: Codec::Lossless, ..AppSettings::default() };
+        for (width, height, format, pred) in [
+            (641, 360, "gbrp", "median"),
+            (642, 362, "gbrp", "median"),
+            (641, 361, "gbrap", "median"),
+            (641, 362, "gbrap", "median"),
+            (3, 1, "gbrap", "none"),
+        ] {
+            let source = Source {
+                display: ":17".into(),
+                window_id: Some(42),
+                watch: None,
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            let command = ffmpeg_command(&source, &settings);
+            let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
+            let size = format!("{width}x{height}");
+            for pair in [
+                ["-video_size", &size],
+                ["-slices:v", "1"],
+                ["-pix_fmt", format],
+                ["-pred:v", pred],
+            ] {
+                assert!(args.windows(2).any(|args| args == pair), "{pair:?}");
+            }
+            assert_eq!(args.windows(2).any(|args| args == ["-vf", "format=bgr0"]), format == "gbrap");
+        }
+    }
 
     #[test]
     fn command_uses_the_selected_input_and_encoder_with_seekable_output() {

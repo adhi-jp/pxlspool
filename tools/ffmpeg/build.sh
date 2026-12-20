@@ -71,6 +71,17 @@ fi
 export SOURCE_DATE_EPOCH
 SOURCE_DATE_EPOCH=$(stat -c %Y RELEASE)
 
+# pxlspool, 2026-12-20. Ut Video rounds each Huffman slice up to a 32-bit
+# boundary. The upstream allocation allows four bytes for each slice offset
+# but none for padding. A full-entropy plane can exhaust the packet before
+# the last slice or frame header is written. Reserve one more word per slice.
+encoder=libavcodec/utvideoenc.c
+if [[ $(grep -Fc 'ff_alloc_packet(avctx, pkt, (256 + 4 * c->slices + width * height)' "$encoder") != 1 ]]; then
+    printf 'Review the Ut Video slice allocation for this FFmpeg revision\n' >&2
+    exit 1
+fi
+sed -i '/ff_alloc_packet(avctx, pkt,/s/256 + 4 \* c->slices/256 + (4 + 4) * c->slices/' "$encoder"
+
 # Use the verified release string when FFmpeg's version script looks for a Git revision.
 export revision=$FFMPEG_RELEASE
 bash "$bundle/tools/ffmpeg/configure.sh" "$FFMPEG_COMMIT"
@@ -119,6 +130,8 @@ cp -- "$stage/$notices" "$bundle/$notices"
 
 {
     printf 'FFmpeg source: %s\nSHA-256: %s\n\n' "$source_url" "$FFMPEG_SHA256"
+    printf 'Local change on 2026-12-20 in tools/ffmpeg/build.sh\n'
+    printf 'Reserve alignment padding for each Ut Video slice in libavcodec/utvideoenc.c.\n\n'
     printf 'Rebuild from this directory on Ubuntu 24.04 with the tools below:\n'
     printf '  bash tools/ffmpeg/build.sh src-tauri/binaries source.tar.gz\n\n'
     printf 'Executable SHA-256\n'

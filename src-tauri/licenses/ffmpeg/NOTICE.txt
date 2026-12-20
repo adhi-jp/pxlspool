@@ -1,9 +1,14 @@
 FFmpeg for pxlspool (Windows x64)
 
 pxlspool uses a separate ffmpeg.exe for lossless recording and audio
-finalization. It is built from unmodified FFmpeg 9.1 sources under the GNU
+finalization. It is built from FFmpeg 9.1 sources under the GNU
 Lesser General Public License version 3 or later. See COPYING.LGPLv3 and
 COPYING.GPLv3 in this directory. FFmpeg is provided without warranty.
+
+On 2026-12-20 pxlspool modified the packet allocation in
+libavcodec/utvideoenc.c to account for alignment padding in each slice.
+The included tools/ffmpeg/build.sh applies this change to the original
+source archive when rebuilding.
 
 Upstream source revision:
 https://github.com/FFmpeg/FFmpeg/commit/c287508b845ffd0a8d1c9a7de4a7b5aeaba9f4d9

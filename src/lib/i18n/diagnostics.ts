@@ -8,6 +8,7 @@ const exactMessages = new Map([
   ["DISPLAY is not set. Start the app in an X11 session", "DISPLAY が設定されていません。X11 セッションでアプリを起動してください。"],
   ["The selected X11 monitor is unavailable. Select a monitor again", "選択した X11 モニターを利用できません。モニターを選び直してください。"],
   ["The selected X11 window is unavailable. Refresh the window list and select again", "選択した X11 ウィンドウを利用できません。一覧を更新して選び直してください。"],
+  ["Resize the two-pixel window before recording lossless video", "1×2 または 2×1 ピクセルのウィンドウは、サイズを変更してからロスレスで録画してください。"],
   ["Not recording", "録画中ではありません。"],
   ["Cannot start recording because the app is closing", "アプリの終了処理中のため、録画を開始できません。"],
   ["Select a recording target before using the hotkey", "ホットキーを使う前に録画対象を選択してください。"],

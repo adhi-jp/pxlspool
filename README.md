@@ -490,7 +490,8 @@ $r.saved_path
   tray comes back to the taskbar, minimized and without taking focus, and stays there until you open it.
   For H.264/HEVC the estimate adds the audio target (192 kbps by default) to the video
   bitrate when audio is on. For lossless it uses about 0.46 bytes/pixel/frame
-  (about 75 seconds at 1080p60 as a rule of thumb).
+  (about 75 seconds at 1080p60 as a rule of thumb). On Linux the estimate
+  adds 0.125 bytes/pixel/frame for sizes that need an opaque alpha channel.
   The lossless estimate is a rough figure that depends on the screen content. After seeing the warning,
   you can review `--max-duration`. A recording started with the record button in the app or the hotkey
   shows no warning.
@@ -585,7 +586,10 @@ If Edge is not in its standard location, set `EDGE_PATH` to the path of its exec
   `x11grab` including `window_id`, the seekable `fd` output protocol,
   and the encoder for your chosen format. H.264 and HEVC use the software
   encoders `libx264` and `libx265` respectively. Lossless uses `utvideo`
-  with the `gbrp` pixel format.
+  with `gbrp` and median prediction. If the pixel count is not divisible
+  by four, it uses `gbrap` with opaque alpha to avoid truncated frames in
+  system FFmpeg. This preserves the exact width, height and RGB values.
+  Resize a 1×2 or 2×1 window before recording it in lossless mode.
 - "Record system audio" is on by default. It requires FFmpeg with PulseAudio
   input and an AAC (MP4) or FLAC (MKV) encoder. pxlspool requests only the
   Linux playback monitor `@DEFAULT_MONITOR@`. If your PulseAudio-compatible

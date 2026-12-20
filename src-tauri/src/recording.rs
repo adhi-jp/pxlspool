@@ -1875,6 +1875,11 @@ const LOSSLESS_AUDIO_BYTES_PER_SECOND: u128 = 192_000;
 const LOSSLESS_BYTES_PER_PIXEL_PERCENT: u128 = 46;
 const SIZE_WARNING_BYTES: u128 = 4 * 1024 * 1024 * 1024;
 
+// See the Ut Video packet alignment workaround in recording/linux.rs.
+fn lossless_opaque_plane(width: u32, height: u32) -> bool {
+    cfg!(target_os = "linux") && !(u64::from(width) * u64::from(height)).is_multiple_of(4)
+}
+
 fn size_warning(
     settings: &AppSettings,
     target_dimensions: impl FnOnce() -> Option<(u32, u32)>,
@@ -1913,12 +1918,12 @@ fn estimated_size_bytes(
         }
         Codec::Lossless => {
             let (width, height) = dimensions?;
-            let video = u128::from(width)
-                * u128::from(height)
-                * u128::from(settings.fps)
-                * secs
-                * LOSSLESS_BYTES_PER_PIXEL_PERCENT
-                / 100;
+            let pixels = u128::from(width) * u128::from(height) * u128::from(settings.fps) * secs;
+            let mut video = pixels * LOSSLESS_BYTES_PER_PIXEL_PERCENT / 100;
+            if lossless_opaque_plane(width, height) {
+                // With median prediction the constant plane costs about one bit per pixel.
+                video += pixels / 8;
+            }
             let audio = if settings.with_audio {
                 LOSSLESS_AUDIO_BYTES_PER_SECOND * secs
             } else {
@@ -3510,6 +3515,19 @@ pub(crate) mod tests {
         assert!(!exceeds_size_warning(below));
         assert!(exceeds_size_warning(above));
         assert_eq!(estimated_size_bytes(&settings, None, 3600), None);
+    }
+
+    #[test]
+    fn lossless_size_warning_counts_the_opaque_plane_only_when_encoded() {
+        let settings = recording_settings(Codec::Lossless, false);
+        for (width, height) in [(641, 360), (642, 362), (641, 361)] {
+            let pixels = u128::from(width) * u128::from(height) * 60;
+            let extra = if cfg!(target_os = "linux") && height == 361 { pixels / 8 } else { 0 };
+            assert_eq!(
+                estimated_size_bytes(&settings, Some((width, height)), 1),
+                Some(pixels * 46 / 100 + extra)
+            );
+        }
     }
 
     #[test]

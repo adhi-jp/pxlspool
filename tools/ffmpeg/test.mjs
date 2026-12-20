@@ -100,6 +100,31 @@ function checkVideo(path, withAudio) {
   }
 }
 
+// Incompressible slices can each need up to 31 padding bits. A truncated
+// packet can still be muxed successfully, so check the decoded pixels.
+function checkSlicePadding(path, w, h) {
+  const size = w + "x" + h;
+  const input = Buffer.alloc(w * h * 3);
+  let state = 771;
+  for (let i = 0; i < input.length; i++) {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    input[i] = state >>> 24;
+  }
+  ffmpeg("Ut Video encode " + size, [
+    "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+    "-video_size", size, "-i", "pipe:0", "-pix_fmt", "gbrp", "-c:v", "utvideo",
+    "-pred:v", "median", "-threads:v", "4", "-filter_threads", "4", "-y", path,
+  ], input);
+  const { stdout } = ffmpeg("Ut Video decode " + size, [
+    "-hide_banner", "-nostdin", "-loglevel", "error", "-xerror", "-i", path,
+    "-map", "0:v:0", "-c:v", "rawvideo", "-threads:v", "1", "-pix_fmt", "rgb24",
+    "-f", "rawvideo", "pipe:1",
+  ]);
+  assert.ok(stdout.equals(input), size + " RGB bytes differ from the fixture");
+}
+
 const directory = mkdtempSync(join(tmpdir(), "pxlspool 📼 "));
 try {
   const videoPath = join(directory, "fixture.mkv.video.tmp.mkv");
@@ -125,6 +150,8 @@ try {
     "-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1",
   ]).stdout;
   assert.ok(audio.equals(pcm), "Decoded PCM bytes differ from the fixture");
+  checkSlicePadding(videoPath, 641, 361);
+  checkSlicePadding(videoPath, 642, 362);
 } finally {
   rmSync(directory, { recursive: true, force: true });
 }
