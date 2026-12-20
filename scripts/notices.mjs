@@ -109,10 +109,7 @@ for (const id of [...ids].sort()) {
   const dir = dirname(pkg.manifest_path);
   const extra = [];
   if (id === "dlopen2 v0.8.2") extra.push(read(join(extras, "dlopen2.txt")));
-  if (id === "alloc-stdlib v0.2.4") extra.push(read(join(extras, "alloc-stdlib.txt")));
-  if (/^unic-(char-property|char-range|common|ucd-ident|ucd-version) v0\.9\.0$/.test(id)) {
-    extra.push(read(join(extras, "MIT.txt")));
-  }
+  if (id === "alloc-stdlib v0.3.0") extra.push(read(join(extras, "alloc-stdlib.txt")));
   if (id === "webview2-com v0.38.2" || id === sdk) extra.push(read(join(extras, "webview2-rs.txt")));
   if (id === sdk) {
     const loader = readFileSync(join(dir, "x64/WebView2LoaderStatic.lib"));

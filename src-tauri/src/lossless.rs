@@ -1085,10 +1085,10 @@ fn ffmpeg_path() -> Result<PathBuf, String> {
         }
     }
 
-    // Only debug builds (development and tests) use the ffmpeg in the dev machine repository.
-    // A release build that kept this path could launch another executable placed at that path on
+    // Cargo also puts optimized test executables outside the app directory.
+    // A shipped build that kept this path could launch another executable placed at that path on
     // the machines it ships to (standard users can also create folders directly under C:\).
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, test))]
     {
         let development = PathBuf::from(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1098,7 +1098,7 @@ fn ffmpeg_path() -> Result<PathBuf, String> {
             return Ok(development);
         }
     }
-    let place = if cfg!(debug_assertions) {
+    let place = if cfg!(any(debug_assertions, test)) {
         "the same folder as the app or src-tauri/binaries/"
     } else {
         "the same folder as the app"
