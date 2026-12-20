@@ -38,7 +38,7 @@ use windows_capture::encoder::{
     VideoSettingsSubType,
 };
 #[cfg(windows)]
-use windows_capture::frame::{Frame, FrameBuffer};
+use windows_capture::frame::{Frame, FrameBuffer, Readback};
 #[cfg(windows)]
 use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
 #[cfg(windows)]
@@ -170,23 +170,15 @@ fn even_encoder_size((width, height): (u32, u32)) -> Result<(u32, u32), String> 
     Ok(size)
 }
 
-// Read the frame back to the CPU. With a region, crop only that part on the GPU
-// before reading it back. buffer_crop does not check that the end lies inside the frame, so
-// first confirm with readback_size that the region fits, then call it.
 #[cfg(windows)]
 pub(crate) fn read_back<'a>(
+    readback: &'a mut Readback,
     frame: &'a mut Frame<'_>,
     region: Option<CaptureRegion>,
+    size: (u32, u32),
 ) -> Result<FrameBuffer<'a>, windows_capture::frame::Error> {
-    match region {
-        None => frame.buffer(),
-        Some(region) => frame.buffer_crop(
-            region.x,
-            region.y,
-            region.x + region.width,
-            region.y + region.height,
-        ),
-    }
+    let (x, y) = region.map_or((0, 0), |region| (region.x, region.y));
+    readback.read(frame, x, y, size.0, size.1)
 }
 
 // Pack the mapped BGRA rows straight into the owned buffer, with no intermediate copy to strip the
@@ -225,8 +217,11 @@ pub(crate) fn pack_bgra_rows(
     if output.len() != target_bytes {
         output.resize(target_bytes, 0);
     }
-    if width < target_width || height < target_height {
-        output.fill(0);
+    // Only clear exposed margins. The copied rectangle overwrites the rest.
+    if height < target_height {
+        let missing = (target_height - height) as usize * target_row_bytes;
+        let start = if bottom_up { 0 } else { target_bytes - missing };
+        output[start..start + missing].fill(0);
     }
     let copy_rows = height.min(target_height) as usize;
     let copy_bytes = source_row_bytes.min(target_row_bytes);
@@ -236,6 +231,9 @@ pub(crate) fn pack_bgra_rows(
         let target_start = target_y * target_row_bytes;
         output[target_start..target_start + copy_bytes]
             .copy_from_slice(&pixels[source_start..source_start + copy_bytes]);
+        if copy_bytes < target_row_bytes {
+            output[target_start + copy_bytes..target_start + target_row_bytes].fill(0);
+        }
     }
     Ok(())
 }
@@ -519,6 +517,39 @@ enum EncoderSlot {
 }
 
 #[cfg(windows)]
+#[derive(Default)]
+struct VideoBuffers {
+    current: Arc<Vec<u8>>,
+    previous: Vec<Arc<Vec<u8>>>,
+}
+
+#[cfg(windows)]
+impl VideoBuffers {
+    // Allow a burst of encoder requests without growing by a whole BGRA image
+    // every frame if the consumer stalls. Allocate lazily, including at 4K.
+    const MAX_PREVIOUS: usize = 8;
+
+    fn has_spare(&self) -> bool {
+        self.previous.len() < Self::MAX_PREVIOUS
+            || self.previous.iter().any(|frame| Arc::strong_count(frame) == 1)
+    }
+
+    fn writable(&mut self) -> &mut Vec<u8> {
+        // Only the handler creates new references. The consumer releases its
+        // reference after copying the sample into a WinRT buffer.
+        if Arc::get_mut(&mut self.current).is_none() {
+            if let Some(spare) = self.previous.iter_mut().find(|frame| Arc::strong_count(frame) == 1) {
+                std::mem::swap(spare, &mut self.current);
+            } else {
+                debug_assert!(self.previous.len() < Self::MAX_PREVIOUS);
+                self.previous.push(std::mem::take(&mut self.current));
+            }
+        }
+        Arc::get_mut(&mut self.current).expect("exclusive frame for packing")
+    }
+}
+
+#[cfg(windows)]
 struct RecordingHandler {
     encoder: EncoderSlot,
     encoder_size: Option<(u32, u32)>,
@@ -530,7 +561,8 @@ struct RecordingHandler {
     codec: Codec,
     fps: u32,
     bitrate: u32,
-    send_buffer: Vec<u8>,
+    readback: Readback,
+    send_buffer: VideoBuffers,
     pipeline_error: Option<String>,
     // Failure to capture system audio. Missing audio is filled with silence, and video writing continues.
     audio_error: Option<String>,
@@ -575,7 +607,7 @@ impl RecordingHandler {
             .timestamp(slot)
             .ok_or_else(|| "The video timestamp is out of range".to_string())?;
         encoder
-            .send_frame_buffer(&self.send_buffer, timestamp)
+            .send_shared_frame_buffer(self.send_buffer.current.clone(), timestamp)
             .map_err(|error| format!("Failed to encode the frame: {error}"))?;
         timeline.record_submission(slot, Instant::now());
         Ok(())
@@ -593,6 +625,10 @@ impl RecordingHandler {
         if let Err(error) = encoder.check_transcode() {
             self.encoder_failed = true;
             self.record_pipeline_error(format!("Failed to encode the video: {error}"));
+            return;
+        }
+        // Leave the pending buffer writable when all other images are in flight.
+        if !self.send_buffer.has_spare() {
             return;
         }
         // Read the wall clock before checking for a concurrent stop.
@@ -622,11 +658,10 @@ impl RecordingHandler {
 
     fn start_encoder(
         &mut self,
-        source_size: (u32, u32),
+        (width, height): (u32, u32),
         first_capture_ts: i64,
         first_callback_at: Instant,
     ) -> Result<(), String> {
-        let (width, height) = even_encoder_size(source_size)?;
         let sub_type = match self.codec {
             Codec::H264 => VideoSettingsSubType::H264,
             Codec::Hevc => VideoSettingsSubType::HEVC,
@@ -658,17 +693,11 @@ impl RecordingHandler {
         Ok(())
     }
 
-    fn queue_frame(&mut self, frame: &mut Frame, callback_at: Instant) -> Result<(), String> {
-        // Validate the region even if this frame has no eligible slot left.
-        let source_size = readback_size(self.region, frame.width(), frame.height())?;
-        let timestamp = frame
-            .timestamp()
-            .map_err(|error| format!("Could not get the frame capture time: {error}"))?
-            .Duration;
-        if let Some(timeline) = &self.timeline {
-            let Some(plan) = timeline.plan_frame(timestamp, self.end_boundary.get().copied()) else {
-                return Ok(());
-            };
+    fn advance_frame(&mut self, plan: FramePlan) -> Result<(), String> {
+        // When saturated, keep replacing the pending image at its latest
+        // capture slot. Never block audio (which shares the callback lock)
+        // or lose the final change if the screen goes still.
+        if self.send_buffer.has_spare() {
             if let Some(slot) = plan.submit {
                 self.submit_buffer(slot)?;
             }
@@ -677,25 +706,47 @@ impl RecordingHandler {
             }) {
                 self.submit_buffer(slot)?;
             }
-            let timeline = self.timeline.as_mut().expect("an active encoder has a timeline");
-            timeline.pending = Some(plan.slot);
-        } else {
-            self.start_encoder(source_size, timestamp, callback_at)?;
         }
+        let timeline = self.timeline.as_mut().expect("an active encoder has a timeline");
+        timeline.pending = Some(plan.slot);
+        Ok(())
+    }
+
+    fn queue_frame(&mut self, frame: &mut Frame, callback_at: Instant) -> Result<(), String> {
+        // Validate the region even if this frame has no eligible slot left.
+        let source_size = readback_size(self.region, frame.width(), frame.height())?;
+        let timestamp = frame
+            .timestamp()
+            .map_err(|error| format!("Could not get the frame capture time: {error}"))?
+            .Duration;
+        let target_size = if let Some(timeline) = &mut self.timeline {
+            let Some(plan) = timeline.plan_frame(timestamp, self.end_boundary.get().copied()) else {
+                return Ok(());
+            };
+            self.advance_frame(plan)?;
+            self.encoder_size.ok_or("The encoder dimensions are not set")?
+        } else {
+            even_encoder_size(source_size)?
+        };
 
         // The frame pool can reuse the texture after this callback returns.
-        // Keep an owned CPU copy for send_frame_buffer so asynchronous encoding cannot tear the image.
-        let Some(target_size) = self.encoder_size else {
-            return Err("The encoder dimensions are not set".to_string());
-        };
-        let mut frame_buffer = read_back(frame, self.region)
+        // Keep an owned CPU copy so asynchronous encoding cannot tear the image.
+        // Never transfer pixels that would be cropped after a window grows.
+        let size = (source_size.0.min(target_size.0), source_size.1.min(target_size.1));
+        let mut frame_buffer = read_back(&mut self.readback, frame, self.region, size)
             .map_err(|error| format!("Could not read the frame back to the CPU: {error}"))?;
         let row_pitch = frame_buffer.row_pitch() as usize;
         // The BGRA bytes of this VideoEncoder are bottom-up. Margins left after a dimension change are black.
         pack_bgra_rows(
-            frame_buffer.as_raw_buffer(), row_pitch, source_size,
-            target_size, true, &mut self.send_buffer,
-        )
+            frame_buffer.as_raw_buffer(), row_pitch, size,
+            target_size, true, self.send_buffer.writable(),
+        )?;
+        drop(frame_buffer);
+        // Include first-time staging allocation and readback in startup.
+        if self.timeline.is_none() {
+            self.start_encoder(target_size, timestamp, callback_at)?;
+        }
+        Ok(())
     }
 }
 
@@ -735,7 +786,8 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
             codec: ctx.flags.codec,
             fps: ctx.flags.fps,
             bitrate: ctx.flags.bitrate,
-            send_buffer: Vec::new(),
+            readback: Readback::default(),
+            send_buffer: VideoBuffers::default(),
             pipeline_error: None,
             audio_error: None,
             encoder_failed: false,
@@ -4229,7 +4281,8 @@ pub(crate) mod tests {
             codec: Codec::H264,
             fps: 60,
             bitrate: 0,
-            send_buffer: Vec::new(),
+            readback: Readback::default(),
+            send_buffer: VideoBuffers::default(),
             pipeline_error: None,
             audio_error: None,
             encoder_failed: false,
@@ -4237,6 +4290,66 @@ pub(crate) mod tests {
             end_boundary,
             timeline: None,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn queued_video_is_immutable_and_only_released_storage_is_recycled() {
+        let mut buffers = VideoBuffers::default();
+        let mut consumer = Vec::new();
+        for i in 0..VideoBuffers::MAX_PREVIOUS {
+            assert!(buffers.has_spare());
+            buffers.writable().resize(4, i as u8);
+            consumer.push(buffers.current.clone());
+            buffers.writable();
+        }
+        assert!(!buffers.has_spare());
+        for i in 0..100 {
+            *buffers.writable() = vec![i; 4];
+        }
+        for (i, frame) in consumer.iter().enumerate() {
+            assert_eq!(frame.as_slice(), [i as u8; 4]);
+        }
+        let repeat = consumer[2].clone();
+        let released = consumer.remove(2).as_ptr();
+        assert!(!buffers.has_spare());
+        drop(repeat);
+        assert!(buffers.has_spare());
+        let pending = buffers.current.clone();
+        assert_eq!(pending.as_slice(), [99; 4]);
+        assert_eq!(buffers.writable().as_ptr(), released);
+        assert!(!buffers.has_spare());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saturated_encoder_keeps_the_latest_change_for_stop() {
+        let mut handler = idle_handler(Arc::new(OnceLock::new()));
+        let base = Instant::now();
+        let mut timeline = timeline_from(base, 0);
+        let mut consumer = Vec::new();
+        for slot in 0..VideoBuffers::MAX_PREVIOUS {
+            handler.send_buffer.writable().push(slot as u8);
+            consumer.push(handler.send_buffer.current.clone());
+            handler.send_buffer.writable();
+            timeline.record_submission(slot as u128, base);
+        }
+        timeline.pending = Some(VideoBuffers::MAX_PREVIOUS as u128);
+        handler.timeline = Some(timeline);
+        // The idle handler has no encoder. A submission here would fail.
+        for slot in (VideoBuffers::MAX_PREVIOUS as u128 + 1)..=59 {
+            let timestamp = timeline.timestamp(slot).unwrap();
+            let plan = handler.timeline.unwrap().plan_frame(timestamp, None).unwrap();
+            handler.advance_frame(plan).unwrap();
+            let frame = handler.send_buffer.writable();
+            frame.clear();
+            frame.push(slot as u8);
+        }
+        let state = running(handler.timeline.unwrap());
+        assert_eq!(state.final_slots(base + Duration::from_secs(1)), [Some(59), None]);
+        assert_eq!(handler.send_buffer.current.as_slice(), [59]);
+        drop(consumer);
+        assert!(handler.send_buffer.has_spare());
     }
 
     #[cfg(windows)]
@@ -4263,7 +4376,7 @@ pub(crate) mod tests {
             let boundary = Arc::new(OnceLock::new());
             let mut handler = idle_handler(boundary.clone());
             handler.encoder = EncoderSlot::Active(encoder);
-            handler.send_buffer = vec![0; 320 * 240 * 4];
+            handler.send_buffer.writable().resize(320 * 240 * 4, 0);
             let start = Instant::now();
             handler.first_frame.set(start).unwrap();
             handler.timeline = Some(timeline_from(start, 0));
@@ -4288,7 +4401,7 @@ pub(crate) mod tests {
                 0,
                 "duplicated without progress"
             );
-            handler.send_buffer.fill(255);
+            handler.send_buffer.writable().fill(255);
             let motion = handler.timeline.unwrap().wall_slot(Instant::now());
             handler.submit_buffer(motion).unwrap();
             while handler.timeline.unwrap().last_submitted.unwrap().0 == motion {

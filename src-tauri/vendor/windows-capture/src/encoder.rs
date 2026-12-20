@@ -259,8 +259,9 @@ unsafe impl Sync for VideoEncoderError {}
 pub enum VideoEncoderSource {
     /// A Direct3D surface sample.
     DirectX(SendDirectX<IDirect3DSurface>),
+    // pxlspool patch: share immutable BGRA bytes with the capture handler until WinRT copies them.
     /// A raw BGRA sample buffer.
-    Buffer(Vec<u8>),
+    Buffer(Arc<Vec<u8>>),
 }
 
 /// Audio sources used by [`VideoEncoder`]. The encoder takes ownership of the bytes.
@@ -1352,6 +1353,13 @@ impl VideoEncoder {
     /// Windows expects BGRA and bottom-to-top layout for this path.
     #[inline]
     pub fn send_frame_buffer(&mut self, buffer: &[u8], timestamp: i64) -> Result<(), VideoEncoderError> {
+        // pxlspool patch: preserve the slice API for other callers.
+        self.send_shared_frame_buffer(Arc::new(buffer.to_vec()), timestamp)
+    }
+
+    // pxlspool patch: avoid cloning the entire frame on the capture thread.
+    /// Same layout and clock as send_frame_buffer. The caller may retain a reference for repeats.
+    pub fn send_shared_frame_buffer(&mut self, buffer: Arc<Vec<u8>>, timestamp: i64) -> Result<(), VideoEncoderError> {
         self.check_transcode()?;
         if self.is_video_disabled {
             return Err(VideoEncoderError::VideoDisabled);
@@ -1366,7 +1374,8 @@ impl VideoEncoder {
             }
         };
 
-        self.frame_sender.send(Some((VideoEncoderSource::Buffer(buffer.to_vec()), timestamp)))?;
+        // pxlspool patch: transfer this reference to the sample request.
+        self.frame_sender.send(Some((VideoEncoderSource::Buffer(buffer), timestamp)))?;
 
         Ok(())
     }

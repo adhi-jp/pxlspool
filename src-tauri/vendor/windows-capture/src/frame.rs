@@ -59,6 +59,56 @@ pub struct DirtyRegion {
     pub height: i32,
 }
 
+// pxlspool patch: one reusable staging allocation per capture handler.
+/// A CPU readback texture, recreated on device, geometry or format changes.
+#[derive(Default)]
+pub struct Readback {
+    staging: Option<(ID3D11Device, StagingTexture)>,
+}
+
+impl Readback {
+    /// Copy the requested rectangle before the frame pool can recycle its surface.
+    /// The returned map borrows both the frame and the cache until Unmap on drop.
+    pub fn read<'a>(
+        &'a mut self,
+        frame: &'a mut Frame<'_>,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<FrameBuffer<'a>, Error> {
+        if width == 0 || height == 0
+            || x.checked_add(width).is_none_or(|end| end > frame.width())
+            || y.checked_add(height).is_none_or(|end| end > frame.height())
+        {
+            return Err(Error::InvalidSize);
+        }
+        let format = frame.desc.Format;
+        if self.staging.as_ref().is_none_or(|(device, texture)| {
+            let desc = texture.desc();
+            device != frame.d3d_device || desc.Width != width || desc.Height != height || desc.Format != format
+        }) {
+            let texture = StagingTexture::new(frame.d3d_device, width, height, format)?;
+            self.staging = Some((frame.d3d_device.clone(), texture));
+        }
+        let (_, staging) = self.staging.as_mut().expect("readback texture initialized");
+        // As in DXGI duplication, unmap even if a previous guard was forgotten.
+        crate::d3d11::unmap_staging_texture(frame.context, staging);
+        // SAFETY: both textures belong to the same device and have matching formats.
+        // The checked source rectangle exactly covers the unmapped staging texture.
+        unsafe {
+            if (width, height) == (frame.width(), frame.height()) {
+                frame.context.CopyResource(staging.texture(), &frame.frame_texture);
+            } else {
+                let area = D3D11_BOX { left: x, top: y, front: 0, right: x + width, bottom: y + height, back: 1 };
+                frame.context.CopySubresourceRegion(staging.texture(), 0, 0, 0, 0, &frame.frame_texture, 0, Some(&area));
+            }
+        }
+        let mapped = MappedStagingTexture::map_borrowed(frame.context, staging)?;
+        Ok(FrameBuffer::from_mapped(mapped, width, height, frame.color_format))
+    }
+}
+
 /// Represents a frame captured from a graphics capture item.
 ///
 /// # Example

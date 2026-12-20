@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::audio::FirstFrameSignal;
 use crate::recording::{pack_bgra_rows, read_back, readback_size, CaptureRegion, OutputClaim};
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
-use windows_capture::frame::Frame;
+use windows_capture::frame::{Frame, Readback};
 use windows_capture::graphics_capture_api::InternalCaptureControl;
 
 const FFMPEG_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -73,14 +73,15 @@ impl FrameMailbox {
         self.dimensions = dimensions;
     }
 
-    fn select(&self, slot: u128, last: bool) -> &CapturedFrame {
-        let mut frame = &self.frames[0];
+    fn select(&mut self, slot: u128, last: bool) -> &mut CapturedFrame {
+        let [newest, history @ ..] = &mut self.frames;
+        let mut frame = newest;
         if last {
             // Keep a change just before stop even if its capture slot is past the end.
             return frame;
         }
-        // If the writer fell behind all three images, use the oldest one left.
-        for older in &self.frames[1..] {
+        // If the writer fell behind the available images, use the oldest one left.
+        for older in history {
             if frame.slot <= slot || older.sequence == 0 {
                 break;
             }
@@ -91,10 +92,12 @@ impl FrameMailbox {
 }
 
 impl CapturedFrame {
-    fn copy_to(&self, sequence: &mut u64, destination: &mut Vec<u8>) {
+    // A single writer advances monotonically, so it can never revisit an older
+    // sequence. Repeats use the writer's pixels. The vacated slot holds its old
+    // allocation until publish recycles it, even if the pipe blocks meanwhile.
+    fn take_for_writer(&mut self, sequence: &mut u64, destination: &mut Vec<u8>) {
         if self.sequence != *sequence {
-            destination.clear();
-            destination.extend_from_slice(&self.pixels);
+            std::mem::swap(destination, &mut self.pixels);
             *sequence = self.sequence;
         }
     }
@@ -113,6 +116,7 @@ pub struct LosslessHandler {
     first_capture_ts: Option<i64>,
     // Dimensions of the first frame (the whole frame before cropping, even with a region).
     geometry: Option<(u32, u32)>,
+    readback: Readback,
     staging: Vec<u8>,
 }
 
@@ -456,6 +460,7 @@ impl GraphicsCaptureApiHandler for LosslessHandler {
             fps: ctx.flags.fps,
             first_capture_ts: None,
             geometry: None,
+            readback: Readback::default(),
             staging: Vec::new(),
         })
     }
@@ -502,7 +507,9 @@ impl GraphicsCaptureApiHandler for LosslessHandler {
                 return Ok(());
             }
         };
-        let mut frame_buffer = match read_back(frame, self.region) {
+        let mut frame_buffer = match read_back(
+            &mut self.readback, frame, self.region, (output_width, output_height),
+        ) {
             Ok(buffer) => buffer,
             Err(error) => {
                 self.shared
@@ -928,7 +935,7 @@ fn run_writer(
         shared
             .mailbox()
             .select(u128::from(frame_index), last)
-            .copy_to(&mut sequence, &mut frame);
+            .take_for_writer(&mut sequence, &mut frame);
         if let Err(error) = stdin.write_all(&frame) {
             write_error = Some(format!(
                 "Could not send rawvideo to ffmpeg: {error}"
@@ -1340,6 +1347,7 @@ mod tests {
             fps: 30,
             first_capture_ts: None,
             geometry: None,
+            readback: Readback::default(),
             staging: Vec::new(),
         }
     }
@@ -1403,21 +1411,46 @@ mod tests {
     }
 
     #[test]
-    fn static_screen_reuses_the_writer_copy_until_the_image_is_replaced() {
+    fn writer_owns_selected_pixels_across_eviction_and_recycles_its_old_buffer() {
+        let mut mailbox = FrameMailbox::default();
+        let mut staging = vec![1];
+        let published = staging.as_ptr();
+        mailbox.publish(0, (1, 1), &mut staging);
+        let mut sequence = 0;
+        let mut frame = vec![0];
+        let spare = frame.as_ptr();
+        mailbox.select(0, false).take_for_writer(&mut sequence, &mut frame);
+        assert_eq!(frame.as_ptr(), published);
+        // Simulate a blocked write while three more captures arrive.
+        for slot in 1..=3 {
+            staging.push(slot as u8);
+            mailbox.publish(slot, (1, 1), &mut staging);
+        }
+        assert_eq!(staging.as_ptr(), spare);
+        staging[0] = 99;
+        assert_eq!(frame, [1]);
+        mailbox.select(1, false).take_for_writer(&mut sequence, &mut frame);
+        assert_eq!(frame, [1]);
+        mailbox.select(2, true).take_for_writer(&mut sequence, &mut frame);
+        assert_eq!(frame, [3]);
+    }
+
+    #[test]
+    fn static_screen_reuses_the_writer_buffer_until_the_image_is_replaced() {
         let mut mailbox = FrameMailbox::default();
         mailbox.publish(0, (1, 1), &mut vec![1]);
         let mut sequence = 0;
         let mut frame = Vec::new();
-        mailbox.select(0, false).copy_to(&mut sequence, &mut frame);
+        mailbox.select(0, false).take_for_writer(&mut sequence, &mut frame);
         assert_eq!(frame, [1]);
         // Mark the writer's buffer so an unnecessary copy is visible.
         frame[0] = 99;
         for slot in [1, 60, 60_000] {
-            mailbox.select(slot, false).copy_to(&mut sequence, &mut frame);
+            mailbox.select(slot, false).take_for_writer(&mut sequence, &mut frame);
             assert_eq!(frame, [99]);
         }
         mailbox.publish(0, (1, 1), &mut vec![2]);
-        mailbox.select(60_001, false).copy_to(&mut sequence, &mut frame);
+        mailbox.select(60_001, false).take_for_writer(&mut sequence, &mut frame);
         assert_eq!(frame, [2]);
     }
 
