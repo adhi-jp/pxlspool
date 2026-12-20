@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -50,10 +50,9 @@ pub struct PcmWavFile {
 }
 
 struct PcmWavState {
-    file: File,
+    file: Option<BufWriter<File>>,
     data_bytes: u32,
     error: Option<String>,
-    finalized: bool,
 }
 
 impl PcmWavFile {
@@ -69,10 +68,11 @@ impl PcmWavFile {
         }
 
         let state = Arc::new(Mutex::new(PcmWavState {
-            file,
+            // Combine small loopback packets into at most 100 ms of PCM.
+            // Write the placeholder header before buffering to catch setup failures.
+            file: Some(BufWriter::with_capacity(PUSH_CHUNK_BYTES, file)),
             data_bytes: 0,
             error: None,
-            finalized: false,
         }));
         let sink_state = state.clone();
         let sink: AudioSink = Arc::new(move |buffer| {
@@ -81,16 +81,17 @@ impl PcmWavFile {
                     Ok(state) => state,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                if state.finalized {
+                let PcmWavState { file, data_bytes, error } = &mut *state;
+                let Some(file) = file else {
                     return AudioSinkResult::Done;
-                }
-                if state.error.is_some() {
+                };
+                if error.is_some() {
                     return AudioSinkResult::Failed;
                 }
 
                 let byte_count = match u32::try_from(buffer.len())
                     .ok()
-                    .and_then(|length| state.data_bytes.checked_add(length))
+                    .and_then(|length| data_bytes.checked_add(length))
                     .filter(|byte_count| byte_count.checked_add(36).is_some())
                 {
                     Some(byte_count) => byte_count,
@@ -100,9 +101,9 @@ impl PcmWavFile {
                         return report_wav_sink_error(&error_sink, error);
                     }
                 };
-                match state.file.write_all(buffer) {
+                match file.write_all(buffer) {
                     Ok(()) => {
-                        state.data_bytes = byte_count;
+                        *data_bytes = byte_count;
                         None
                     }
                     Err(write_error) => {
@@ -128,21 +129,24 @@ impl PcmWavFile {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if state.finalized {
+        let Some(mut writer) = state.file.take() else {
             return state.error.clone().map_or(Ok(()), Err);
+        };
+        // A full drive can reject the last batch. Detach the writer before
+        // seeking so Drop cannot retry a buffered write over the header.
+        if let Err(error) = writer.flush() {
+            state.error.get_or_insert_with(|| format!("Could not flush PCM audio to the WAV file: {error}"));
         }
-
-        let data_bytes = state.data_bytes;
+        let written = state.data_bytes.saturating_sub(writer.buffer().len() as u32);
+        let data_bytes = written - written % BLOCK_ALIGN as u32;
+        let (mut file, _) = writer.into_parts();
         let patch_result = (|| -> Result<(), std::io::Error> {
-            state.file.seek(SeekFrom::Start(4))?;
-            state
-                .file
-                .write_all(&data_bytes.saturating_add(36).to_le_bytes())?;
-            state.file.seek(SeekFrom::Start(40))?;
-            state.file.write_all(&data_bytes.to_le_bytes())?;
-            state.file.flush()
+            file.seek(SeekFrom::Start(4))?;
+            file.write_all(&data_bytes.saturating_add(36).to_le_bytes())?;
+            file.seek(SeekFrom::Start(40))?;
+            file.write_all(&data_bytes.to_le_bytes())?;
+            file.flush()
         })();
-        state.finalized = true;
 
         let patch_error = patch_result
             .err()

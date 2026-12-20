@@ -1606,6 +1606,30 @@ mod tests {
     }
 
     #[test]
+    fn wav_batches_loopback_packets_and_flushes_the_tail_before_patching_sizes() {
+        use crate::audio::{AudioSinkResult, PcmWavFile};
+
+        let directory = TestDirectory::new();
+        let path = directory.0.join("test.wav");
+        let (wav, sink) = PcmWavFile::create(&path, Arc::new(|error| panic!("{error}"))).unwrap();
+        let mut expected = Vec::new();
+        for i in 0..23 {
+            let packet = [i; 1920]; // 10 ms of 48 kHz stereo PCM
+            assert!(sink(&packet) == AudioSinkResult::Sent);
+            expected.extend_from_slice(&packet);
+            if i == 8 {
+                assert_eq!(fs::metadata(&path).unwrap().len(), 44);
+            }
+        }
+        wav.finalize().unwrap();
+        assert!(sink(&[0; 4]) == AudioSinkResult::Done);
+        let bytes = fs::read(path).unwrap();
+        assert_eq!(bytes[4..8], ((expected.len() + 36) as u32).to_le_bytes());
+        assert_eq!(bytes[40..44], (expected.len() as u32).to_le_bytes());
+        assert_eq!(&bytes[44..], expected);
+    }
+
+    #[test]
     fn audio_error_keeps_the_original_wav_when_only_a_prefix_can_be_muxed() {
         use crate::audio::{AudioSinkResult, PcmWavFile};
 
