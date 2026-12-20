@@ -59,6 +59,31 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux::{stop_session, ActiveCapture};
 
+// Keep FFmpeg's automatic choice on smaller machines.
+pub(crate) fn ffmpeg_threads(codec: Codec, width: u32, height: u32) -> &'static [&'static str] {
+    let cpus = std::thread::available_parallelism().map_or(0, usize::from);
+    thread_options(codec, u64::from(width) * u64::from(height), cpus)
+}
+
+fn thread_options(codec: Codec, pixels: u64, cpus: usize) -> &'static [&'static str] {
+    if cpus <= 8 {
+        return &[];
+    }
+    match codec {
+        // Each Ut Video worker retains full-resolution frames. The planar
+        // RGB conversion runs alongside encoding and has its own workers.
+        // Linux uses a single slice for correctness. At 4K a fifth worker
+        // keeps more headroom for high-entropy X11 captures.
+        #[cfg(target_os = "linux")]
+        Codec::Lossless if pixels >= 3840 * 2160 => &["-threads:v", "5", "-filter_threads", "4"],
+        Codec::Lossless => &["-threads:v", "4", "-filter_threads", "4"],
+        // At 1080p and below, extra scaler workers compete with the software
+        // encoder. At 4K they help it keep up with capture.
+        Codec::H264 | Codec::Hevc if pixels <= 1920 * 1080 => &["-filter_threads", "4"],
+        _ => &[],
+    }
+}
+
 #[derive(Serialize)]
 pub struct MonitorInfo {
     pub(crate) index: usize,
@@ -3493,6 +3518,24 @@ pub(crate) mod tests {
             with_audio,
             ..AppSettings::default()
         }
+    }
+
+    #[test]
+    fn ffmpeg_limits_frame_storage_and_preserves_large_frame_scaling_parallelism() {
+        let hd = 1920 * 1080;
+        for codec in [Codec::Lossless, Codec::H264, Codec::Hevc] {
+            assert!(thread_options(codec, hd, 8).is_empty());
+            assert!(thread_options(codec, hd * 4, 0).is_empty());
+        }
+        for codec in [Codec::H264, Codec::Hevc] {
+            assert_eq!(thread_options(codec, hd, 16), ["-filter_threads", "4"]);
+            assert!(thread_options(codec, hd * 4, 16).is_empty());
+        }
+        assert_eq!(thread_options(Codec::Lossless, hd, 16),
+            ["-threads:v", "4", "-filter_threads", "4"]);
+        let workers = if cfg!(target_os = "linux") { "5" } else { "4" };
+        assert_eq!(thread_options(Codec::Lossless, hd * 4, 16),
+            ["-threads:v", workers, "-filter_threads", "4"]);
     }
 
     #[test]

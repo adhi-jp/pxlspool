@@ -133,7 +133,7 @@ try {
   ffmpeg("Ut Video encode", [
     "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgra",
     "-video_size", width + "x" + height, "-framerate", String(fps),
-    "-i", "pipe:", "-pix_fmt", "gbrp", "-c:v", "utvideo", "-y", videoPath,
+    "-i", "pipe:0", "-pix_fmt", "gbrp", "-c:v", "utvideo", "-pred:v", "median", "-y", videoPath,
   ], bgra);
   checkVideo(videoPath, false);
 

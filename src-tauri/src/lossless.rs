@@ -199,7 +199,9 @@ impl FfmpegChild {
                                 Ok(buffer) => buffer,
                                 Err(poisoned) => poisoned.into_inner(),
                             };
-                            buffer.extend_from_slice(&chunk[..byte_count]);
+                            // Drain the pipe even after the diagnostic excerpt is full.
+                            let remaining = (4 * STDERR_LIMIT).saturating_sub(buffer.len());
+                            buffer.extend_from_slice(&chunk[..byte_count.min(remaining)]);
                         }
                     }
                 }
@@ -1063,7 +1065,10 @@ fn spawn_video_encoder(
         .arg(format!("{width}x{height}"))
         .arg("-framerate")
         .arg(fps.to_string())
-        .args(["-i", "pipe:", "-pix_fmt", "gbrp", "-c:v", "utvideo", "-y"])
+        .args(["-i", "pipe:0"])
+        .args(["-pix_fmt", "gbrp", "-c:v", "utvideo", "-pred:v", "median"])
+        .args(crate::recording::ffmpeg_threads(crate::settings::Codec::Lossless, width, height))
+        .arg("-y")
         .arg(output)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

@@ -163,6 +163,7 @@ fn ffmpeg_command(source: &Source, settings: &AppSettings) -> Command {
                 .arg(format!("{}k", settings.audio_bitrate() / 1000));
         }
     }
+    command.args(super::ffmpeg_threads(settings.codec, source.width, source.height));
     match settings.codec {
         Codec::Lossless => {
             // System FFmpeg can allocate only one byte per pixel per plane
@@ -220,7 +221,9 @@ fn ffmpeg_command(source: &Source, settings: &AppSettings) -> Command {
         }
     }
     // FFmpeg's fd protocol preserves seekability for MP4 trailer updates.
-    command.args(["-flush_packets", "1", "fd:"]);
+    // MP4 and Matroska flush their headers, so startup can still verify the file.
+    // Let AVIO combine small packets (especially static video and AAC) until full or closed.
+    command.args(["-flush_packets", "0", "fd:"]);
     command
 }
 
@@ -616,6 +619,7 @@ mod tests {
                 ["-af", "aresample=async=1:first_pts=0"],
                 ["-c:a", audio],
                 ["-progress", "pipe:2"],
+                ["-flush_packets", "0"],
                 if codec == Codec::Lossless {
                     ["-pix_fmt", "gbrp"]
                 } else {
