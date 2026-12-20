@@ -934,7 +934,7 @@ enum ActiveCapture {
     },
     Lossless {
         control: CaptureControl<LosslessHandler, String>,
-        tail: LosslessTail,
+        tail: Box<LosslessTail>,
     },
 }
 
@@ -1773,6 +1773,7 @@ where
                 return Err(format!("Could not start recording: {error}"));
             }
         };
+        let sink = tail.audio_sink(sink);
         match AudioCapture::start(sink, error_sink, first_frame, shared.end_boundary()) {
             Ok(audio) => (Some(audio), Some(wav)),
             Err(error) => {
@@ -1786,7 +1787,7 @@ where
 
     *session_slot = Some(ActiveSession {
         input_log: None,
-        capture: ActiveCapture::Lossless { control, tail },
+        capture: ActiveCapture::Lossless { control, tail: Box::new(tail) },
         audio,
         wav,
         output_path,
@@ -2541,7 +2542,7 @@ fn stop_session(session: ActiveSession) -> Result<String, String> {
             callback_finalizer,
         } => stop_lossy_session(control, keep_alive, audio, callback_finalizer, output_path),
         ActiveCapture::Lossless { control, tail } => {
-            stop_lossless_session(control, audio, wav, tail)
+            stop_lossless_session(control, audio, wav, *tail)
         }
     };
     finish_recording(video, input_log)
@@ -2737,7 +2738,7 @@ fn stop_lossless_session(
     }
     if !pipeline_errors.is_empty() {
         pipeline_errors.extend(audio_errors);
-        // The first frame can fail before FFmpeg creates the video. Muxing has not started.
+        // The first frame can fail before FFmpeg creates the video.
         return Err(format!(
             "Recording failed: {} / Check for temporary files: {}",
             pipeline_errors.join(" / "),

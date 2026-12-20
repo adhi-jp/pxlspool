@@ -82,8 +82,10 @@ The display may still turn off, and manual sleep and closing the lid still work.
 On Linux, check your desktop's sleep settings before a long recording.
 
 Audio is 48 kHz stereo, recorded as AAC in MP4 and as FLAC (lossless) in MKV.
-On Windows, combining audio and video for a lossless recording happens after
-stopping, so "Processing…" may take a few seconds or more.
+On Windows, lossless recording normally writes both tracks into the MKV as
+it records. It also keeps a temporary WAV for recovery. If the live audio
+pipe falls behind, "Processing…" can take longer while the app combines
+the saved video with the WAV.
 
 Settings changes are saved immediately, except for the video bitrate and the
 save folder, which are saved with "Apply" or Enter. The Linux edition keeps its own settings in
@@ -472,8 +474,9 @@ $r.saved_path
   If the app could not check the temporary audio file after an audio error,
   `Check for a WAV file: <path>` indicates where to look for recoverable audio.
   If the WAV header declares less audio than the file contains, the video
-  may include only that portion. The app keeps the original WAV and reports
-  its path. Keep it for recovery even if the video plays with sound.
+  may include only that portion. If the video already has a longer audio
+  track, the app keeps that track. In either case it keeps the original WAV
+  and reports its path. Keep it for recovery even if the video plays with sound.
   If capture fails before muxing, `Check for temporary files` lists possible
   recovery paths. A failure on the first frame can leave no video file.
   Even on `ok:false`, check whether a file exists at this path.
@@ -657,12 +660,12 @@ partial or empty file. An unfinished MP4 may be unplayable.
 - **Lossless recordings are huge**: in one measured example, a 1080p60 recording of about 2 min 9 s
   was about 7.4GB (about 57MB/s). The size depends strongly on the screen content and can in theory
   approach the uncompressed size (about 370MB/s at 1080p60; Ut Video stores 3 bytes per pixel).
-  Mind the free disk space. The mux after a stop with audio needs free space about the size
-  of the video file once more. If the mux fails, the video is still placed at the output path, and
-  the audio is left as WAV.
-  The encoding itself was measured with about 2.4x real-time headroom at 1080p60.
-  Resolutions and refresh rates well beyond that are untested. If encoding
-  cannot keep up (high resolution or frame rate), the video stays saved and
+  Allow space for the video and, with audio on, the temporary WAV. If the
+  app needs to rebuild the audio track from that WAV, it also needs room
+  for a second copy of the video.
+  If recovery fails, the app tries to save the video at the output path and
+  leaves the WAV alongside it. The video may already contain part of the audio.
+  If encoding cannot keep up (high resolution or frame rate), the video stays saved and
   the problem is reported as an error at stop (see "When ok:false still leaves a file" above).
 - **Long lossless recordings with audio** use a temporary 48 kHz, 16-bit stereo
   PCM WAV. Its 4 GiB limit is reached after about 6 hours and 13 minutes. Video continues, but
@@ -683,7 +686,7 @@ partial or empty file. An unfinished MP4 may be unplayable.
   pxlspool launches without the hotkey (the record button still works).
 - **Closing the window and signing out**: closing the window while recording
   finalizes the recording, then the app exits. The window disappears immediately, and for a lossless
-  recording with audio the mux may continue in the background for a while. If finalization
+  recording with audio a recovery mux may continue in the background. If finalization
   fails, a message box reports it. A Windows sign-out, restart, or
   shutdown also finalizes the recording, but a long finalization (lossless with audio)
   may not finish before Windows ends the process.

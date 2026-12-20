@@ -50,6 +50,10 @@ export function checkDiagnostics(assert) {
   const temporaryFailure = fromRust(recording, "Recording failed: {} / Temporary files kept: {paths}", errorDetail, temporary);
   const possibleTemps = fromRust(recording, "Recording failed: {} / Check for temporary files: {}", errorDetail, temporary);
   const partialAudio = fromRust(lossless, "Only part of the WAV audio was muxed");
+  const flush = fromRust(audio, "Could not flush PCM audio to the WAV file: {error}", errorDetail);
+  const finalize = fromRust(recording, "Failed to finalize the PCM audio file: {error}", flush);
+  const keptAudio = fromRust(lossless, "The WAV length was inconsistent, so the live audio was kept");
+  const recovered = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", `${finalize} / ${keptAudio}`, video, wavNote);
   const saved = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", lag(lagTail), video, wavNote);
   const ffmpegDetail = `${errorDetail}\n[flac] unsupported / additional information`;
   const losslessFailure = fromRust(lossless, "The audio FLAC mux failed ({}): {}", "exit code: 1", ffmpegDetail);
@@ -100,6 +104,8 @@ export function checkDiagnostics(assert) {
     [temporaryFailure, `録画に失敗しました: ${errorDetail} / 一時ファイルの保存先: ${temporary}`],
     [possibleTemps, `録画に失敗しました: ${errorDetail} / 一時ファイルの有無を確認してください: ${temporary}`],
     [partialAudio, "WAV の音声は一部だけが動画に保存されました。"],
+    [fromRust(lossless, "Could not finalize the audio WAV"), "音声の WAV ファイルを確定できませんでした。"],
+    [recovered, `録画に失敗しました: PCM 音声ファイルを確定できませんでした: 残りの PCM 音声を WAV ファイルに書き込めませんでした: ${errorDetail} / WAV の長さが一致しなかったため、動画に記録済みの音声を残しました。 / 動画の保存先: ${video} / 音声の WAV ファイル: ${wav}`],
     [uncSaved, `録画に失敗しました: ${errorDetail} / 動画の保存先: ${unc} / 音声の WAV ファイル: ${unc}.audio.tmp.wav`],
     [checkWav, `録画に失敗しました: ${errorDetail} / 動画の保存先: ${video} / WAV ファイルの有無を確認してください: ${wav}`],
     [losslessFailure, `FLAC 音声の多重化に失敗しました (exit code: 1): ${ffmpegDetail}`],

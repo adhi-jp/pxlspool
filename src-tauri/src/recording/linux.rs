@@ -156,7 +156,7 @@ fn ffmpeg_command(source: &Source, settings: &AppSettings) -> Command {
         // Fill initial silence and gaps in the playback clock at the sample rate.
         command.args(["-map", "1:a:0", "-af", "aresample=async=1:first_pts=0"]);
         if settings.codec == Codec::Lossless {
-            command.args(["-c:a", "flac"]);
+            command.args(["-c:a", "flac", "-frame_size:a", "4608"]);
         } else {
             command
                 .args(["-c:a", "aac", "-b:a"])

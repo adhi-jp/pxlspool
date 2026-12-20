@@ -141,7 +141,7 @@ try {
   ffmpeg("FLAC mux", [
     "-hide_banner", "-loglevel", "error", "-f", "matroska", "-i", videoPath,
     "-f", "wav", "-i", audioPath, "-map", "0:v", "-map", "1:a",
-    "-c:v", "copy", "-c:a", "flac", "-y", muxedPath,
+    "-c:v", "copy", "-c:a", "flac", "-frame_size:a", "4608", "-y", muxedPath,
   ]);
   checkVideo(muxedPath, true);
 

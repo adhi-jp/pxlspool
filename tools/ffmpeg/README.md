@@ -3,7 +3,10 @@
 [versions.env](versions.env) pins the upstream commit and the SHA-256 of its
 source archive. [configure.sh](configure.sh) selects native FFmpeg codecs
 under LGPL v3 or later and limits I/O to files and pipes. The recorder
-writes BGRA frames to Ut Video in Matroska and adds FLAC from a stereo WAV.
+writes BGRA frames to Ut Video in Matroska. A second inherited pipe carries
+48 kHz stereo PCM with a streaming WAV header for live FLAC encoding. If the
+pipe cannot keep up, the recorder replaces that track from a temporary WAV
+after capture.
 The test suite also needs RGB and PCM output, frame timestamps and MP4
 decoding for H.264 and HEVC. Windows handles MP4 encoding.
 
@@ -47,7 +50,8 @@ The first command checks the manifest against the recipe, licenses, executable,
 notices and source ZIP. The second tests the recording and finalization
 commands with synthetic pixels and samples. It compares RGB bytes, frame
 timestamps and decoded PCM, including the RGB round trip for incompressible
-frames with partial 32-bit words.
+frames with partial 32-bit words. Windows Rust tests also exercise the two
+simultaneous input pipes and the recovery path.
 
 [Build and release Windows and Linux](../../.github/workflows/release.yml) builds and
 tests the sidecar in the same run as the installers. It checks both payloads
