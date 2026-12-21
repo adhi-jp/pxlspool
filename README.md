@@ -221,7 +221,8 @@ pxlspool-cli --help
   ```
   - **Choosing a window by name**: `--window-title <TEXT>` matches any title that
     contains the text. `--window-title-exact <TEXT>` matches the whole title.
-    Both ignore case. `--process <NAME>` matches the executable name exactly,
+    Both ignore case. Empty title and process filters are usage errors (exit code 2).
+    `--process <NAME>` matches the executable name exactly,
     ignoring case, and `.exe` can be omitted. You can combine either title filter
     with `--process` to select a window that matches both. Using both title filters
     together or combining any of these filters with `--monitor` or `--window` is a

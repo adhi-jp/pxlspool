@@ -30,7 +30,7 @@ export function checkDiagnostics(assert) {
   );
   const warning = fromRust(
     recording,
-    "The recording is expected to exceed 4 GB (about {gigabytes:.1} GB at the limit of {max_duration_secs} seconds). Review --max-duration",
+    "The recording is expected to exceed 4 GiB (about {gibibytes:.1} GiB at the limit of {max_duration_secs} seconds). Review --max-duration",
     "5.2", "3600",
   );
   const lagTail = fromRust(lossless, ", and the last {:.1} seconds were not saved", "1.1");
@@ -98,7 +98,7 @@ export function checkDiagnostics(assert) {
     [failedSave, `設定を保存できませんでした: ${errorDetail}`],
     [fromRust(hotkey, "A hotkey must include Ctrl, Alt, Shift, or Win (F13 to F24 can be used alone)"), "Ctrl、Alt、Shift、Win のいずれかが必要です（F13～F24 は単独で使用できます）"],
     [hotkeyRecovery, "ホットキーの登録を解除できませんでした: Ctrl+Alt+R / ホットキーを登録できませんでした: Ctrl+Shift+F9 / 現在ホットキーは登録されていません。"],
-    [warning, "録画ファイルが 4 GB を超える見込みです（上限の 3600 秒で約 5.2 GB）。--max-duration を見直してください。"],
+    [warning, "録画ファイルが 4 GiB を超える見込みです（上限の 3600 秒で約 5.2 GiB）。--max-duration を見直してください。"],
     [lag(""), "ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。映像と音声がずれている可能性があります。"],
     [saved, `録画に失敗しました: ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。末尾の 1.1 秒は保存されませんでした。映像と音声がずれている可能性があります。 / 動画の保存先: ${video} / 音声の WAV ファイル: ${wav}`],
     [temporaryFailure, `録画に失敗しました: ${errorDetail} / 一時ファイルの保存先: ${temporary}`],

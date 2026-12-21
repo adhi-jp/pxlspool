@@ -190,6 +190,14 @@
 
   function endDrag(event: PointerEvent) {
     if (drag?.pointerId !== event.pointerId) return;
+    // The last movement may arrive only with the release. Capture loss
+    // and cancellation do not carry a reliable endpoint.
+    if (event.type === "pointerup") {
+      const point = pointOf(event);
+      if (point.x !== drag.start.x || point.y !== drag.start.y || selection !== drag.origin) {
+        handlePointerMove(event);
+      }
+    }
     announceSelection();
     drag = null;
   }

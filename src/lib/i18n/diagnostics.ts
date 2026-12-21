@@ -147,9 +147,9 @@ function localizeMessage(message: string, unwrap = true): string {
     if (wrapper !== undefined) return `${wrapper}: ${localizeMessage(message.slice(boundary + 2), false)}`;
   }
 
-  const size = /^The recording is expected to exceed 4 GB \(about (\d+\.\d) GB at the limit of (\d+) seconds\)\. Review --max-duration$/.exec(message);
+  const size = /^The recording is expected to exceed 4 GiB \(about (\d+\.\d) GiB at the limit of (\d+) seconds\)\. Review --max-duration$/.exec(message);
   if (size) {
-    return `録画ファイルが 4 GB を超える見込みです（上限の ${size[2]} 秒で約 ${size[1]} GB）。--max-duration を見直してください。`;
+    return `録画ファイルが 4 GiB を超える見込みです（上限の ${size[2]} 秒で約 ${size[1]} GiB）。--max-duration を見直してください。`;
   }
 
   const lag = /^Lossless encoding could not keep up with the recording \((\d+\.\d) seconds behind at stop(?:, and the last (\d+\.\d) seconds were not saved)?\)\. Video and audio may be out of sync$/.exec(message);

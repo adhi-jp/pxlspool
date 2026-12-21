@@ -249,12 +249,13 @@ await test("a single persistent status announcer exists outside the main view an
 });
 
 await test("announcer says recording without the elapsed time and the timer is not a live region", async () => {
-  const realNow = Date.now;
+  let now = 0;
+  Object.defineProperty(performance, "now", { configurable: true, value: () => now });
   try {
     await click(find(".record-button"));
     assert(announced() === "Recording", `Wrong announcement while recording: ${announced()}`);
     const node = announcer();
-    Date.now = () => realNow() + 3000;
+    now = 3000;
     const elapsed = [...timers.values()].filter((t) => t.delay === 250);
     assert(elapsed.length > 0, "Elapsed timer not installed");
     for (let i = 0; i < 3; i++) {
@@ -265,7 +266,7 @@ await test("announcer says recording without the elapsed time and the timer is n
     assert(announcer() === node && announced() === "Recording", `Timer changed the announcement: ${announced()}`);
     assert(!find(".recording").hasAttribute("aria-live"), "Elapsed timer is still a live region");
   } finally {
-    Date.now = realNow;
+    delete performance.now;
   }
 });
 
@@ -410,6 +411,18 @@ await test("Linux shows no tray option", async () => {
   await click(gear());
   assert(find(".checkbox") && !trayCheckbox(), "Tray option shown on Linux");
 }, { setup: () => { mock.platform = "Linux x86_64"; } });
+
+await test("a refused input log change cannot leak into the next save if reload fails", async () => {
+  await click(gear());
+  mock.handlers.set("update_settings", () => Promise.reject("Save failed"));
+  mock.handlers.set("get_settings", () => Promise.reject("Reload failed"));
+  const checkbox = find(".input-log input");
+  await click(checkbox);
+  assert(!checkbox.checked && find('[role="alert"]').textContent.includes("Reload failed"), "Rollback failed");
+  mock.handlers.delete("update_settings");
+  await changeSelect("#fps", "30");
+  assert(mock.settings.fps === 30 && !mock.settings.with_input_log, "A refused change was persisted");
+}, { setup: () => { mock.settings.with_input_log = false; } });
 
 await test("ordinary settings save preserves control focus", async () => {
   await click(gear());
@@ -627,6 +640,9 @@ await test("a retained recording failure cannot replace a later selection error 
   await poll();
   assert(find(".settings-page"), "Old recording error closed settings");
 
+  mock.status = { ...idle, error: startError, failure_serial: 1 };
+  await poll();
+  assert(find('[role="alert"]')?.textContent === startError, "A new failure with the same text was ignored");
   mock.status = { ...idle, error: "New failure" };
   await poll();
   assert(find('[role="alert"]')?.textContent === "New failure", "New recording error was lost");
@@ -734,6 +750,18 @@ await test("CLI overrides appear only during the recording", async () => {
   } };
   await poll();
   assert(summary() === "HEVC · 7100 kbps · 30fps · Audio off · Cursor off · Input log", summary());
+  mock.status = { ...mock.status, elapsed_ms: 75123, settings: {
+    ...mock.status.settings, with_audio: true, audio_bitrate_kbps: 96,
+  } };
+  await poll();
+  assert(summary().includes("Audio on (96 kbps)"), summary());
+  assert(find(".elapsed").textContent === "01:15", "Did not pick up an ongoing CLI recording");
+  mock.status = { ...mock.status, elapsed_ms: 1200, settings: {
+    ...mock.status.settings, codec: "lossless", video_bitrate_kbps: null, audio_bitrate_kbps: null,
+  } };
+  await poll();
+  assert(!summary().includes("kbps"), summary());
+  assert(find(".elapsed").textContent === "00:01", "Timer carried over between recordings");
   mock.status = { ...idle };
   await poll();
   assert(summary() === original, "Overrides leaked into the next recording");
@@ -1147,7 +1175,7 @@ await test("a focused target fits and recording controls stay visible while cont
     const start = visibleBox(find(".record-button"), area, "Start recording button");
     assert(!overlap(target, start), "Start button covers the focused target picker");
     await click(find(".record-button"));
-    mock.status = { ...idle, recording: true, warning: "The recording is expected to exceed 4 GB (about 5.2 GB at the limit of 3600 seconds). Review --max-duration" };
+    mock.status = { ...idle, recording: true, warning: "The recording is expected to exceed 4 GiB (about 5.2 GiB at the limit of 3600 seconds). Review --max-duration" };
     await poll();
     const assertRecordingVisible = () => {
       const stop = visibleBox(find(".record-button"), area, "Stop recording button");
@@ -1215,11 +1243,11 @@ for (const ratio of [1, 1.5]) {
 await test("localized diagnostics match Rust messages and preserve file details", () => checkDiagnostics(assert));
 
 await test("Japanese recording status preserves the warning values, save path and announcement", async () => {
-  const warning = "The recording is expected to exceed 4 GB (about 5.2 GB at the limit of 3600 seconds). Review --max-duration";
+  const warning = "The recording is expected to exceed 4 GiB (about 5.2 GiB at the limit of 3600 seconds). Review --max-duration";
   mock.status = { ...idle, recording: true, warning };
   await poll();
   const visible = find(".warning").textContent;
-  assert(["録画", "5.2 GB", "3600 秒", "--max-duration"].every((word) => visible.includes(word)), "Size warning lost information");
+  assert(["録画", "5.2 GiB", "3600 秒", "--max-duration"].every((word) => visible.includes(word)), "Size warning lost information");
   assert(announced() === `録画中 ${visible}`, "Localized warning not announced");
   const path = "C:\\Videos\\Already recording.mp4";
   mock.status = { ...idle, saved_path: path, stopped_by_time_limit: true };
@@ -1444,10 +1472,10 @@ await overlayTest("region pointer edits announce at drag end rather than on each
   pointer(surface(), "pointermove", 300, 240);
   await settle();
   assert(status.textContent === before, "Further pointer movement announced an intermediate selection");
-  pointer(surface(), "pointerup", 300, 240);
+  pointer(surface(), "pointerup", 310, 250);
   await settle();
-  assert(status.textContent.includes("X 100, Y 100") && status.textContent.includes("Width 200, height 140 physical pixels"), "Drag completion did not announce the selection");
-  assert(same(await confirmed(), { x: 100, y: 100, width: 200, height: 140 }), "Drag-end feedback changed the confirmed geometry");
+  assert(status.textContent.includes("X 100, Y 100") && status.textContent.includes("Width 210, height 150 physical pixels"), "Drag completion did not announce the selection");
+  assert(same(await confirmed(), { x: 100, y: 100, width: 210, height: 150 }), "Release position was ignored");
 });
 
 await overlayTest("region Enter on the confirm button is left to its click", async () => {

@@ -61,9 +61,11 @@
 
   type RecordingTargets = Pick<AppSettings,
     "codec" | "fps" | "with_audio" | "with_cursor" | "with_input_log"
-  > & { video_bitrate_kbps: number | null };
+  > & { video_bitrate_kbps: number | null; audio_bitrate_kbps: number | null };
 
   type RecordingStatus = {
+    elapsed_ms: number;
+    failure_serial: number;
     settings: RecordingTargets | null;
     recording: boolean;
     saved_path: string | null;
@@ -247,7 +249,9 @@
       messages.codecLabels[current.codec],
       quality,
       `${current.fps}fps`,
-      current.with_audio ? messages.audioOn : messages.audioOff,
+      sessionSettings?.audio_bitrate_kbps != null
+        ? `${messages.audioOn} (${sessionSettings.audio_bitrate_kbps} kbps)`
+        : current.with_audio ? messages.audioOn : messages.audioOff,
       ...(!current.with_cursor ? [messages.cursorOff] : []),
       ...(current.with_input_log ? [messages.inputLogSummary] : []),
     ].join(" · ");
@@ -260,6 +264,7 @@
   const supportsBaseSelect = CSS.supports("appearance", "base-select");
 
   let recordingStartedAt = 0;
+  let disposed = false;
   let elapsedTimer: ReturnType<typeof setInterval> | undefined;
   let statusTimer: ReturnType<typeof setInterval> | undefined;
   let polling = false;
@@ -267,12 +272,16 @@
   // The backend retains recording failures across polls. The visible alert can
   // already belong to a newer action, such as a failed region selection.
   let lastStatusError: string | null = null;
+  let lastFailureSerial = 0;
   let commandError: string | null = null;
 
   onMount(() => {
     startStatusPolling();
     void initialize();
-    return stopTimers;
+    return () => {
+      disposed = true;
+      stopTimers();
+    };
   });
 
   $effect(() => {
@@ -454,7 +463,7 @@
       await invoke("start_recording", { target });
       lastStatusError = commandError = null;
       recording = true;
-      startElapsedTimer();
+      syncElapsedTimer(0);
     } catch (error) {
       commandError = formatError(error);
       errorMessage = commandError;
@@ -571,10 +580,7 @@
     key: K,
     value: AppSettings[K],
   ) {
-    const previousLanguage =
-      key === "language" ? settings.language ?? "system" : undefined;
-    replaceSettings({ ...settings, [key]: value });
-    await persistSettings(previousLanguage);
+    await persistSettings({ ...settings, [key]: value }, key === "language");
   }
 
   async function changeQuality(quality: Preset | "custom") {
@@ -586,8 +592,7 @@
       next.preset = quality;
       delete next.video_bitrate_kbps;
     }
-    replaceSettings(next);
-    await persistSettings();
+    await persistSettings(next);
   }
 
   function editBitrate(value: string) {
@@ -615,11 +620,12 @@
   }
 
   async function applySaveDir() {
-    replaceSettings({ ...settings, save_dir: saveDirDraft });
-    await persistSettings();
+    await persistSettings({ ...settings, save_dir: saveDirDraft });
   }
 
-  async function persistSettings(previousLanguage?: LanguagePreference) {
+  async function persistSettings(next: AppSettings, changingLanguage = false) {
+    const previous = settings;
+    replaceSettings(next);
     const returnFocus = document.activeElement instanceof HTMLElement
       ? document.activeElement
       : undefined;
@@ -631,16 +637,14 @@
     } catch (error) {
       const saveError = formatError(error);
       settingsError = saveError;
-      if (previousLanguage !== undefined) {
-        // Roll back the language even if reading the saved settings also fails.
-        replaceSettings({ ...settings, language: previousLanguage });
-      }
+      // Do not carry a refused change into a later save if reload also fails.
+      replaceSettings(previous, !changingLanguage);
       try {
         const savedSettings = await invoke<AppSettings>("get_settings");
-        if (previousLanguage === undefined) {
+        if (!changingLanguage) {
           replaceSettings(savedSettings, true);
         } else {
-          replaceSettings({ ...savedSettings, language: previousLanguage });
+          replaceSettings({ ...savedSettings, language: previous.language });
         }
       } catch (reloadError) {
         settingsError = { saveError, reloadError: formatError(reloadError) };
@@ -669,12 +673,12 @@
     await restoreFocus(() => revealButton, returnFocus);
   }
 
-  function startElapsedTimer() {
-    stopElapsedTimer();
-    recordingStartedAt = Date.now();
-    elapsedSeconds = 0;
-    elapsedTimer = setInterval(() => {
-      elapsedSeconds = Math.floor((Date.now() - recordingStartedAt) / 1000);
+  function syncElapsedTimer(elapsedMs: number) {
+    if (disposed) return;
+    recordingStartedAt = performance.now() - elapsedMs;
+    elapsedSeconds = Math.floor(elapsedMs / 1000);
+    elapsedTimer ??= setInterval(() => {
+      elapsedSeconds = Math.floor((performance.now() - recordingStartedAt) / 1000);
     }, 250);
   }
 
@@ -720,15 +724,17 @@
 
   function applyRecordingStatus(status: RecordingStatus) {
     sessionSettings = status.recording ? status.settings : null;
-    const newError = status.error !== lastStatusError && status.error !== commandError
+    const repeated = status.error === lastStatusError && status.failure_serial === lastFailureSerial;
+    const newError = !repeated && status.error !== commandError
       ? status.error
       : null;
     lastStatusError = status.error;
+    lastFailureSerial = status.failure_serial;
     commandError = null;
     if (status.recording) {
       if (countdown) cancelCountdown();
+      syncElapsedTimer(status.elapsed_ms);
       if (!recording) {
-        startElapsedTimer();
         errorMessage = "";
       }
       recording = true;

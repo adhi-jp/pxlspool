@@ -528,10 +528,12 @@ impl RepeatState {
         }
         // Only synthetic repeats consume credit, so a stalled consumer cannot queue more copies.
         let (last, submitted_at) = timeline.last_submitted?;
-        if now.saturating_duration_since(submitted_at) < KEEP_ALIVE_AFTER || !take_progress() {
+        // Leave the open slot for a real update, even if stop follows it immediately.
+        let repeat = current.checked_sub(1)?;
+        if repeat <= last || now.saturating_duration_since(submitted_at) < KEEP_ALIVE_AFTER || !take_progress() {
             return None;
         }
-        Some(current.max(last + 1))
+        Some(repeat)
     }
 
     // Flush the pending image first, then pad only if the end is in a later slot.
@@ -891,7 +893,7 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
         capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
         let callback_at = Instant::now();
-        if self.encoder_failed || matches!(&self.encoder, EncoderSlot::Done) {
+        if self.end_boundary.get().is_some() || self.encoder_failed || matches!(&self.encoder, EncoderSlot::Done) {
             capture_control.stop();
             return Ok(());
         }
@@ -1080,6 +1082,8 @@ struct RecordingLifecycle {
     status: RecordingStatus,
     // Incremented at each recording start. Matched so that a time-limit stop does not stop a later recording.
     session_serial: u64,
+    // Identical hotkey failures can recur between two GUI polls.
+    failure_serial: u64,
     // Incremented each time a recording result is retained. Identifies recordings that ended after the app began closing.
     // Shared with RecordingState so it can be read at the start of closing without waiting for the lock.
     completions: Arc<AtomicU64>,
@@ -1104,6 +1108,7 @@ impl RecordingLifecycle {
     }
 
     fn record_start_error(&mut self, error: String) {
+        self.failure_serial += 1;
         // Keep the failure in the status so the main window shows it. The held settings stay: a hotkey
         // without a target can fail while an ended session still waits to be finalized.
         self.status = RecordingStatus {
@@ -1114,6 +1119,9 @@ impl RecordingLifecycle {
 
     fn retain_completion(&mut self, result: &Result<String, String>, cause: StopCause) {
         self.completions.fetch_add(1, Ordering::SeqCst);
+        if result.is_err() {
+            self.failure_serial += 1;
+        }
         self.status = RecordingStatus {
             recording: false,
             settings: self.session_settings.take(),
@@ -1853,8 +1861,18 @@ fn stop_recording_internal(
     result
 }
 
+// The GUI may open in the middle of a CLI recording. Sample the clock and
+// failure count under the status lock and keep both out of the CLI response.
+#[derive(Serialize)]
+pub struct StatusSnapshot {
+    #[serde(flatten)]
+    pub(crate) status: RecordingStatus,
+    elapsed_ms: u64,
+    failure_serial: u64,
+}
+
 #[tauri::command(async)]
-pub fn recording_status(app: AppHandle, state: State<'_, RecordingState>) -> RecordingStatus {
+pub fn recording_status(app: AppHandle, state: State<'_, RecordingState>) -> StatusSnapshot {
     status_snapshot(&app, &state, WindowRestore::Allowed)
 }
 
@@ -1863,7 +1881,7 @@ pub(crate) fn status_snapshot(
     app: &AppHandle,
     state: &RecordingState,
     window_restore: WindowRestore,
-) -> RecordingStatus {
+) -> StatusSnapshot {
     let mut lifecycle = state.lifecycle();
     if lifecycle
         .session
@@ -1872,7 +1890,11 @@ pub(crate) fn status_snapshot(
     {
         let _ = stop_recording_internal(&mut lifecycle, app, StopCause::Manual, window_restore);
     }
-    lifecycle.status.clone()
+    StatusSnapshot {
+        status: lifecycle.status.clone(),
+        elapsed_ms: lifecycle.session.as_ref().map_or(0, |s| s.started_at.elapsed().as_millis() as u64),
+        failure_serial: lifecycle.failure_serial,
+    }
 }
 
 // Returns the saved path and whether that recording stopped at the time limit. The latter is read in
@@ -2054,9 +2076,9 @@ fn size_warning(
     if !exceeds_size_warning(bytes) {
         return None;
     }
-    let gigabytes = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let gibibytes = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     Some(format!(
-        "The recording is expected to exceed 4 GB (about {gigabytes:.1} GB at the limit of {max_duration_secs} seconds). Review --max-duration"
+        "The recording is expected to exceed 4 GiB (about {gibibytes:.1} GiB at the limit of {max_duration_secs} seconds). Review --max-duration"
     ))
 }
 
@@ -2607,14 +2629,16 @@ fn lossy_output_result(
         .chain(audio_stop_error)
         .collect();
 
-    if outcome.never_started {
+    // The asynchronous transcoder can fail after initialization but before
+    // writing the first byte. Release only our own still-empty reservation.
+    if outcome.never_started || !errors.is_empty() {
         if let Some(id) = outcome.mp4_id {
             remove_empty_mp4_claim(output_path, id);
         }
         if errors.is_empty() && audio_errors.is_empty() {
             return Err("Failed to record: Could not receive any frames".to_string());
         }
-    } else if errors.is_empty() {
+    } else {
         let saved_path = output_path.to_string_lossy().into_owned();
         return if audio_errors.is_empty() {
             Ok(saved_path)
@@ -2911,6 +2935,9 @@ pub(crate) mod tests {
         let mut lifecycle = RecordingLifecycle::default();
         let original =
             Err("Recording failed: Failed to mux the audio / Temporary files kept".to_string());
+        lifecycle.record_start_error("Start failed".into());
+        lifecycle.record_start_error("Start failed".into());
+        assert_eq!(lifecycle.failure_serial, 2);
         lifecycle.retain_completion(&original, StopCause::Hotkey);
 
         for _ in 0..3 {
@@ -2920,6 +2947,7 @@ pub(crate) mod tests {
             assert_eq!(snapshot.error.as_ref(), original.as_ref().err());
             assert!(snapshot.saved_by_hotkey);
             assert_eq!(lifecycle.completed_result(), original);
+            assert_eq!(lifecycle.failure_serial, 3);
         }
     }
 
@@ -3185,6 +3213,14 @@ pub(crate) mod tests {
             lossy_output_result(&output, outcome, [None, None], None)
         };
         assert_eq!(fail(reserve()), Err("Recording failed: The region is off screen".into()));
+        let late_failure = HandlerOutcome {
+            mp4_id: reserve(),
+            pipeline_error: None,
+            audio_error: None,
+            finish_error: Some("Failed to finalize the MP4".into()),
+            never_started: false,
+        };
+        assert!(lossy_output_result(&output, late_failure, [None, None], None).is_err());
         let claim = reserve();
         fs::rename(&output, directory.join("original.mp4")).unwrap();
         let replacement = reserve();
@@ -4322,7 +4358,21 @@ pub(crate) mod tests {
         timeline.record_submission(0, due);
         let repeat_at = due + KEEP_ALIVE_AFTER;
         assert_eq!(running(timeline).keep_alive_slot(None, repeat_at, || false), None);
-        assert_eq!(running(timeline).keep_alive_slot(None, repeat_at, || true), Some(16));
+        assert_eq!(running(timeline).keep_alive_slot(None, repeat_at, || true), Some(15));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keep_alive_leaves_room_for_a_change_in_the_final_slot() {
+        let base = Instant::now();
+        let mut timeline = timeline_from(base, 0);
+        timeline.record_submission(0, base);
+        let now = base + Duration::from_millis(500);
+        let repeat = running(timeline).keep_alive_slot(None, now, || true).unwrap();
+        timeline.record_submission(repeat, now);
+        let change = timeline.plan_frame(5_030_000, None).unwrap();
+        timeline.pending = Some(change.slot);
+        assert_eq!(running(timeline).final_slots(now + Duration::from_millis(8)), [Some(30), None]);
     }
 
     #[cfg(windows)]
@@ -4356,7 +4406,7 @@ pub(crate) mod tests {
             running(timeline).keep_alive_slot(None, due - Duration::from_nanos(1), || true),
             None
         );
-        assert_eq!(running(timeline).keep_alive_slot(None, due, || true), Some(15));
+        assert_eq!(running(timeline).keep_alive_slot(None, due, || true), Some(14));
         assert_eq!(running(timeline).keep_alive_slot(Some(due), due, || true), None);
         for stopped in [
             RepeatState { encoder_failed: true, ..running(timeline) },
@@ -4366,15 +4416,15 @@ pub(crate) mod tests {
             assert_eq!(stopped.repeat_before(15, || panic!("encoder stopped")), None);
         }
 
-        // Wait 250 ms again from the new send. Round down to the current wall-clock slot.
+        // Wait 250 ms again from the new send. Repeat only in a completed slot.
         timeline.record_submission(54, base + Duration::from_millis(905));
         let state = running(timeline);
         let at = |ms| base + Duration::from_millis(ms);
         assert_eq!(state.keep_alive_slot(None, at(1_154), || true), None);
-        assert_eq!(state.keep_alive_slot(None, at(1_155), || true), Some(69));
-        // Even if the last slot is ahead of the wall clock, a repeat must advance.
+        assert_eq!(state.keep_alive_slot(None, at(1_155), || true), Some(68));
+        // A delayed wall clock must not spend credit or advance into the future.
         timeline.record_submission(70, at(905));
-        assert_eq!(running(timeline).keep_alive_slot(None, at(1_155), || true), Some(71));
+        assert_eq!(running(timeline).keep_alive_slot(None, at(1_155), || panic!()), None);
     }
 
     #[cfg(windows)]
@@ -4392,8 +4442,8 @@ pub(crate) mod tests {
         }
         // The fractions of a slot add up to one extra slot over the full interval.
         let slot = timeline.last_submitted.unwrap().0;
-        assert_eq!(slot, 150_001);
-        assert_eq!(timeline.timestamp(slot), Some(1_000_000 + 25_000_166_666));
+        assert_eq!(slot, 150_000);
+        assert_eq!(timeline.timestamp(slot), Some(1_000_000 + 25_000_000_000));
     }
 
     #[cfg(windows)]

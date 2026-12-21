@@ -68,6 +68,7 @@ async fn wait_for_client<T>(app: &AppHandle, accept: impl Future<Output = T>) ->
                 &handle.state::<recording::RecordingState>(),
                 recording::WindowRestore::Skipped,
             )
+            .status
             .recording
         })
         .await
@@ -251,9 +252,9 @@ fn handle_request(app: &AppHandle, request: Request) -> Result<Action, String> {
         Request::Status => {
             let state = app.state::<recording::RecordingState>();
             // A CLI status check does not move the window, even if it finalizes an ended recording.
-            let status =
+            let snapshot =
                 recording::status_snapshot(app, &state, recording::WindowRestore::Skipped);
-            serde_json::to_value(status)
+            serde_json::to_value(snapshot.status)
                 .map_err(|error| format!("Could not convert the recording status to JSON: {error}"))
         }
         Request::Quit => return quit(&app.state::<recording::RecordingState>()),
@@ -664,7 +665,7 @@ mod tests {
         assert_eq!(body, json!({ "settings": settings }));
         assert_eq!(response_json(Ok(body)), json!({ "ok": true, "settings": settings }));
 
-        let warning = "The recording is expected to exceed 4 GB";
+        let warning = "The recording is expected to exceed 4 GiB";
         let body = start_body(settings, Some(warning.to_string()));
         assert_eq!(body, json!({ "settings": settings, "warning": warning }));
         assert_eq!(

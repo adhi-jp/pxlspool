@@ -310,12 +310,15 @@ fn run_audio_thread(
     let mut capture_state = Some((event_handle, capture_client));
     let mut wasapi_error_reported = false;
     let t0 = loop {
-        if stop.get().is_some() {
-            let _ = audio_client.stop_stream();
-            return;
-        }
+        // A very short recording may already have ended when we wake.
+        // Still fill the interval from the first frame to the latched end.
+        let ended = stop.get().is_some();
         if let Some(first_frame) = first_frame.get() {
             break *first_frame;
+        }
+        if ended {
+            let _ = audio_client.stop_stream();
+            return;
         }
 
         let capture_error = if let Some((event_handle, capture_client)) = capture_state.as_ref() {
@@ -324,7 +327,7 @@ fn run_audio_thread(
                     if let Some(first_frame) = first_frame.get() {
                         break *first_frame;
                     }
-                    drain_capture_packets(capture_client, &mut queued_audio, &mut scratch)
+                    drain_capture_packets(capture_client, &mut queued_audio, &mut scratch, &stop)
                         .err()
                         .map(|error| format!("Failed to capture system audio: {error}"))
                 }
@@ -342,7 +345,7 @@ fn run_audio_thread(
     };
 
     if let Some((_, capture_client)) = capture_state.as_ref() {
-        if let Err(error) = drain_capture_packets(capture_client, &mut queued_audio, &mut scratch) {
+        if let Err(error) = drain_capture_packets(capture_client, &mut queued_audio, &mut scratch, &stop) {
             report_wasapi_error_once(
                 &error_sink,
                 &mut wasapi_error_reported,
@@ -362,7 +365,7 @@ fn run_audio_thread(
         let capture_error = if let Some((event_handle, capture_client)) = capture_state.as_ref() {
             match event_handle.wait_for_event(100) {
                 Ok(()) | Err(WasapiError::EventTimeout) => {
-                    drain_capture_packets(capture_client, &mut queued_audio, &mut scratch)
+                    drain_capture_packets(capture_client, &mut queued_audio, &mut scratch, &stop)
                         .err()
                         .map(|error| format!("Failed to capture system audio: {error}"))
                 }
@@ -409,16 +412,8 @@ fn run_audio_thread(
     };
 
     if stopped_by_flag {
-        if let Some((_, capture_client)) = capture_state.as_ref() {
-            if let Err(error) = drain_capture_packets(capture_client, &mut queued_audio, &mut scratch) {
-                report_wasapi_error_once(
-                    &error_sink,
-                    &mut wasapi_error_reported,
-                    format!("Failed to capture system audio: {error}"),
-                );
-                queued_audio.clear();
-            }
-        }
+        // Only use PCM accepted before stop. A fresh device drain here
+        // could move a later sound into a gap at the end of an idle capture.
         trim_excess_audio(&mut queued_audio);
         // An event timeout, slow capture teardown or a device failure must
         // not add extra samples to the recording after the video has stopped.
@@ -445,21 +440,31 @@ fn drain_capture_packets(
     capture_client: &wasapi::AudioCaptureClient,
     queued_audio: &mut VecDeque<u8>,
     scratch: &mut Vec<u8>,
+    stop: &OnceLock<Instant>,
 ) -> Result<(), WasapiError> {
-    loop {
+    while stop.get().is_none() {
         match capture_client.get_next_packet_size()? {
             Some(0) | None => return Ok(()),
             Some(packet_frames) => {
                 scratch.resize(packet_frames as usize * BLOCK_ALIGN, 0);
                 let (frames, buffer_info) = capture_client.read_from_device(scratch)?;
-                let byte_len = frames as usize * BLOCK_ALIGN;
-                if buffer_info.flags.silent {
-                    queued_audio.resize(queued_audio.len().saturating_add(byte_len), 0_u8);
-                } else {
-                    queued_audio.extend(scratch[..byte_len].iter().copied());
-                }
+                let bytes = &scratch[..frames as usize * BLOCK_ALIGN];
+                queue_packet(queued_audio, bytes, buffer_info.flags.silent, stop);
             }
         }
+    }
+    Ok(())
+}
+
+fn queue_packet(queue: &mut VecDeque<u8>, bytes: &[u8], silent: bool, stop: &OnceLock<Instant>) {
+    // Stop can also race the device read itself.
+    if stop.get().is_some() {
+        return;
+    }
+    if silent {
+        queue.resize(queue.len().saturating_add(bytes.len()), 0);
+    } else {
+        queue.extend(bytes);
     }
 }
 
@@ -589,6 +594,25 @@ mod tests {
         assert!(push_silence(&sink, &stop, &mut pushed, due, false) == PushResult::Continue);
         assert_eq!((pushed, queue.len()), (9, 12));
         assert_eq!(*bytes.lock().unwrap(), (0..36).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_late_packet_cannot_replace_silence_at_stop() {
+        let stop = OnceLock::new();
+        let mut queue = VecDeque::new();
+        queue_packet(&mut queue, &[1; BLOCK_ALIGN], false, &stop);
+        stop.set(Instant::now()).unwrap();
+        queue_packet(&mut queue, &[2; BLOCK_ALIGN], false, &stop);
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let bytes = output.clone();
+        let sink: AudioSink = Arc::new(move |pcm| {
+            bytes.lock().unwrap().extend_from_slice(pcm);
+            AudioSinkResult::Sent
+        });
+        let mut pushed = 0;
+        push_real_audio(&sink, &stop, &mut queue, &mut pushed, 2, false);
+        push_silence(&sink, &stop, &mut pushed, 2, false);
+        assert_eq!(*output.lock().unwrap(), [1, 1, 1, 1, 0, 0, 0, 0]);
     }
 
     #[test]

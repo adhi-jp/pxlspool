@@ -82,12 +82,7 @@ pub(super) fn launch(
             clock: input_log.as_ref().map(|log| log.clock.clone()),
         },
     )
-        .map_err(|error| {
-            // Linux cannot atomically check an inode and unlink only that inode.
-            // Even an empty failed reservation stays in place so a replacement is always safe.
-            let path = output.path.display();
-            format!("Recording failed: {error} / Output reserved. Check the file and retry with another name: {path}")
-        })?;
+        .map_err(|error| recording_error(&output, error))?;
     if let Some(log) = &mut input_log {
         log.activate(&output.path);
     }
@@ -100,12 +95,20 @@ pub(super) fn launch(
     })
 }
 
+// Even an empty failed reservation stays in place. Identify partial files
+// after startup too, but never suggest a replacement is the recording.
+fn recording_error(output: &OutputClaim, error: String) -> String {
+    if output_ready(output).is_err() {
+        return format!("Recording failed: {error}");
+    }
+    let path = output.path.display();
+    format!("Recording failed: {error} / Output reserved. Check the file and retry with another name: {path}")
+}
+
 pub(super) fn stop_session(session: ActiveSession) -> Result<String, String> {
     drop(session.time_limit);
-    let video = session
-        .capture
-        .finish()
-        .map_err(|error| format!("Recording failed: {error}"));
+    let output = Arc::clone(&session.capture.output);
+    let video = session.capture.finish().map_err(|error| recording_error(&output, error));
     finish_recording(video, session.input_log)
 }
 
@@ -924,7 +927,11 @@ mod tests {
         let capture = fixture
             .run(&format!("{UNTIL_STOP}\nprintf 'trailer error' >&2; exit 2"))
             .unwrap();
-        assert!(capture.finish().unwrap_err().contains("trailer error"));
+        let error = recording_error(&fixture.0, capture.finish().unwrap_err());
+        assert!(error.contains("trailer error"));
+        assert!(error.ends_with(fixture.0.path.to_str().unwrap()));
+        fs::rename(&fixture.0.path, fixture.0.path.with_extension("partial")).unwrap();
+        assert!(!recording_error(&fixture.0, "failed".into()).contains("Output reserved"));
     }
 
     #[test]

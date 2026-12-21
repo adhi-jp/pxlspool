@@ -574,6 +574,8 @@ fn option_value<'a>(
 ) -> Result<&'a str, UsageError> {
     options
         .next()
+        // In particular, an empty substring would match every window.
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| invalid(format!("{option} needs a value")))
 }
 
@@ -1370,6 +1372,9 @@ mod tests {
             &["start", "--max-duration", "5", "--codec"],
             &["start", "--max-duration", "5", "--output"],
             &["start", "--max-duration", "5", "--window-title"],
+            &["start", "--max-duration", "5", "--window-title", ""],
+            &["start", "--max-duration", "5", "--window-title-exact", ""],
+            &["start", "--max-duration", "5", "--process", ""],
             &["start", "--max-duration", "5", "--process"],
             &["start", "--max-duration", "5", "--codec", "h264", "--codec", "hevc"],
             &["start", "--max-duration", "5", "--window-title", "x", "--monitor", "1"],
