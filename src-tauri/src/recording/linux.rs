@@ -75,7 +75,8 @@ pub(super) fn launch(
     if settings.codec == Codec::Lossless && matches!((source.width, source.height), (1, 2) | (2, 1)) {
         return Err("Resize the two-pixel window before recording lossless video".into());
     }
-    let command = ffmpeg_command(&source, settings);
+    let recoverable = settings.codec != Codec::Lossless && supports_recoverable_mp4();
+    let command = ffmpeg_command(&source, settings, recoverable);
     let mut input_log = if settings.with_input_log {
         Some(InputLog::start(Target {
             display: source.display.clone(),
@@ -135,7 +136,30 @@ pub(super) fn stop_session(session: ActiveSession) -> Result<String, String> {
     finish_recording(video, session.input_log)
 }
 
-fn ffmpeg_command(source: &Source, settings: &AppSettings) -> Command {
+// Whether FFmpeg can keep an MP4 readable while it is still writing it (7.1 and later).
+fn supports_recoverable_mp4() -> bool {
+    let child = Command::new("ffmpeg")
+        .args(["-hide_banner", "-h", "muxer=mp4"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else { return false };
+    let Some(mut stdout) = child.stdout.take() else { return false };
+    let (sender, help) = mpsc::channel();
+    thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stdout.read_to_end(&mut text);
+        let _ = sender.send(text);
+    });
+    // Nothing supervises FFmpeg yet, so a hung one must not block the recorder.
+    let help = help.recv_timeout(TIMEOUT);
+    let _ = child.kill();
+    let _ = child.wait();
+    help.is_ok_and(|text| String::from_utf8_lossy(&text).contains("hybrid_fragmented"))
+}
+
+fn ffmpeg_command(source: &Source, settings: &AppSettings, recoverable: bool) -> Command {
     let mut command = Command::new("ffmpeg");
     command
         .args([
@@ -185,7 +209,13 @@ fn ffmpeg_command(source: &Source, settings: &AppSettings) -> Command {
     command.args(["-map", "0:v:0", "-fps_mode", "vfr"]);
     if settings.with_audio {
         // Fill initial silence and gaps in the playback clock at the sample rate.
-        command.args(["-map", "1:a:0", "-af", "aresample=async=1:first_pts=0"]);
+        // AAC needs 1024 samples before the first one. Normally an edit list hides them. A
+        // recoverable MP4 has none, and FFmpeg would move the whole recording by 21 ms instead,
+        // so start the sound 1024 samples later.
+        let first = if recoverable { 1024 } else { 0 };
+        command
+            .args(["-map", "1:a:0", "-af"])
+            .arg(format!("aresample=async=1:first_pts={first}"));
         if settings.codec == Codec::Lossless {
             command.args(["-c:a", "flac", "-frame_size:a", "4608"]);
         } else {
@@ -249,6 +279,12 @@ fn ffmpeg_command(source: &Source, settings: &AppSettings) -> Command {
                 .arg("-b:v")
                 .arg(settings.video_bitrate().to_string())
                 .args(["-f", "mp4"]);
+            if recoverable {
+                // Index every second of the file at once. A normal end still turns it into a
+                // regular MP4. Do not add delay_moov or use_editlist: with FFmpeg 7.1 and 8.0
+                // the first damages the finished file and the second an interrupted one.
+                command.args(["-movflags", "+hybrid_fragmented", "-frag_duration", "1000000"]);
+            }
         }
     }
     // FFmpeg's fd protocol preserves seekability for MP4 trailer updates.
@@ -389,7 +425,7 @@ fn output_ready(claim: &OutputClaim) -> Result<bool, String> {
     Err(invalid_output(claim))
 }
 
-// An MP4 is unreadable without the trailer that FFmpeg writes on SIGTERM.
+// Before FFmpeg 7.1 an MP4 is unreadable without the trailer that FFmpeg writes on SIGTERM.
 // The caller still has to kill and reap the child.
 fn conclude(child: &mut Child, progress: &mut Progress, timeout: Duration) {
     if matches!(child.try_wait(), Ok(None)) {
@@ -405,11 +441,13 @@ fn conclude(child: &mut Child, progress: &mut Progress, timeout: Duration) {
     }
 }
 
-// Whether the MP4 has the index that FFmpeg writes last. Exit codes cannot tell:
-// after SIGTERM the code is the same even if the disk was full.
+// Whether the MP4 has an index and the footage of it. FFmpeg writes the index last, or before
+// the first second of footage if the MP4 is recoverable. Exit codes cannot tell: after SIGTERM
+// the code is the same even if the disk was full.
 fn has_moov(file: &fs::File) -> io::Result<bool> {
     let len = file.metadata()?.len();
     let mut at = 0;
+    let mut indexed = false;
     while len - at >= 8 {
         let mut header = [0; 8];
         file.read_exact_at(&mut header, at)?;
@@ -428,12 +466,13 @@ fn has_moov(file: &fs::File) -> io::Result<bool> {
         if size < smallest || size > len - at {
             return Ok(false);
         }
-        if kind == *b"moov" {
+        if indexed {
             return Ok(true);
         }
+        indexed = kind == *b"moov";
         at += size;
     }
-    Ok(false)
+    Ok(indexed)
 }
 
 // FFmpeg stamps frames with the wall clock, so a suspend, a pause and a clock set
@@ -695,7 +734,7 @@ mod tests {
                 width,
                 height,
             };
-            let command = ffmpeg_command(&source, &settings);
+            let command = ffmpeg_command(&source, &settings, false);
             let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
             let size = format!("{width}x{height}");
             for pair in [
@@ -734,11 +773,11 @@ mod tests {
                 with_audio: true,
                 ..AppSettings::default()
             };
-            let command = ffmpeg_command(&source, &settings);
+            let command = ffmpeg_command(&source, &settings, false);
             let logged = ffmpeg_command(&source, &AppSettings {
                 with_input_log: true,
                 ..settings.clone()
-            });
+            }, false);
             let mut expected: Vec<_> = command.get_args().collect();
             assert_eq!(expected[1], "-loglevel");
             assert_eq!(expected[2], "error");
@@ -808,7 +847,7 @@ mod tests {
             assert!(!args.contains(&"-y"));
 
             let check_video_rates = |settings: &AppSettings, expected: &[&str]| {
-                let command = ffmpeg_command(&source, settings);
+                let command = ffmpeg_command(&source, settings, false);
                 let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
                 let rates: Vec<_> = args
                     .windows(2)
@@ -824,7 +863,7 @@ mod tests {
             check_video_rates(&custom, if codec == Codec::Lossless { &[] } else { &["12000000"] });
 
             let silent = AppSettings { with_audio: false, ..settings.clone() };
-            assert!(!ffmpeg_command(&source, &silent).get_args().any(|arg| arg == "-b:a"));
+            assert!(!ffmpeg_command(&source, &silent, false).get_args().any(|arg| arg == "-b:a"));
             if codec != Codec::Lossless {
                 let check_audio_rate = |args: &[&str], rate: &str| {
                     assert_eq!(args.iter().filter(|&&arg| arg == "-b:a").count(), 1, "{encoder}");
@@ -838,7 +877,7 @@ mod tests {
                             ..RecordingOverrides::default()
                         })
                         .unwrap();
-                    let command = ffmpeg_command(&source, &recording);
+                    let command = ffmpeg_command(&source, &recording, false);
                     let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
                     check_audio_rate(&args, &format!("{audio_bitrate_kbps}k"));
                 }
@@ -863,7 +902,7 @@ mod tests {
             with_audio: false,
             ..AppSettings::default()
         };
-        let command = ffmpeg_command(&source, &settings);
+        let command = ffmpeg_command(&source, &settings, false);
         let args: Vec<_> = command
             .get_args()
             .map(|arg| arg.to_str().unwrap())
@@ -882,6 +921,27 @@ mod tests {
         assert!(!args.contains(&"pulse"));
         assert!(!args.contains(&"-af"));
         assert_eq!(args.iter().filter(|&&arg| arg == "-i").count(), 1);
+    }
+
+    #[test]
+    fn a_recoverable_mp4_is_indexed_every_second() {
+        let source = Source {
+            display: ":17".into(), window_id: Some(42), x: 0, y: 0, width: 320, height: 240, watch: None,
+        };
+        for codec in [Codec::H264, Codec::Hevc] {
+            let settings = AppSettings { codec, with_audio: true, ..AppSettings::default() };
+            let command = ffmpeg_command(&source, &settings, true);
+            let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
+            for pair in [
+                ["-movflags", "+hybrid_fragmented"],
+                ["-frag_duration", "1000000"],
+                ["-af", "aresample=async=1:first_pts=1024"],
+            ] {
+                assert!(args.windows(2).any(|args| args == pair), "{pair:?}");
+            }
+            let regular = ffmpeg_command(&source, &settings, false);
+            assert!(!regular.get_args().any(|arg| arg == "-movflags" || arg == "-frag_duration"));
+        }
     }
 
     #[test]
@@ -1158,6 +1218,8 @@ mod tests {
             ("cut off in moov", [boxed(13, b"mdat", &[7; 5]), moov[..19].to_vec()].concat(), false),
             ("moov without its size", [boxed(13, b"mdat", &[7; 5]), boxed(0, b"moov", &[7; 12])].concat(), false),
             ("without moov", boxed(13, b"mdat", &[7; 5]), false),
+            ("recoverable, cut off in the first second", [moov.clone(), boxed(99, b"mdat", &[7; 5])].concat(), false),
+            ("recoverable, cut off later", [moov.clone(), boxed(13, b"mdat", &[7; 5]), boxed(99, b"moof", b"")].concat(), true),
             ("mdat still open", [boxed(0, b"mdat", b""), moov.clone()].concat(), false),
             ("cut off in mdat", boxed(99, b"mdat", &moov), false),
             ("size below the header", [boxed(7, b"mdat", b""), moov.clone()].concat(), false),

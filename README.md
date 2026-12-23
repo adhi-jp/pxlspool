@@ -139,7 +139,8 @@ recording on Windows might look like this.
   The video can be a few frames shorter or longer. A missing `end` means the
   log is incomplete. On Linux, `t` follows the system clock like the video
   does. While the clock is being set back, several events can share one time.
-  If a suspend, pause or clock change ends the recording, the last lines can show the time after it.
+  If a suspend, pause, clock change or failure ends the recording, the log can go on
+  after the last video frame.
 - `x` and `y` are video pixels from the top left of the monitor, region or
   current window. Interpolate each axis linearly in time between consecutive
   positions, including buttons and wheel steps. In the example, at 50 ms
@@ -602,7 +603,8 @@ If Edge is not in its standard location, set `EDGE_PATH` to the path of its exec
 
 - A graphical X11 session with `DISPLAY` set, or XWayland for individual
   X11 windows. The GUI and recording target must share an X display.
-- System `ffmpeg` on the GUI's `PATH` (tested with FFmpeg 6.1.1), with
+- System `ffmpeg` on the GUI's `PATH` (tested with FFmpeg 6.1.1, 7.1.6, 8.0.1 and 9.1;
+  7.1 or later also protects MP4 files [when a recording is cut off](#linux-capture)), with
   `x11grab` including `window_id`, the seekable `fd` output protocol,
   and the encoder for your chosen format. H.264 and HEVC use the software
   encoders `libx264` and `libx265` respectively. Lossless uses `utvideo`
@@ -634,7 +636,8 @@ and `ffmpeg -hide_banner -encoders`.
 
 ## Known constraints
 
-Neither platform supports recovery after a crash, pause/resume or microphone recording.
+Neither platform repairs an unfinished recording after a crash or supports pause/resume
+or microphone recording.
 
 ### Linux capture
 
@@ -663,8 +666,11 @@ the frames. If the file is readable afterwards, the error ends with
 `Video saved: <path>`. The same applies when FFmpeg itself fails.
 
 Closing the GUI waits for FFmpeg to finish. A failed recording can also leave
-a partial or empty file, and an MP4 that FFmpeg could not finish is unplayable.
-That includes an MP4 being recorded when the app crashes or is killed.
+a partial or empty file. With FFmpeg 7.1 or later, an MP4 that FFmpeg could not
+finish, for example because the app crashed or was killed, normally stays playable
+except for about the last second. Some players show only its first second.
+`ffmpeg -i <file> -c copy <new file>.mp4` turns it into a regular MP4.
+With an older FFmpeg the unfinished file is unplayable.
 
 ### Windows capture
 
