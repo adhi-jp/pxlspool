@@ -154,10 +154,11 @@ function localizeMessage(message: string, unwrap = true): string {
     return `録画ファイルが 4 GiB を超える見込みです（上限の ${size[2]} 秒で約 ${size[1]} GiB）。--max-duration を見直してください。`;
   }
 
-  const lag = /^Lossless encoding could not keep up with the recording \((\d+\.\d) seconds behind at stop(?:, and the last (\d+\.\d) seconds were not saved)?\)\. Video and audio may be out of sync$/.exec(message);
+  const lag = /^Lossless encoding could not keep up with the recording \((\d+\.\d) seconds behind at stop(?:, screen changes up to (\d+\.\d) seconds early)?(?:, and the last (\d+\.\d) seconds were not saved)?\)\. Video and audio may be out of sync$/.exec(message);
   if (lag) {
-    const tail = lag[2] === undefined ? "" : `末尾の ${lag[2]} 秒は保存されませんでした。`;
-    return `ロスレスエンコードが録画に追いつきませんでした（停止時点で ${lag[1]} 秒の遅れ）。${tail}映像と音声がずれている可能性があります。`;
+    const early = lag[2] === undefined ? "" : `画面の変化が最大 ${lag[2]} 秒早く記録されました。`;
+    const tail = lag[3] === undefined ? "" : `末尾の ${lag[3]} 秒は保存されませんでした。`;
+    return `ロスレスエンコードが録画に追いつきませんでした（停止時点で ${lag[1]} 秒の遅れ）。${early}${tail}映像と音声がずれている可能性があります。`;
   }
 
   const network = /^The current H\.264\/HEVC encoder cannot save directly to a network save location \((.+)\)\. Specify a path on a local drive or use --codec lossless$/.exec(message);

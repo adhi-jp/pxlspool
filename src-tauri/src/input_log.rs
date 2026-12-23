@@ -107,6 +107,8 @@ pub(crate) struct Clock {
     pub origin: Arc<OnceLock<Instant>>,
     pub end: Arc<OnceLock<Instant>>,
     pub failure: Arc<OnceLock<String>>,
+    // The video is finished or was never started, so no origin can follow.
+    settled: Arc<OnceLock<()>>,
 }
 
 impl Clock {
@@ -306,6 +308,7 @@ impl InputLog {
 
     fn wait(&mut self, timeout: Duration) -> Result<(), String> {
         self.clock.stop();
+        let _ = self.clock.settled.set(());
         self.activate.take();
         let deadline = Instant::now() + timeout;
         for worker in self.workers.drain(..) {
@@ -350,8 +353,15 @@ fn write_log(clock: &Clock, video: &Path, rx: mpsc::Receiver<Sample>) -> io::Res
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(sample) if pending.len() < CAPACITY => pending.push(sample),
             Ok(_) => return Err(io::Error::other("Input buffer full before first frame")),
-            Err(mpsc::RecvTimeoutError::Disconnected) if clock.origin.get().is_none() => return Ok(()),
-            Err(_) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // A stop can end the capture while the first frame is still being
+                // prepared. Read the origin after the flag, which is set last.
+                if clock.settled.get().is_some() && clock.origin.get().is_none() {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     };
     let mut options = OpenOptions::new();
@@ -566,7 +576,7 @@ impl<W: Write> Writer<W> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
 
@@ -743,7 +753,7 @@ mod tests {
         assert!((log.out.len() as u64) * 8 * 100 < 15_000_000 * seconds);
     }
 
-    fn test_log() -> InputLog {
+    pub(crate) fn test_log() -> InputLog {
         InputLog::spawn(|capture, ready| {
             ready.send(())?;
             while !capture.stopped() {
@@ -777,6 +787,27 @@ mod tests {
         log.activate(&video);
         assert!(log.finish().is_err());
         assert_eq!(fs::read(path(&video)).unwrap(), b"existing");
+        fs::remove_file(path(&video)).unwrap();
+    }
+
+    #[test]
+    fn a_stop_before_the_first_frame_is_ready_still_writes_the_log() {
+        let video = video("late-origin");
+        let mut log = test_log();
+        log.activate(&video);
+        log.clock.stop();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !log.workers[0].is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Leave the writer time to see the closed queue before the video sets its origin.
+        thread::sleep(Duration::from_millis(100));
+        log.clock.origin.set(Instant::now()).unwrap();
+        log.finish().unwrap();
+        let text = fs::read_to_string(path(&video)).unwrap();
+        assert!(text.starts_with(r#"{"type":"header""#), "{text}");
+        assert!(text.trim_end().ends_with(r#"{"t":0.0,"type":"end"}"#), "{text}");
         fs::remove_file(path(&video)).unwrap();
     }
 

@@ -18,7 +18,8 @@ use windows_capture::graphics_capture_api::InternalCaptureControl;
 const FFMPEG_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_STOP_CATCH_UP_FRAMES: u32 = 300;
-// If the writer lag at stop reaches this, the recording is still completed and the user is told.
+// If the writer lag at stop, or the lead of an image over its own time, reaches this,
+// the recording is still completed and the user is told.
 const WRITER_LAG_NOTE_THRESHOLD: Duration = Duration::from_secs(2);
 const STDERR_LIMIT: usize = 500;
 // Pin a normal FLAC block size. Inferring it from a recording shorter than
@@ -56,6 +57,10 @@ struct LosslessSharedInner {
     writer_ready: OnceLock<()>,
     frame_received: AtomicBool,
     mailbox: Mutex<FrameMailbox>,
+    // Held by a capture callback from its stop check until it has published.
+    // Lock order: capture handler, then this, then the short leaf locks below and
+    // the mailbox. The writer takes it alone, so it can never block a callback.
+    publishing: Mutex<()>,
     pipeline_error: Mutex<Option<String>>,
     audio_error: Mutex<Option<String>>,
     // A writer problem that does not stop the recording. Unlike pipeline_error, the video is saved.
@@ -132,11 +137,14 @@ impl CapturedFrame {
     // A single writer advances monotonically, so it can never revisit an older
     // sequence. Repeats use the writer's pixels. The vacated slot holds its old
     // allocation until publish recycles it, even if the pipe blocks meanwhile.
-    fn take_for_writer(&mut self, sequence: &mut u64, destination: &mut Vec<u8>) {
-        if self.sequence != *sequence {
+    // Returns whether the image is new to the writer.
+    fn take_for_writer(&mut self, sequence: &mut u64, destination: &mut Vec<u8>) -> bool {
+        let new = self.sequence != *sequence;
+        if new {
             std::mem::swap(destination, &mut self.pixels);
             *sequence = self.sequence;
         }
+        new
     }
 }
 
@@ -394,6 +402,7 @@ impl LosslessShared {
                 writer_ready: OnceLock::new(),
                 frame_received: AtomicBool::new(false),
                 mailbox: Mutex::new(FrameMailbox::default()),
+                publishing: Mutex::new(()),
                 pipeline_error: Mutex::new(None),
                 audio_error: Mutex::new(None),
                 writer_note: Mutex::new(None),
@@ -496,6 +505,13 @@ impl LosslessShared {
         !self.inner.frame_received.load(Ordering::Acquire)
     }
 
+    fn publishing(&self) -> MutexGuard<'_, ()> {
+        match self.inner.publishing.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
     fn mailbox(&self) -> MutexGuard<'_, FrameMailbox> {
         match self.inner.mailbox.lock() {
             Ok(mailbox) => mailbox,
@@ -549,6 +565,8 @@ impl GraphicsCaptureApiHandler for LosslessHandler {
         capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
         let first_frame_at = self.geometry.is_none().then(Instant::now);
+        let shared = self.shared.clone();
+        let _publishing = shared.publishing();
         if self.shared.writer_stop_instant().is_some() {
             capture_control.stop();
             return Ok(());
@@ -1036,6 +1054,10 @@ fn run_writer(
     // How far the next frame to write was behind the stop time when the stop was first seen.
     // Lag that was made up along the way, such as the lag from waiting for ffmpeg to start, is not included.
     let mut backlog_at_stop = None;
+    // How many slots after its own time a changed image was captured, at most, from the reporting threshold up.
+    // An unchanged picture adds nothing, however far behind the writer is, even if it was captured again.
+    let mut early_slots = 0;
+    let reported_slots = u128::from(fps) * u128::from(WRITER_LAG_NOTE_THRESHOLD.as_secs());
     // The length of the tail that could not be written when catching up at stop was cut off.
     let mut uncovered_tail = None;
     let mut write_error = None;
@@ -1066,10 +1088,22 @@ fn run_writer(
         let last = stop_at.is_some_and(|stop_at| {
             frame_deadline(t0, frame_index.saturating_add(1), fps) > stop_at
         });
-        shared
-            .mailbox()
-            .select(u128::from(frame_index), last)
-            .take_for_writer(&mut sequence, &mut frame);
+        if last {
+            // A callback that passed its stop check may still hold the newest
+            // image. Later callbacks see the stop and publish nothing.
+            drop(shared.publishing());
+        }
+        {
+            let mut mailbox = shared.mailbox();
+            let selected = mailbox.select(u128::from(frame_index), last);
+            let lead = selected.slot.saturating_sub(u128::from(frame_index));
+            let new = selected.take_for_writer(&mut sequence, &mut frame);
+            // The swap left the previously written image in the slot. Before the first image it is empty,
+            // which counts as a change.
+            if new && !last && lead >= reported_slots && selected.pixels != frame {
+                early_slots = early_slots.max(lead);
+            }
+        }
         if let Err(error) = stdin.write_all(&frame) {
             write_error = Some(format!(
                 "Could not send rawvideo to ffmpeg: {error}"
@@ -1083,7 +1117,8 @@ fn run_writer(
             stop_catch_up_frames = stop_catch_up_frames.saturating_add(1);
         }
     }
-    if let Some(note) = writer_lag_note(backlog_at_stop.unwrap_or_default(), uncovered_tail) {
+    let early = Duration::from_secs_f64(early_slots as f64 / f64::from(fps));
+    if let Some(note) = writer_lag_note(backlog_at_stop.unwrap_or_default(), early, uncovered_tail) {
         shared.record_writer_note(note);
     }
 
@@ -1110,10 +1145,16 @@ fn run_writer(
     }
 }
 
-// If the stop comes while ffmpeg is behind, late frames carry later screen content, and the tail
-// not caught up at stop is not saved. Either way, finish the recording and report it as video/audio misalignment.
-fn writer_lag_note(backlog_at_stop: Duration, uncovered_tail: Option<Duration>) -> Option<String> {
-    if uncovered_tail.is_none() && backlog_at_stop < WRITER_LAG_NOTE_THRESHOLD {
+// While ffmpeg is behind, late frames carry later screen content, even if the writer catches up before
+// the stop, and the tail not caught up at stop is not saved. Either way, finish the recording and report
+// it as video/audio misalignment.
+fn writer_lag_note(backlog_at_stop: Duration, early: Duration, uncovered_tail: Option<Duration>) -> Option<String> {
+    let early_note = if early >= WRITER_LAG_NOTE_THRESHOLD {
+        format!(", screen changes up to {:.1} seconds early", early.as_secs_f64())
+    } else {
+        String::new()
+    };
+    if uncovered_tail.is_none() && early_note.is_empty() && backlog_at_stop < WRITER_LAG_NOTE_THRESHOLD {
         return None;
     }
     let tail = match uncovered_tail {
@@ -1121,7 +1162,7 @@ fn writer_lag_note(backlog_at_stop: Duration, uncovered_tail: Option<Duration>) 
         None => String::new(),
     };
     Some(format!(
-        "Lossless encoding could not keep up with the recording ({:.1} seconds behind at stop{tail}). Video and audio may be out of sync",
+        "Lossless encoding could not keep up with the recording ({:.1} seconds behind at stop{early_note}{tail}). Video and audio may be out of sync",
         backlog_at_stop.as_secs_f64()
     ))
 }
@@ -1459,7 +1500,7 @@ fn hide_console(command: &mut Command) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct TestDirectory(PathBuf);
@@ -1490,7 +1531,7 @@ mod tests {
         }
     }
 
-    fn handler(shared: LosslessShared) -> LosslessHandler {
+    pub(crate) fn handler(shared: LosslessShared) -> LosslessHandler {
         LosslessHandler {
             shared,
             region: None,
@@ -2125,6 +2166,87 @@ mod tests {
     }
 
     #[test]
+    fn the_last_image_waits_for_a_callback_that_was_already_running_at_stop() {
+        let directory = TestDirectory::new();
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let first = publish_test_frame(&shared, Instant::now());
+        let callback = shared.publishing();
+        let mut tail = LosslessTail::start(
+            shared.clone(), Arc::new(AtomicBool::new(false)), directory.output(), false, 60,
+        ).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        // Neither ending may need the lock: both also run while a callback is reading back.
+        tail.signal_writer_stop();
+        handler(shared.clone()).on_closed().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert!(!tail.writer_finished(), "the writer did not wait for the callback");
+        shared.mailbox().publish(1_000, (16, 16), &mut vec![255; 16 * 16 * 4]);
+        drop(callback);
+        tail.stop_writer();
+        assert_eq!(tail.take_error(), None);
+        let (pixels, _) = decode_rgb_and_timestamps(&tail.paths.video_path);
+        let frames: Vec<_> = pixels.chunks_exact(first.len()).collect();
+        assert_eq!(*frames.last().unwrap(), vec![255; first.len()]);
+        assert_eq!(frames[frames.len() - 2], first);
+        assert_eq!(tail.take_writer_note(), None);
+    }
+
+    #[test]
+    fn images_far_ahead_of_their_frames_are_reported_after_the_writer_catches_up() {
+        for (last_slot, expected) in [
+            // A stall that kept only the images of slots 86 to 90 for frame 0.
+            (90, Some("seconds behind at stop, screen changes up to 2.9 seconds early). Video")),
+            // The same stall over a still screen.
+            (0, None),
+        ] {
+            let directory = TestDirectory::new();
+            let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+            let started_at = Instant::now() - Duration::from_secs(3);
+            publish_test_frame(&shared, started_at);
+            for slot in (80..=last_slot).chain([last_slot]) {
+                shared.mailbox().publish(slot, (16, 16), &mut vec![slot as u8; 16 * 16 * 4]);
+            }
+            let mut tail = LosslessTail::start(
+                shared, Arc::new(AtomicBool::new(false)), directory.output(), false, 30,
+            ).unwrap();
+            thread::sleep(Duration::from_millis(1_500));
+            tail.stop_writer();
+            assert_eq!(tail.take_error(), None);
+            let note = tail.take_writer_note();
+            assert_eq!(note.is_some(), expected.is_some(), "{note:?}");
+            if let (Some(note), Some(expected)) = (note, expected) {
+                assert!(note.contains(expected), "{note}");
+            }
+        }
+
+        // New captures can also repeat the pixels, for example when only the screen outside a region changes.
+        for changed_slot in [None, Some(204)] {
+            let directory = TestDirectory::new();
+            let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+            publish_test_frame(&shared, Instant::now());
+            let still = shared.mailbox().frames[0].pixels.clone();
+            let mut tail = LosslessTail::start(
+                shared.clone(), Arc::new(AtomicBool::new(false)), directory.output(), false, 30,
+            ).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while shared.mailbox().last_read.is_none() {
+                assert!(Instant::now() < deadline, "the first image was never written");
+                thread::sleep(Duration::from_millis(10));
+            }
+            // Leave time to write each image long before its slot.
+            for slot in 200..=208 {
+                let mut pixels = if changed_slot == Some(slot) { vec![255; still.len()] } else { still.clone() };
+                shared.mailbox().publish(slot, (16, 16), &mut pixels);
+                thread::sleep(Duration::from_millis(100));
+            }
+            tail.stop_writer();
+            assert_eq!(tail.take_error(), None);
+            let note = tail.take_writer_note();
+            assert_eq!(note.is_some(), changed_slot.is_some(), "{changed_slot:?}: {note:?}");
+        }
+    }
+
+    #[test]
     fn closed_immediately_after_first_frame_keeps_the_frame() {
         const FPS: u32 = 30;
         let directory = TestDirectory::new();
@@ -2248,18 +2370,22 @@ mod tests {
     }
 
     #[test]
-    fn writer_lag_note_reports_a_cut_tail_or_a_long_backlog_at_stop_only() {
+    fn writer_lag_note_reports_a_cut_tail_a_long_backlog_or_early_images_only() {
         assert_eq!(
-            writer_lag_note(Duration::from_millis(500), Some(Duration::from_millis(3_500))).as_deref(),
+            writer_lag_note(Duration::from_millis(500), Duration::ZERO, Some(Duration::from_millis(3_500))).as_deref(),
             Some("Lossless encoding could not keep up with the recording (0.5 seconds behind at stop, and the last 3.5 seconds were not saved). Video and audio may be out of sync")
         );
         assert_eq!(
-            writer_lag_note(WRITER_LAG_NOTE_THRESHOLD, None).as_deref(),
+            writer_lag_note(WRITER_LAG_NOTE_THRESHOLD, Duration::ZERO, None).as_deref(),
             Some("Lossless encoding could not keep up with the recording (2.0 seconds behind at stop). Video and audio may be out of sync")
         );
         let just_under = WRITER_LAG_NOTE_THRESHOLD - Duration::from_millis(1);
-        assert_eq!(writer_lag_note(just_under, None), None);
-        assert_eq!(writer_lag_note(Duration::ZERO, None), None);
+        assert_eq!(writer_lag_note(just_under, just_under, None), None);
+        assert_eq!(writer_lag_note(Duration::ZERO, Duration::ZERO, None), None);
+        assert_eq!(
+            writer_lag_note(Duration::ZERO, WRITER_LAG_NOTE_THRESHOLD, Some(Duration::from_millis(3_500))).as_deref(),
+            Some("Lossless encoding could not keep up with the recording (0.0 seconds behind at stop, screen changes up to 2.0 seconds early, and the last 3.5 seconds were not saved). Video and audio may be out of sync")
+        );
     }
 
     #[test]

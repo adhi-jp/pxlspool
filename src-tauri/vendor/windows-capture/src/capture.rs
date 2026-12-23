@@ -354,9 +354,10 @@ pub trait GraphicsCaptureApiHandler: Sized {
         capture.stop_capture();
 
         // Check handler result
+        // pxlspool patch: the slot holds the wrapped error.
         let result = result.lock().take();
         if let Some(e) = result {
-            return Err(GraphicsCaptureApiError::FrameHandlerError(e));
+            return Err(e);
         }
 
         Ok(())
@@ -448,9 +449,10 @@ pub trait GraphicsCaptureApiHandler: Sized {
             capture.stop_capture();
 
             // Check handler result
+            // pxlspool patch: the slot holds the wrapped error.
             let result = result.lock().take();
             if let Some(e) = result {
-                return Err(GraphicsCaptureApiError::FrameHandlerError(e));
+                return Err(e);
             }
 
             Ok(())

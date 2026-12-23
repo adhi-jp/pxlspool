@@ -15,7 +15,7 @@ use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
 use windows::core::{HSTRING, IInspectable, Interface};
 
-use crate::capture::GraphicsCaptureApiHandler;
+use crate::capture::{GraphicsCaptureApiError, GraphicsCaptureApiHandler};
 use crate::d3d11::{self, SendDirectX, create_direct3d_device};
 use crate::frame::Frame;
 use crate::settings::{
@@ -25,6 +25,26 @@ use crate::settings::{
 
 // pxlspool patch: A second buffer lets WGC capture the next refresh while the callback still holds the current frame.
 const FRAME_POOL_BUFFER_COUNT: i32 = 2;
+
+// pxlspool patch: lets tests of the app fail one frame before the handler sees it. Release builds ignore it.
+#[doc(hidden)]
+pub static FAIL_NEXT_FRAME: AtomicBool = AtomicBool::new(false);
+
+// pxlspool patch: Windows drops an error returned from an event handler, so end the capture here.
+// The caller must not hold the handler lock.
+fn end_after_error<T: GraphicsCaptureApiHandler>(
+    error: windows::core::Error,
+    callback: &Mutex<T>,
+    halt: &AtomicBool,
+    result: &Mutex<Option<GraphicsCaptureApiError<T::Error>>>,
+    thread_id: u32,
+) {
+    result.lock().get_or_insert(GraphicsCaptureApiError::GraphicsCaptureApiError(error.into()));
+    // The other workers of the recording learn about the end from this call. Keep the first error.
+    let _ = callback.lock().on_closed();
+    halt.store(true, atomic::Ordering::Relaxed);
+    let _ = unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM::default(), LPARAM::default()) };
+}
 
 #[derive(thiserror::Error, Eq, PartialEq, Clone, Debug)]
 /// Errors that can occur when configuring or running a Windows Graphics Capture session.
@@ -131,7 +151,8 @@ impl GraphicsCaptureApi {
         dirty_region_settings: DirtyRegionSettings,
         color_format: ColorFormat,
         thread_id: u32,
-        result: Arc<Mutex<Option<E>>>,
+        // pxlspool patch: also carries errors from outside the handler.
+        result: Arc<Mutex<Option<GraphicsCaptureApiError<E>>>>,
     ) -> Result<Self, Error> {
         // Check support
         if !Self::is_supported()? {
@@ -204,7 +225,8 @@ impl GraphicsCaptureApi {
                     // Notify the user that the capture session is closed.
                     let callback_closed = callback_closed.lock().on_closed();
                     if let Err(e) = callback_closed {
-                        *result_closed.lock() = Some(e);
+                        // pxlspool patch: keep the first error.
+                        result_closed.lock().get_or_insert(GraphicsCaptureApiError::FrameHandlerError(e));
                     }
 
                     // Stop the message loop to allow the thread to exit gracefully.
@@ -242,50 +264,74 @@ impl GraphicsCaptureApi {
                 let Some(frame_pool) = frame.as_ref() else {
                     return Ok(());
                 };
-                let frame = frame_pool.TryGetNextFrame()?;
+                // pxlspool patch: any error before the handler runs ends the capture.
+                let next_frame = || -> windows::core::Result<_> {
+                    let frame = match frame_pool.TryGetNextFrame() {
+                        // An event can outlive its frame, for example when a resize discarded the queue.
+                        // The bindings report that null frame as an error with a success code.
+                        Err(error) if error.code().is_ok() => return Ok(None),
+                        frame => frame?,
+                    };
+                    if cfg!(debug_assertions) && FAIL_NEXT_FRAME.swap(false, atomic::Ordering::Relaxed) {
+                        return Err(windows::Win32::Foundation::E_FAIL.into());
+                    }
 
-                // Get frame content size
-                let frame_content_size = frame.ContentSize()?;
+                    // Get frame content size
+                    let frame_content_size = frame.ContentSize()?;
 
-                // Recreate the pool when the capture content changes size. The current frame's
-                // surface still has the old pool dimensions, so release it and wait for a frame
-                // backed by a correctly sized surface before invoking the callback.
-                let pool_width = last_size.0.load(atomic::Ordering::Relaxed);
-                let pool_height = last_size.1.load(atomic::Ordering::Relaxed);
-                if frame_content_size.Width != pool_width || frame_content_size.Height != pool_height {
-                    drop(frame);
+                    // Recreate the pool when the capture content changes size. The current frame's
+                    // surface still has the old pool dimensions, so release it and wait for a frame
+                    // backed by a correctly sized surface before invoking the callback.
+                    let pool_width = last_size.0.load(atomic::Ordering::Relaxed);
+                    let pool_height = last_size.1.load(atomic::Ordering::Relaxed);
+                    if frame_content_size.Width != pool_width || frame_content_size.Height != pool_height {
+                        drop(frame);
 
-                    let direct3d_device_recreate = &direct3d_device_recreate;
-                    // pxlspool patch: Keep both buffers when resizing the pool.
-                    frame_pool_recreate.Recreate(
-                        &direct3d_device_recreate.0,
-                        pixel_format,
-                        FRAME_POOL_BUFFER_COUNT,
-                        frame_content_size,
-                    )?;
+                        let direct3d_device_recreate = &direct3d_device_recreate;
+                        // pxlspool patch: Keep both buffers when resizing the pool, and retry once.
+                        let recreate = || {
+                            frame_pool_recreate.Recreate(
+                                &direct3d_device_recreate.0,
+                                pixel_format,
+                                FRAME_POOL_BUFFER_COUNT,
+                                frame_content_size,
+                            )
+                        };
+                        recreate().or_else(|_| recreate())?;
 
-                    last_size.0.store(frame_content_size.Width, atomic::Ordering::Relaxed);
-                    last_size.1.store(frame_content_size.Height, atomic::Ordering::Relaxed);
+                        last_size.0.store(frame_content_size.Width, atomic::Ordering::Relaxed);
+                        last_size.1.store(frame_content_size.Height, atomic::Ordering::Relaxed);
 
-                    return Ok(());
-                }
+                        return Ok(None);
+                    }
 
-                // Get frame surface
-                let frame_surface = frame.Surface()?;
+                    // Get frame surface
+                    let frame_surface = frame.Surface()?;
 
-                // Convert surface to texture
-                let frame_dxgi_interface = frame_surface.cast::<IDirect3DDxgiInterfaceAccess>()?;
-                let frame_texture = unsafe { frame_dxgi_interface.GetInterface::<ID3D11Texture2D>()? };
+                    // Convert surface to texture
+                    let frame_dxgi_interface = frame_surface.cast::<IDirect3DDxgiInterfaceAccess>()?;
+                    let frame_texture = unsafe { frame_dxgi_interface.GetInterface::<ID3D11Texture2D>()? };
 
-                // Get texture settings
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                unsafe { frame_texture.GetDesc(&mut desc) }
+                    // Get texture settings
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { frame_texture.GetDesc(&mut desc) }
 
-                // pxlspool patch: A queued frame can report the new content size on an old pool surface.
-                if desc.Width != pool_width as u32 || desc.Height != pool_height as u32 {
-                    drop(frame);
-                    return Ok(());
-                }
+                    // pxlspool patch: A queued frame can report the new content size on an old pool surface.
+                    if desc.Width != pool_width as u32 || desc.Height != pool_height as u32 {
+                        drop(frame);
+                        return Ok(None);
+                    }
+
+                    Ok(Some((frame, frame_surface, frame_texture, desc)))
+                };
+                let (frame, frame_surface, frame_texture, desc) = match next_frame() {
+                    Ok(Some(next)) => next,
+                    Ok(None) => return Ok(()),
+                    Err(error) => {
+                        end_after_error(error, &callback_frame_pool, &halt_frame_pool, &result_frame_pool, thread_id);
+                        return Ok(());
+                    }
+                };
 
                 // Create a frame
                 let mut frame = Frame::new(
@@ -309,7 +355,8 @@ impl GraphicsCaptureApi {
                 // If the user signals to stop or an error occurs, halt the capture.
                 if stop.load(atomic::Ordering::Relaxed) || result.is_err() {
                     if let Err(e) = result {
-                        *result_frame_pool.lock() = Some(e);
+                        // pxlspool patch: keep the first error.
+                        result_frame_pool.lock().get_or_insert(GraphicsCaptureApiError::FrameHandlerError(e));
                     }
 
                     halt_frame_pool.store(true, atomic::Ordering::Relaxed);

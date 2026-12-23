@@ -476,7 +476,8 @@ $r.saved_path
   the message contains `Video saved: <path>`. When the lossless
   audio mux failed, it also contains `Audio left as WAV: <path>`.
   This applies to a failure to capture system audio during an MP4 or lossless recording (the audio device
-  was removed, for example), a failed lossless audio mux, and lossless encoding that could not keep up
+  was removed, for example), an MP4 recording that ended early with an error but whose file was completed,
+  a failed lossless audio mux, and lossless encoding that could not keep up
   (the message contains `Lossless encoding could not keep up with the recording`).
   If the app could not check the temporary audio file after an audio error,
   `Check for a WAV file: <path>` indicates where to look for recoverable audio.
@@ -684,8 +685,8 @@ That includes an MP4 being recorded when the app crashes or is killed.
   for a second copy of the video.
   If recovery fails, the app tries to save the video at the output path and
   leaves the WAV alongside it. The video may already contain part of the audio.
-  If encoding cannot keep up (high resolution or frame rate), the video stays saved and
-  the problem is reported as an error at stop (see "When ok:false still leaves a file" above).
+  If encoding cannot keep up (high resolution or frame rate), the video stays saved. An error is reported
+  at stop when the recording ended up 2 seconds or more off (see "When ok:false still leaves a file" above).
 - **Long lossless recordings with audio** use a temporary 48 kHz, 16-bit stereo
   PCM WAV. Its 4 GiB limit is reached after about 6 hours and 13 minutes. Video continues, but
   no more audio is written and stopping reports the audio error.
@@ -699,8 +700,9 @@ That includes an MP4 being recorded when the app crashes or is killed.
   even, while Linux pads to the next even size.
 - **Region recording**: the yellow border is shown around the whole monitor, not the region.
   If the monitor resolution changes during recording, a lossless recording ends normally at that point.
-  H.264 / HEVC ends with an error when the region no longer fits on the screen. Select the region within one
-  monitor (a region spanning multiple monitors cannot be selected).
+  H.264 / HEVC ends with an error when the region no longer fits on the screen. If the video up to that point
+  was saved, the error names it. Select the region within one monitor (a region spanning multiple monitors
+  cannot be selected).
 - **Hotkey conflicts**: if the default Ctrl+Shift+F9 (or the key you set) is used by another app,
   pxlspool launches without the hotkey (the record button still works). "Settings" shows the error.
 - **Closing the window and signing out**: closing the window while recording

@@ -34,11 +34,12 @@ export function checkDiagnostics(assert) {
     "5.2", "3600",
   );
   const lagTail = fromRust(lossless, ", and the last {:.1} seconds were not saved", "1.1");
-  /** @param {string} tail */
-  const lag = (tail) => fromRust(
+  const lagEarly = fromRust(lossless, ", screen changes up to {:.1} seconds early", "3.4");
+  /** @param {string} early @param {string} tail */
+  const lag = (early, tail) => fromRust(
     lossless,
-    "Lossless encoding could not keep up with the recording ({:.1} seconds behind at stop{tail}). Video and audio may be out of sync",
-    "2.3", tail,
+    "Lossless encoding could not keep up with the recording ({:.1} seconds behind at stop{early_note}{tail}). Video and audio may be out of sync",
+    "2.3", early, tail,
   );
   const video = String.raw`\\server\共有\録画.mkv`;
   const wav = video + ".audio.tmp.wav";
@@ -54,7 +55,7 @@ export function checkDiagnostics(assert) {
   const finalize = fromRust(recording, "Failed to finalize the PCM audio file: {error}", flush);
   const keptAudio = fromRust(lossless, "The WAV length was inconsistent, so the live audio was kept");
   const recovered = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", `${finalize} / ${keptAudio}`, video, wavNote);
-  const saved = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", lag(lagTail), video, wavNote);
+  const saved = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", lag("", lagTail), video, wavNote);
   const ffmpegDetail = `${errorDetail}\n[flac] unsupported / additional information`;
   const losslessFailure = fromRust(lossless, "The audio FLAC mux failed ({}): {}", "exit code: 1", ffmpegDetail);
   const empty = fromRust(lossless, "ffmpeg stderr is empty");
@@ -64,6 +65,8 @@ export function checkDiagnostics(assert) {
   const unc = "//server/share/録画.mkv";
   const uncNote = fromRust(recording, " / Audio left as WAV: {wav_path}", unc + ".audio.tmp.wav");
   const uncSaved = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", errorDetail, unc, uncNote);
+  const lostRegion = fromRust(recording, "The screen resolution changed and the region no longer fits on the screen, so the recording ended");
+  const regionSaved = fromRust(recording, "Recording failed: {} / Video saved: {saved_path}", lostRegion, video);
   const missingAudio = fromRust(audio, "Could not get the default audio output device: {error}", errorDetail);
   const wrapped = fromRust(recording, "Could not start recording: {audio_error}", missingAudio);
 
@@ -108,8 +111,11 @@ export function checkDiagnostics(assert) {
     [fromRust(hotkey, "A hotkey must include Ctrl, Alt, Shift, or Win (F13 to F24 can be used alone)"), "Ctrl、Alt、Shift、Win のいずれかが必要です（F13～F24 は単独で使用できます）"],
     [hotkeyRecovery, "ホットキーの登録を解除できませんでした: Ctrl+Alt+R / ホットキーを登録できませんでした: Ctrl+Shift+F9 / 現在ホットキーは登録されていません。"],
     [warning, "録画ファイルが 4 GiB を超える見込みです（上限の 3600 秒で約 5.2 GiB）。--max-duration を見直してください。"],
-    [lag(""), "ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。映像と音声がずれている可能性があります。"],
+    [lag("", ""), "ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。映像と音声がずれている可能性があります。"],
+    [lag(lagEarly, ""), "ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。画面の変化が最大 3.4 秒早く記録されました。映像と音声がずれている可能性があります。"],
+    [lag(lagEarly, lagTail), "ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。画面の変化が最大 3.4 秒早く記録されました。末尾の 1.1 秒は保存されませんでした。映像と音声がずれている可能性があります。"],
     [saved, `録画に失敗しました: ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。末尾の 1.1 秒は保存されませんでした。映像と音声がずれている可能性があります。 / 動画の保存先: ${video} / 音声の WAV ファイル: ${wav}`],
+    [regionSaved, `録画に失敗しました: 画面の解像度が変わり、録画範囲が画面に収まらなくなったため、録画を終了しました。 / 動画の保存先: ${video}`],
     [temporaryFailure, `録画に失敗しました: ${errorDetail} / 一時ファイルの保存先: ${temporary}`],
     [possibleTemps, `録画に失敗しました: ${errorDetail} / 一時ファイルの有無を確認してください: ${temporary}`],
     [partialAudio, "WAV の音声は一部だけが動画に保存されました。"],

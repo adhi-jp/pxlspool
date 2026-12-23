@@ -922,6 +922,8 @@ struct HandlerOutcome {
     audio_error: Option<String>,
     finish_error: Option<String>,
     never_started: bool,
+    // The transcoder ended without an error, even if the recording did not.
+    mp4_closed: bool,
 }
 
 #[cfg(windows)]
@@ -1616,15 +1618,15 @@ where
             let encoder = std::mem::replace(&mut handler.encoder, EncoderSlot::Done);
             (handler.pipeline_error.take(), handler.audio_error.take(), encoder)
         };
-        let (finish_error, never_started) = match encoder {
-            EncoderSlot::Active(encoder) => (
-                encoder
-                    .finish()
-                    .err()
-                    .map(|error| format!("Failed to finalize the MP4: {error}")),
-                false,
-            ),
-            EncoderSlot::Pending | EncoderSlot::Done => (None, true),
+        let (finish_error, never_started, mp4_closed) = match encoder {
+            EncoderSlot::Active(encoder) => {
+                let (finished, closed) = encoder.finish_with_closed();
+                let finish_error = finished.err().and_then(|error| {
+                    new_finish_error(pipeline_error.as_deref(), &error.to_string())
+                });
+                (finish_error, false, closed)
+            }
+            EncoderSlot::Pending | EncoderSlot::Done => (None, true, false),
         };
 
         HandlerOutcome {
@@ -1633,6 +1635,7 @@ where
             audio_error,
             finish_error,
             never_started,
+            mp4_closed,
         }
     });
     let keep_alive_callback = callback.clone();
@@ -2228,7 +2231,16 @@ pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
 }
 
 fn finish_recording(video: Result<String, String>, log: Option<InputLog>) -> Result<String, String> {
-    merge_log_result(video, log.map_or(Ok(()), InputLog::finish))
+    let log = log.map_or(Ok(()), |log| {
+        let origin = log.clock.origin.clone();
+        log.finish()?;
+        // Without an origin there is no log. A failed video already says why.
+        if video.is_ok() && origin.get().is_none() {
+            return Err("The recording has no start time".to_string());
+        }
+        Ok(())
+    });
+    merge_log_result(video, log)
 }
 
 fn merge_log_result(video: Result<String, String>, log: Result<(), String>) -> Result<String, String> {
@@ -2608,8 +2620,15 @@ fn stop_lossy_session(
     )
 }
 
-// When only the audio capture or the audio thread failed, the video has been written to the end and
-// the MP4 is complete. In that case, report the saved path along with the failure.
+// The encoder reports a failed sample to the running recording and again when it closes.
+#[cfg(windows)]
+fn new_finish_error(pipeline_error: Option<&str>, cause: &str) -> Option<String> {
+    (!pipeline_error.is_some_and(|reported| reported.ends_with(cause)))
+        .then(|| format!("Failed to finalize the MP4: {cause}"))
+}
+
+// A failed recording can still leave a complete MP4: the audio alone failed, or the video ended early
+// and the transcoder closed the file. In that case, report the saved path along with the failure.
 #[cfg(windows)]
 fn lossy_output_result(
     output_path: &Path,
@@ -2631,6 +2650,7 @@ fn lossy_output_result(
 
     // The asynchronous transcoder can fail after initialization but before
     // writing the first byte. Release only our own still-empty reservation.
+    let mut saved = true;
     if outcome.never_started || !errors.is_empty() {
         if let Some(id) = outcome.mp4_id {
             remove_empty_mp4_claim(output_path, id);
@@ -2638,19 +2658,15 @@ fn lossy_output_result(
         if errors.is_empty() && audio_errors.is_empty() {
             return Err("Failed to record: Could not receive any frames".to_string());
         }
-    } else {
-        let saved_path = output_path.to_string_lossy().into_owned();
-        return if audio_errors.is_empty() {
-            Ok(saved_path)
-        } else {
-            Err(format!(
-                "Recording failed: {} / Video saved: {saved_path}",
-                audio_errors.join(" / ")
-            ))
-        };
+        saved = outcome.mp4_closed && fs::metadata(output_path).is_ok_and(|file| file.len() > 0);
     }
     let errors: Vec<_> = errors.into_iter().chain(audio_errors).collect();
-    Err(format!("Recording failed: {}", errors.join(" / ")))
+    let saved_path = output_path.to_string_lossy().into_owned();
+    match (errors.is_empty(), saved) {
+        (true, _) => Ok(saved_path),
+        (false, true) => Err(format!("Recording failed: {} / Video saved: {saved_path}", errors.join(" / "))),
+        (false, false) => Err(format!("Recording failed: {}", errors.join(" / "))),
+    }
 }
 
 #[cfg(windows)]
@@ -2758,7 +2774,11 @@ fn stop_lossless_session(
 
     if never_received {
         tail.cleanup_failed_start(wav_created);
-        return Err("Failed to record: Could not receive any frames".to_string());
+        return Err(if pipeline_errors.is_empty() {
+            "Failed to record: Could not receive any frames".to_string()
+        } else {
+            format!("Recording failed: {}", pipeline_errors.join(" / "))
+        });
     }
     if !pipeline_errors.is_empty() {
         pipeline_errors.extend(audio_errors);
@@ -3209,6 +3229,7 @@ pub(crate) mod tests {
                 audio_error: None,
                 finish_error: None,
                 never_started: true,
+                mp4_closed: false,
             };
             lossy_output_result(&output, outcome, [None, None], None)
         };
@@ -3219,8 +3240,13 @@ pub(crate) mod tests {
             audio_error: None,
             finish_error: Some("Failed to finalize the MP4".into()),
             never_started: false,
+            // Even then an empty file is not a saved video.
+            mp4_closed: true,
         };
-        assert!(lossy_output_result(&output, late_failure, [None, None], None).is_err());
+        assert_eq!(
+            lossy_output_result(&output, late_failure, [None, None], None),
+            Err("Recording failed: Failed to finalize the MP4".into())
+        );
         let claim = reserve();
         fs::rename(&output, directory.join("original.mp4")).unwrap();
         let replacement = reserve();
@@ -3238,8 +3264,11 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn mp4_audio_only_failure_reports_the_saved_video_but_video_failure_does_not() {
-        let output = Path::new(r"C:\Recordings\pxlspool.mp4");
+    fn a_failed_recording_names_the_mp4_only_when_it_was_closed() {
+        let directory = temporary_directory("closed-mp4");
+        fs::create_dir_all(&directory).unwrap();
+        let output = &directory.join("pxlspool.mp4");
+        fs::write(output, b"MP4").unwrap();
         let wasapi_error = "Failed to capture system audio: The device was removed";
         let audio_stop_error = "Failed to stop the audio capture: Terminated abnormally";
         let outcome = |pipeline_error: Option<&str>, finish_error: Option<&str>| HandlerOutcome {
@@ -3248,6 +3277,7 @@ pub(crate) mod tests {
             audio_error: Some(wasapi_error.to_string()),
             finish_error: finish_error.map(str::to_string),
             never_started: false,
+            mp4_closed: true,
         };
 
         let audio_only =
@@ -3267,9 +3297,23 @@ pub(crate) mod tests {
             (outcome(None, None), [Some(video_error.to_string()), None]),
             (outcome(None, None), [None, Some(video_error.to_string())]),
         ] {
-            let message = lossy_output_result(output, outcome, worker_errors, None).unwrap_err();
-            assert_eq!(message, format!("Recording failed: {video_error} / {wasapi_error}"));
-            assert!(!message.contains("Video saved"), "{message}");
+            for (mp4_closed, audio_error) in [(true, false), (true, true), (false, true)] {
+                let audio_error = audio_error.then(|| wasapi_error.to_string());
+                let audio = audio_error.as_ref().map_or(String::new(), |error| format!(" / {error}"));
+                let saved = if mp4_closed { format!(" / Video saved: {}", output.display()) } else { String::new() };
+                let outcome = HandlerOutcome {
+                    mp4_id: None,
+                    pipeline_error: outcome.pipeline_error.clone(),
+                    audio_error,
+                    finish_error: outcome.finish_error.clone(),
+                    never_started: false,
+                    mp4_closed,
+                };
+                assert_eq!(
+                    lossy_output_result(output, outcome, worker_errors.clone(), None),
+                    Err(format!("Recording failed: {video_error}{audio}{saved}"))
+                );
+            }
         }
 
         let clean = HandlerOutcome { audio_error: None, ..outcome(None, None) };
@@ -3277,6 +3321,7 @@ pub(crate) mod tests {
             lossy_output_result(output, clean, [None, None], None),
             Ok(output.to_string_lossy().into_owned())
         );
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[cfg(windows)]
@@ -3448,6 +3493,20 @@ pub(crate) mod tests {
             assert_eq!(merge_log_result(video, failure()).unwrap_err(),
                 format!("Recording failed: Could not save the input log: full / mux / {recovery}"));
         }
+    }
+
+    #[test]
+    fn a_saved_video_without_its_input_log_is_not_a_success() {
+        let finish = |video| {
+            let mut log = input_log::tests::test_log();
+            log.activate(Path::new("never-written.mp4"));
+            finish_recording(video, Some(log)).unwrap_err()
+        };
+        assert_eq!(
+            finish(Ok("/video.mp4".into())),
+            "Recording failed: Could not save the input log: The recording has no start time / Video saved: /video.mp4"
+        );
+        assert_eq!(finish(Err("Failed to record: no frames".into())), "Failed to record: no frames");
     }
 
     #[test]
@@ -4682,6 +4741,300 @@ pub(crate) mod tests {
             fs::remove_file(output).unwrap();
             assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cause_reported_while_recording_is_not_repeated_when_the_mp4_closes() {
+        let sample = "Windows API error: Not enough memory (0x8007000E)";
+        let reported = format!("Failed to encode the video: {sample}");
+        let finished = |pipeline_error: Option<String>, cause: &str| {
+            lossy_output_result(
+                Path::new("demo.mp4"),
+                HandlerOutcome {
+                    mp4_id: None,
+                    finish_error: new_finish_error(pipeline_error.as_deref(), cause),
+                    pipeline_error,
+                    audio_error: None,
+                    never_started: false,
+                    mp4_closed: false,
+                },
+                [None, None],
+                None,
+            )
+        };
+        assert_eq!(finished(Some(reported.clone()), sample), Err(format!("Recording failed: {reported}")));
+        assert_eq!(
+            finished(None, sample),
+            Err(format!("Recording failed: Failed to finalize the MP4: {sample}"))
+        );
+        assert_eq!(
+            finished(Some(reported.clone()), "disk full"),
+            Err(format!("Recording failed: {reported} / Failed to finalize the MP4: disk full"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the Windows H.264 encoder and the FFmpeg sidecar"]
+    fn a_failed_sample_ends_both_mp4_streams_and_reaches_the_producer_and_finish() {
+        use windows_capture::encoder::FAILING_SAMPLE;
+        const CAUSE: &str = "0x8007000E";
+        wasapi::initialize_mta().ok().unwrap();
+        for (name, with_audio, video_fails) in
+            [("video", true, true), ("silent", false, true), ("audio", true, false)]
+        {
+            let output = temporary_directory("failed-sample").with_extension("mp4");
+            let mut encoder = VideoEncoder::new(
+                VideoSettingsBuilder::new(320, 240).sub_type(VideoSettingsSubType::H264),
+                AudioSettingsBuilder::new().disabled(!with_audio),
+                ContainerSettingsBuilder::new(),
+                &output,
+            )
+            .unwrap();
+            // Fail after one second, then keep sending until the encoder refuses.
+            let mut refused = None;
+            for frame in 0..240_i64 {
+                let failing = |here: bool| here && frame == 60;
+                let pixels = if failing(video_fails) { FAILING_SAMPLE.to_vec() } else { vec![0; 320 * 240 * 4] };
+                let mut sent = encoder.send_shared_frame_buffer(Arc::new(pixels), frame * 166_667);
+                if with_audio && frame % 6 == 0 {
+                    let pcm = if failing(!video_fails) { FAILING_SAMPLE.to_vec() } else { vec![0; 19_200] };
+                    sent = sent.and_then(|()| encoder.send_audio_buffer(&pcm, 0));
+                }
+                if let Err(error) = sent {
+                    refused = Some((frame, error.to_string()));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            let (done, finished) = mpsc::channel();
+            let stopping = Instant::now();
+            std::thread::spawn(move || done.send(encoder.finish_with_closed()));
+            let (result, closed) = finished.recv_timeout(Duration::from_secs(10)).expect("finish did not return");
+            let stop_time = stopping.elapsed();
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(CAUSE) && closed, "{name}: closed {closed}, {error}");
+            let (frame, error) = refused.expect("the producer never saw the failure");
+            assert!(error.contains(CAUSE) && (60..180).contains(&frame), "{name}: frame {frame}, {error}");
+
+            // The sidecar cannot decode AAC, but the file duration covers the longer stream.
+            let decoded = std::process::Command::new(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries/ffmpeg-x86_64-pc-windows-msvc.exe"),
+            )
+            .args(["-nostdin", "-hide_banner", "-xerror", "-i"])
+            .arg(&output)
+            .args(["-map", "0:v:0", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
+            .output()
+            .unwrap();
+            let log = String::from_utf8_lossy(&decoded.stderr);
+            assert!(decoded.status.success(), "{name}: {log}");
+            let video = decoded.stdout.len() as f64 / (320.0 * 240.0 * 60.0);
+            let longest: f64 = log
+                .split_once("Duration: 00:00:")
+                .and_then(|(_, rest)| rest.split(',').next()?.parse().ok())
+                .unwrap_or_else(|| panic!("{name}: {log}"));
+            println!("{name}: refused at frame {frame}, finish {stop_time:?}, video {video:.2} s, file {longest} s");
+            assert!((0.5..2.0).contains(&video), "{name}: {video} s of video");
+            assert!((0.5..3.0).contains(&longest), "{name}: one stream ran on to {longest} s");
+            fs::remove_file(output).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_lossless_capture_error_before_the_first_frame_is_reported() {
+        type CaptureError = windows_capture::capture::GraphicsCaptureApiError<String>;
+        for (exit, expected) in [
+            (Ok(()), "Failed to record: Could not receive any frames"),
+            (
+                Err(CaptureError::FailedToInitWinRT),
+                "Recording failed: The capture thread exited with an error: Windows capture error: Failed to initialize WinRT",
+            ),
+        ] {
+            let directory = temporary_directory("lossless-start-error");
+            let claim = claim_output_file(Codec::Lossless, &directory.join("demo.mkv")).unwrap();
+            let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+            let halt = Arc::new(AtomicBool::new(false));
+            let tail = LosslessTail::start(shared.clone(), halt.clone(), claim, false, 30).unwrap();
+            let capture = std::thread::spawn(move || exit);
+            while !capture.is_finished() {
+                std::thread::yield_now();
+            }
+            let handler = crate::lossless::tests::handler(shared);
+            let control = CaptureControl::new(capture, halt, Arc::new(handler.into()));
+            assert_eq!(stop_lossless_session(control, None, None, tail), Err(expected.to_string()));
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    // A small window in the top left corner that never takes the focus.
+    #[cfg(windows)]
+    struct TestWindow(windows_sys::Win32::Foundation::HWND);
+
+    #[cfg(windows)]
+    impl TestWindow {
+        fn open() -> Self {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, WS_CAPTION, WS_EX_NOACTIVATE, WS_VISIBLE,
+            };
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            // SAFETY: the class is built into Windows and the name outlives the call.
+            let window = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE, class.as_ptr(), class.as_ptr(), WS_CAPTION | WS_VISIBLE,
+                    0, 0, 240, 160, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(),
+                )
+            };
+            assert!(!window.is_null());
+            Self(window)
+        }
+
+        // Change the size and the content, so that Windows delivers a new frame.
+        fn step(&self, width: i32, height: i32) {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                DispatchMessageW, PeekMessageW, SetWindowPos, SetWindowTextW, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOZORDER,
+            };
+            let text: Vec<u16> = format!("{:?}\0", Instant::now()).encode_utf16().collect();
+            // SAFETY: this thread owns the window and its messages.
+            unsafe {
+                SetWindowPos(
+                    self.0, std::ptr::null_mut(), 0, 0, width, height, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+                );
+                SetWindowTextW(self.0, text.as_ptr());
+                let mut message = std::mem::zeroed();
+                while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&message);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+
+        fn minimize_and_restore(&self) {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE};
+            for state in [SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE] {
+                // SAFETY: this thread owns the window.
+                unsafe { ShowWindow(self.0, state) };
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+
+        fn record(&self, codec: Codec, region: Option<CaptureRegion>, output: &Path) -> ActiveSession {
+            let settings = AppSettings { codec, with_audio: false, ..AppSettings::default() };
+            let mut session = None;
+            launch_for_item(
+                Window::from_raw_hwnd(self.0),
+                input_log::Target::Window(self.0 as usize),
+                region,
+                CursorCaptureSettings::WithoutCursor,
+                &settings,
+                Some(output),
+                &mut session,
+            )
+            .unwrap();
+            session.unwrap()
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            // SAFETY: the window belongs to this thread.
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "records its own small window and needs a desktop, the H.264 encoder and the FFmpeg sidecar"]
+    fn resizes_keep_an_mp4_recording_running_and_a_failed_frame_ends_any_recording() {
+        use windows_capture::graphics_capture_api::FAIL_NEXT_FRAME;
+        // Gray frames, scaled to a known size.
+        let decode = |output: &Path, size: &str| {
+            let decoded = std::process::Command::new(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries/ffmpeg-x86_64-pc-windows-msvc.exe"),
+            )
+            .args(["-nostdin", "-hide_banner", "-xerror", "-i"])
+            .arg(output)
+            .args(["-map", "0:v:0", "-fps_mode", "passthrough", "-s", size])
+            .args(["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
+            .output()
+            .unwrap();
+            assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+            decoded.stdout
+        };
+        let directory = temporary_directory("capture-failure");
+        fs::create_dir_all(&directory).unwrap();
+        let window = TestWindow::open();
+
+        let output = directory.join("resized.mp4");
+        let session = window.record(Codec::H264, None, &output);
+        for step in 0..180 {
+            window.step(200 + step % 60 * 3, 140 + step % 45 * 2);
+        }
+        window.minimize_and_restore();
+        for _ in 0..30 {
+            window.step(240, 160);
+        }
+        assert!(!session.capture.is_finished(), "a resize ended the recording");
+        assert_eq!(stop_session(session), Ok(output.to_string_lossy().into_owned()));
+        // The text changed in each of the last 30 steps, so the end of the video must not be one repeated image.
+        let pixels = decode(&output, "240x160");
+        let frames = pixels.as_chunks::<{ 240 * 160 }>().0;
+        let changes = frames[frames.len() - 24..]
+            .windows(2)
+            .filter(|pair| pair[0].iter().zip(&pair[1]).filter(|(old, new)| old.abs_diff(**new) > 64).count() > 20)
+            .count();
+        println!("resized: {changes} changes in the last 24 of {} frames", frames.len());
+        assert!(changes >= 8, "{changes} changes after the window was restored");
+
+        // A smaller window ends a region recording in the same way as a lower screen resolution.
+        let output = directory.join("region.mp4");
+        let region = CaptureRegion { x: 0, y: 0, width: 200, height: 130 };
+        let session = window.record(Codec::H264, Some(region), &output);
+        for _ in 0..60 {
+            window.step(240, 160);
+        }
+        assert!(!session.capture.is_finished(), "the region did not fit from the start");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !session.capture.is_finished() {
+            assert!(Instant::now() < deadline, "the recording went on without its region");
+            window.step(180, 120);
+        }
+        let cause = readback_size(Some(region), 1, 1).unwrap_err();
+        assert_eq!(
+            stop_session(session),
+            Err(format!("Recording failed: {cause} / Video saved: {}", output.display()))
+        );
+        let frames = decode(&output, "200x130").len() / (200 * 130);
+        println!("region: {frames} frames up to the change");
+        assert!(frames >= 30, "{frames} frames");
+
+        for (codec, name, frames) in [
+            (Codec::H264, "failed.mp4", 60),
+            (Codec::Lossless, "failed.mkv", 60),
+            (Codec::Lossless, "never-started.mkv", 0),
+        ] {
+            FAIL_NEXT_FRAME.store(frames == 0, Ordering::Relaxed);
+            let output = directory.join(name);
+            let session = window.record(codec, None, &output);
+            for _ in 0..frames {
+                window.step(240, 160);
+            }
+            FAIL_NEXT_FRAME.store(true, Ordering::Relaxed);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !session.capture.is_finished() {
+                assert!(Instant::now() < deadline, "{name}: the recording went on without frames");
+                window.step(240, 160);
+            }
+            let error = stop_session(session).unwrap_err();
+            assert_eq!(error.matches("0x80004005").count(), 1, "{name}: {error}");
+            if codec == Codec::H264 {
+                assert!(error.ends_with(&format!(" / Video saved: {}", output.display())), "{error}");
+            }
+        }
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[cfg(windows)]

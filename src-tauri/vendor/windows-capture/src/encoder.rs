@@ -1,7 +1,7 @@
 use std::fs::{self, File};
 use std::path::Path;
 use std::sync::atomic::{self, AtomicBool};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -10,7 +10,8 @@ use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
 use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat};
 use windows::Media::Core::{
-    AudioStreamDescriptor, MediaStreamSample, MediaStreamSource, MediaStreamSourceSampleRequestedEventArgs,
+    AudioStreamDescriptor, MediaStreamSample, MediaStreamSource, MediaStreamSourceSampleRequest,
+    MediaStreamSourceSampleRequestDeferral, MediaStreamSourceSampleRequestedEventArgs,
     MediaStreamSourceStartingEventArgs, VideoStreamDescriptor,
 };
 use windows::Media::MediaProperties::{
@@ -64,6 +65,51 @@ fn variable_bitrate(video: &VideoEncodingProperties, set_gop: bool) -> windows::
         attributes.Insert(CODECAPI_AV_ENC_MPV_GOP_SIZE, &PropertyValue::CreateUInt32(60)?)?;
     }
     Ok(profile)
+}
+
+// pxlspool patch: the first failure to deliver a sample, shared by both streams and the encoder.
+type FirstError = Arc<OnceLock<windows::core::Error>>;
+
+// pxlspool patch: deliver one sample, or end the stream when there is none.
+// After a failure every later request ends its stream, so the transcoder can
+// close a file that is readable up to that point.
+fn deliver_sample(
+    request: &MediaStreamSourceSampleRequest,
+    first_error: &OnceLock<windows::core::Error>,
+    next: impl FnOnce() -> windows::core::Result<Option<MediaStreamSample>>,
+) -> bool {
+    let sample = if first_error.get().is_some() { Ok(None) } else { next() };
+    let result = match sample {
+        // The other stream can fail while this one waits for its next sample.
+        Ok(Some(sample)) if first_error.get().is_none() => request.SetSample(&sample).map(|()| true),
+        Ok(_) => request.SetSample(None).map(|()| false),
+        Err(error) => Err(error),
+    };
+    result.unwrap_or_else(|error| {
+        let _ = first_error.set(error);
+        let _ = request.SetSample(None);
+        false
+    })
+}
+
+// pxlspool patch: Media Foundation waits for an acquired deferral without a
+// limit, so call this once on every path, whatever happened to the sample.
+fn complete_request(deferral: &MediaStreamSourceSampleRequestDeferral, first_error: &OnceLock<windows::core::Error>) {
+    if let Err(error) = deferral.Complete() {
+        let _ = first_error.set(error);
+    }
+}
+
+// pxlspool patch: no public input makes sample creation fail, so tests of the
+// app send this buffer instead. Release builds treat it like any other.
+#[doc(hidden)]
+pub const FAILING_SAMPLE: [u8; 1] = [0];
+
+fn reject_failing_sample(bytes: &[u8]) -> windows::core::Result<()> {
+    if cfg!(debug_assertions) && bytes == FAILING_SAMPLE {
+        return Err(windows::Win32::Foundation::E_OUTOFMEMORY.into());
+    }
+    Ok(())
 }
 
 type VideoFrameReceiver = Arc<Mutex<mpsc::Receiver<Option<(VideoEncoderSource, TimeSpan)>>>>;
@@ -745,6 +791,8 @@ pub struct VideoEncoder {
     transcode_thread: Option<JoinHandle<Result<(), VideoEncoderError>>>,
     // pxlspool patch: one repeat may follow progress by the video consumer.
     video_progress: Arc<AtomicBool>,
+    // pxlspool patch: set by the sample handlers, which cannot return an error to the caller.
+    first_error: FirstError,
 
     // Feature toggles
     is_video_disabled: bool,
@@ -819,6 +867,7 @@ impl VideoEncoder {
         audio_sample_rate: u32,
         video_frame_duration_ticks: i64,
         video_progress: Arc<AtomicBool>,
+        first_error: FirstError,
     ) -> Result<i64, VideoEncoderError> {
         let token = media_stream_source.SampleRequested(&TypedEventHandler::<
             MediaStreamSource,
@@ -828,90 +877,94 @@ impl VideoEncoder {
                 .as_ref()
                 .expect("MediaStreamSource SampleRequested parameter was None. This should not happen.");
 
-            let request = sample_requested.Request()?;
-            let is_audio = request.StreamDescriptor()?.cast::<AudioStreamDescriptor>().is_ok();
+            // pxlspool patch: without a deferral the stream ends here, so record why.
+            let acquire = || {
+                let request = sample_requested.Request()?;
+                let is_audio = request.StreamDescriptor()?.cast::<AudioStreamDescriptor>().is_ok();
+                let deferral = request.GetDeferral()?;
+                Ok((request, is_audio, deferral))
+            };
+            let (request, is_audio, deferral) = acquire().inspect_err(|error: &windows::core::Error| {
+                let _ = first_error.set(error.clone());
+            })?;
 
             // Always offload blocking work to the thread pool; never block the MSS event
             // thread.
-            let deferral = request.GetDeferral()?;
+            if (is_audio && is_audio_disabled) || (!is_audio && is_video_disabled) {
+                deliver_sample(&request, &first_error, || Ok(None));
+                complete_request(&deferral, &first_error);
+                return Ok(());
+            }
 
-            if is_audio {
-                if is_audio_disabled {
-                    request.SetSample(None)?;
-                    deferral.Complete()?;
-                } else {
-                    let request_clone = request;
-                    let audio_receiver = audio_receiver.clone();
-                    ThreadPool::RunWithPriorityAndOptionsAsync(
-                        &WorkItemHandler::new(move |_| {
-                            let value = audio_receiver.lock().recv();
-                            match value {
-                                Ok(Some((source, timestamp))) => {
-                                    let sample = match source {
-                                        AudioEncoderSource::Buffer(bytes) => {
-                                            let buf = CryptographicBuffer::CreateFromByteArray(&bytes)?;
-                                            let sample = MediaStreamSample::CreateFromBuffer(&buf, timestamp)?;
-                                            // Duration = (frames / sample_rate) in 100ns ticks
-                                            // frames = bytes / block_align
-                                            let frames = (bytes.len() as u32) / audio_block_align;
-                                            let duration_ticks =
-                                                (frames as i64) * 10_000_000i64 / (audio_sample_rate as i64);
-                                            sample.SetDuration(TimeSpan { Duration: duration_ticks })?;
-                                            sample
-                                        }
-                                    };
-                                    request_clone.SetSample(&sample)?;
-                                }
-                                Ok(None) | Err(_) => {
-                                    request_clone.SetSample(None)?;
-                                }
-                            }
-                            deferral.Complete()?;
-                            Ok(())
-                        }),
-                        WorkItemPriority::Normal,
-                        WorkItemOptions::None,
-                    )?;
-                }
-            } else if is_video_disabled {
-                request.SetSample(None)?;
-                deferral.Complete()?;
-            } else {
-                let request_clone = request;
-                let frame_receiver = frame_receiver.clone();
-                let video_progress = video_progress.clone();
+            let request_clone = request.clone();
+            let deferral_clone = deferral.clone();
+            let first_error_clone = first_error.clone();
+            let scheduled = if is_audio {
+                let audio_receiver = audio_receiver.clone();
                 ThreadPool::RunWithPriorityAndOptionsAsync(
                     &WorkItemHandler::new(move |_| {
-                        let value = frame_receiver.lock().recv();
-                        match value {
-                            Ok(Some((source, timestamp))) => {
-                                let sample = match source {
-                                    VideoEncoderSource::DirectX(surface) => {
-                                        MediaStreamSample::CreateFromDirect3D11Surface(&surface.0, timestamp)?
-                                    }
-                                    VideoEncoderSource::Buffer(bytes) => {
-                                        let buf = CryptographicBuffer::CreateFromByteArray(&bytes)?;
-                                        MediaStreamSample::CreateFromBuffer(&buf, timestamp)?
-                                    }
-                                };
-                                // pxlspool patch: give every video sample an explicit one-frame duration
-                                // so Media Foundation does not infer it from the gap to the previous sample.
-                                if video_frame_duration_ticks > 0 {
-                                    sample.SetDuration(TimeSpan { Duration: video_frame_duration_ticks })?;
-                                }
-                                request_clone.SetSample(&sample)?;
-                                video_progress.store(true, atomic::Ordering::Relaxed);
-                            }
-                            Ok(None) | Err(_) => {
-                                request_clone.SetSample(None)?;
-                            }
-                        }
-                        deferral.Complete()?;
+                        deliver_sample(&request_clone, &first_error_clone, || {
+                            let value = audio_receiver.lock().recv();
+                            let Ok(Some((AudioEncoderSource::Buffer(bytes), timestamp))) = value else {
+                                return Ok(None);
+                            };
+                            reject_failing_sample(&bytes)?;
+                            let buf = CryptographicBuffer::CreateFromByteArray(&bytes)?;
+                            let sample = MediaStreamSample::CreateFromBuffer(&buf, timestamp)?;
+                            // Duration = (frames / sample_rate) in 100ns ticks
+                            // frames = bytes / block_align
+                            let frames = (bytes.len() as u32) / audio_block_align;
+                            let duration_ticks = (frames as i64) * 10_000_000i64 / (audio_sample_rate as i64);
+                            sample.SetDuration(TimeSpan { Duration: duration_ticks })?;
+                            Ok(Some(sample))
+                        });
+                        complete_request(&deferral_clone, &first_error_clone);
                         Ok(())
                     }),
                     WorkItemPriority::Normal,
                     WorkItemOptions::None,
-                )?;
+                )
+            } else {
+                let frame_receiver = frame_receiver.clone();
+                let video_progress = video_progress.clone();
+                ThreadPool::RunWithPriorityAndOptionsAsync(
+                    &WorkItemHandler::new(move |_| {
+                        let delivered = deliver_sample(&request_clone, &first_error_clone, || {
+                            let value = frame_receiver.lock().recv();
+                            let Ok(Some((source, timestamp))) = value else {
+                                return Ok(None);
+                            };
+                            let sample = match source {
+                                VideoEncoderSource::DirectX(surface) => {
+                                    MediaStreamSample::CreateFromDirect3D11Surface(&surface.0, timestamp)?
+                                }
+                                VideoEncoderSource::Buffer(bytes) => {
+                                    reject_failing_sample(&bytes)?;
+                                    let buf = CryptographicBuffer::CreateFromByteArray(&bytes)?;
+                                    MediaStreamSample::CreateFromBuffer(&buf, timestamp)?
+                                }
+                            };
+                            // pxlspool patch: give every video sample an explicit one-frame duration
+                            // so Media Foundation does not infer it from the gap to the previous sample.
+                            if video_frame_duration_ticks > 0 {
+                                sample.SetDuration(TimeSpan { Duration: video_frame_duration_ticks })?;
+                            }
+                            Ok(Some(sample))
+                        });
+                        if delivered {
+                            video_progress.store(true, atomic::Ordering::Relaxed);
+                        }
+                        complete_request(&deferral_clone, &first_error_clone);
+                        Ok(())
+                    }),
+                    WorkItemPriority::Normal,
+                    WorkItemOptions::None,
+                )
+            };
+            // pxlspool patch: the work item never runs, so end the stream from here.
+            if let Err(error) = scheduled {
+                deliver_sample(&request, &first_error, || Err(error));
+                complete_request(&deferral, &first_error);
             }
 
             Ok(())
@@ -998,6 +1051,7 @@ impl VideoEncoder {
         let audio_receiver = Arc::new(Mutex::new(audio_receiver_raw));
 
         let video_progress = Arc::new(AtomicBool::new(true));
+        let first_error = FirstError::default();
         let sample_requested = Self::attach_sample_requested_handlers(
             &media_stream_source,
             is_video_disabled,
@@ -1008,6 +1062,7 @@ impl VideoEncoder {
             audio_sr,
             video_frame_duration_ticks(&video_encoding_properties_cfg)?,
             video_progress.clone(),
+            first_error.clone(),
         )?;
 
         let media_transcoder = MediaTranscoder::new()?;
@@ -1066,6 +1121,7 @@ impl VideoEncoder {
             starting,
             transcode_thread: Some(transcode_thread),
             video_progress,
+            first_error,
             is_video_disabled,
             is_audio_disabled,
             audio_sample_rate: audio_sr,
@@ -1164,6 +1220,7 @@ impl VideoEncoder {
         let audio_receiver = Arc::new(Mutex::new(audio_receiver_raw));
 
         let video_progress = Arc::new(AtomicBool::new(true));
+        let first_error = FirstError::default();
         let sample_requested = Self::attach_sample_requested_handlers(
             &media_stream_source,
             is_video_disabled,
@@ -1174,6 +1231,7 @@ impl VideoEncoder {
             audio_sr,
             video_frame_duration_ticks(&video_encoding_properties_cfg)?,
             video_progress.clone(),
+            first_error.clone(),
         )?;
 
         let media_transcoder = MediaTranscoder::new()?;
@@ -1198,6 +1256,7 @@ impl VideoEncoder {
             starting,
             transcode_thread: Some(transcode_thread),
             video_progress,
+            first_error,
             is_video_disabled,
             is_audio_disabled,
             audio_sample_rate: audio_sr,
@@ -1262,6 +1321,10 @@ impl VideoEncoder {
     // pxlspool patch: check the worker itself so asynchronous errors are also observed.
     /// Reports a transcoder that exited before the producer signaled end of stream.
     pub fn check_transcode(&mut self) -> Result<(), VideoEncoderError> {
+        // pxlspool patch: the transcoder can still run, or end cleanly, after a failed sample.
+        if let Some(error) = self.first_error.get() {
+            return Err(error.clone().into());
+        }
         if self.transcode_thread.as_ref().is_some_and(|worker| !worker.is_finished()) {
             return Ok(());
         }
@@ -1406,7 +1469,13 @@ impl VideoEncoder {
 
     /// Finishes the encoding and performs any necessary cleanup.
     #[inline]
-    pub fn finish(mut self) -> Result<(), VideoEncoderError> {
+    pub fn finish(self) -> Result<(), VideoEncoderError> {
+        self.finish_with_closed().0
+    }
+
+    // pxlspool patch: report the end of the transcoder itself, because a file with a failed sample can still be complete.
+    /// Like [`Self::finish`], and `true` when the transcoder ended without an error and closed the file.
+    pub fn finish_with_closed(mut self) -> (Result<(), VideoEncoderError>, bool) {
         // 1) Signal EOS on both streams.
         let _ = self.frame_sender.send(None);
         let _ = self.audio_sender.send(None);
@@ -1424,15 +1493,25 @@ impl VideoEncoder {
         }
 
         // 3) Wait for the transcoder to flush and finalize.
-        if let Some(transcode_thread) = self.transcode_thread.take() {
-            transcode_thread.join().expect("Failed to join transcode thread")?;
+        // pxlspool patch: without a thread here, check_transcode has already reported why it ended.
+        let transcoded = self.transcode_thread.take().map(|transcode_thread| {
+            transcode_thread.join().unwrap_or_else(|_| Err(std::io::Error::other("Transcode thread panicked").into()))
+        });
+        let closed = matches!(transcoded, Some(Ok(())));
+        // pxlspool patch: a clean transcode only means that the file is readable up to the failed sample.
+        if let Some(error) = self.first_error.get() {
+            return (Err(error.clone().into()), closed);
+        }
+        if let Some(Err(error)) = transcoded {
+            return (Err(error), closed);
         }
 
         // 4) Unhook events after pipeline has completed.
-        self.media_stream_source.RemoveStarting(self.starting)?;
-        self.media_stream_source.RemoveSampleRequested(self.sample_requested)?;
-
-        Ok(())
+        let unhooked = self
+            .media_stream_source
+            .RemoveStarting(self.starting)
+            .and_then(|()| self.media_stream_source.RemoveSampleRequested(self.sample_requested));
+        (unhooked.map_err(Into::into), closed)
     }
 }
 
