@@ -39,6 +39,7 @@ const exactMessages = new Map([
   ["Failed to record: Could not receive any frames", "フレームを受信できなかったため、録画できませんでした。"],
   ["The video keep-alive thread terminated abnormally", "映像の維持処理スレッドが異常終了しました。"],
   ["The audio capture thread terminated abnormally", "音声キャプチャースレッドが異常終了しました。"],
+  ["System audio was interrupted while the output device changed", "出力デバイスの切り替え中にシステム音声が途切れました。"],
   ["The lossless video writer thread terminated abnormally", "ロスレス映像の書き込みスレッドが異常終了しました。"],
   ["The WAV data size exceeded the 4 GiB limit", "WAV データが 4 GiB の上限を超えました。"],
   ["Could not finalize the audio WAV", "音声の WAV ファイルを確定できませんでした。"],

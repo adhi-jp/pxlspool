@@ -696,8 +696,11 @@ partial or empty file. An unfinished MP4 may be unplayable.
   fails, a message box reports it. A Windows sign-out, restart, or
   shutdown also finalizes the recording, but a long finalization (lossless with audio)
   may not finish before Windows ends the process.
-- **Audio device**: system audio is recorded from the default output device at the start of recording.
-  If the default output device is switched during recording, the audio after that is silent.
+- **Audio device**: system audio recording follows the default output device. If the default
+  changes or the device is disconnected during recording, a short gap (usually under a second)
+  is silent until recording continues from the new default. If system audio is still unavailable
+  at stop, or was unavailable for 2 seconds or more in total, stopping reports it as an error and
+  the video is still saved. An app set to play on a device other than the default is not recorded.
 
 ## License
 

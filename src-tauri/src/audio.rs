@@ -2,7 +2,8 @@
 //! The audio clock of the encoder advances by the cumulative sample count, so
 //! the shortfall against the wall clock is filled with silence to keep in sync with the video.
 //! The constants are a 0.2 s capture buffer, a 0.1 s push chunk, a 0.8 s queue limit, and a 10 ms hysteresis.
-//! On an audio capture error, fall back to supplying silence; the recording itself continues.
+//! Capture follows the default output device. While no device can be captured,
+//! silence is supplied and the recording itself continues.
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -13,7 +14,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use wasapi::{
-    initialize_mta, DeviceEnumerator, Direction, SampleType, StreamMode, WasapiError, WaveFormat,
+    initialize_mta, AudioCaptureClient, AudioClient, Device, DeviceEnumerator, Direction, Handle,
+    SampleType, StreamMode, WasapiError, WaveFormat,
 };
 
 const SAMPLE_RATE_HZ: usize = 48_000;
@@ -25,6 +27,8 @@ const PUSH_CHUNK_SAMPLES: u64 = 4_800;
 const PUSH_CHUNK_BYTES: usize = PUSH_CHUNK_SAMPLES as usize * BLOCK_ALIGN;
 const MAX_QUEUED_SAMPLES: usize = 38_400;
 const HYSTERESIS_SAMPLES: u64 = 480;
+const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const MIN_REPORTED_OUTAGE: Duration = Duration::from_secs(2);
 
 pub type FirstFrameSignal = Arc<OnceLock<Instant>>;
 // The first video end wins, including a target closing before a manual stop.
@@ -245,215 +249,374 @@ fn run_audio_thread(
             return;
         }
     };
-    let device = match enumerator.get_default_device(&Direction::Render) {
-        Ok(device) => device,
-        Err(error) => {
-            let _ = ready_sender.send(Err(format!(
-                "Could not get the default audio output device: {error}"
-            )));
-            return;
-        }
-    };
-    let mut audio_client = match device.get_iaudioclient() {
-        Ok(client) => client,
-        Err(error) => {
-            let _ = ready_sender.send(Err(format!(
-                "Could not create the audio capture client: {error}"
-            )));
-            return;
-        }
-    };
-    let wave_format = WaveFormat::new(BITS, BITS, &SampleType::Int, SAMPLE_RATE_HZ, CHANNELS, None);
-    let stream_mode = StreamMode::EventsShared {
-        autoconvert: true,
-        buffer_duration_hns: 2_000_000,
-    };
-    if let Err(error) =
-        audio_client.initialize_client(&wave_format, &Direction::Capture, &stream_mode)
-    {
-        let _ = ready_sender.send(Err(format!(
-            "Could not initialize loopback audio: {error}"
-        )));
-        return;
-    }
-    let event_handle = match audio_client.set_get_eventhandle() {
-        Ok(handle) => handle,
-        Err(error) => {
-            let _ = ready_sender.send(Err(format!(
-                "Could not initialize the audio event: {error}"
-            )));
-            return;
-        }
-    };
-    let capture_client = match audio_client.get_audiocaptureclient() {
-        Ok(client) => client,
-        Err(error) => {
-            let _ = ready_sender.send(Err(format!(
-                "Could not create the audio input client: {error}"
-            )));
-            return;
-        }
-    };
-    if let Err(error) = audio_client.start_stream() {
-        let _ = ready_sender.send(Err(format!(
-            "Could not start loopback audio: {error}"
-        )));
+    let mut capture = Capture::new(WasapiSource { enumerator }, first_frame, stop);
+    if let Err(error) = capture.open() {
+        let _ = ready_sender.send(Err(error));
         return;
     }
     if ready_sender.send(Ok(())).is_err() {
-        let _ = audio_client.stop_stream();
+        capture.close();
         return;
     }
+    capture.run(&sink, &error_sink);
+}
 
-    let mut queued_audio = VecDeque::new();
-    let mut scratch = Vec::new();
-    let mut capture_state = Some((event_handle, capture_client));
-    let mut wasapi_error_reported = false;
-    let t0 = loop {
-        // A very short recording may already have ended when we wake.
-        // Still fill the interval from the first frame to the latched end.
-        let ended = stop.get().is_some();
-        if let Some(first_frame) = first_frame.get() {
-            break *first_frame;
-        }
-        if ended {
-            let _ = audio_client.stop_stream();
-            return;
-        }
+// The device calls and the clock of the audio thread. Tests replace them.
+trait CaptureSource {
+    type Stream;
 
-        let capture_error = if let Some((event_handle, capture_client)) = capture_state.as_ref() {
-            match event_handle.wait_for_event(50) {
-                Ok(()) | Err(WasapiError::EventTimeout) => {
-                    if let Some(first_frame) = first_frame.get() {
-                        break *first_frame;
-                    }
-                    drain_capture_packets(capture_client, &mut queued_audio, &mut scratch, &stop)
-                        .err()
-                        .map(|error| format!("Failed to capture system audio: {error}"))
-                }
-                Err(error) => Some(format!("Failed to wait for the system audio event: {error}")),
-            }
-        } else {
-            thread::sleep(Duration::from_millis(100));
-            None
+    fn now(&self) -> Instant;
+    fn default_id(&self) -> Result<String, String>;
+    // Starts loopback capture of the current default device and returns its ID.
+    fn open(&self) -> Result<(String, Self::Stream), String>;
+    fn close(&self, stream: Self::Stream);
+    // Returns after an audio event or the timeout. Without a stream it only sleeps.
+    fn wait(&self, stream: Option<&Self::Stream>, timeout: Duration) -> Result<(), String>;
+    // Copies the next packet and returns its length in bytes and the silence flag.
+    fn read_packet(
+        &self,
+        stream: &Self::Stream,
+        scratch: &mut Vec<u8>,
+    ) -> Result<Option<(usize, bool)>, String>;
+}
+
+struct WasapiSource {
+    enumerator: DeviceEnumerator,
+}
+
+struct WasapiStream {
+    capture_client: AudioCaptureClient,
+    audio_client: AudioClient,
+    event_handle: Handle,
+}
+
+impl WasapiSource {
+    fn default_device(&self) -> Result<(String, Device), String> {
+        self.enumerator
+            .get_default_device(&Direction::Render)
+            .and_then(|device| Ok((device.get_id()?, device)))
+            .map_err(|error| format!("Could not get the default audio output device: {error}"))
+    }
+}
+
+impl CaptureSource for WasapiSource {
+    type Stream = WasapiStream;
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn default_id(&self) -> Result<String, String> {
+        self.default_device().map(|(id, _)| id)
+    }
+
+    fn open(&self) -> Result<(String, WasapiStream), String> {
+        let (id, device) = self.default_device()?;
+        let mut audio_client = device
+            .get_iaudioclient()
+            .map_err(|error| format!("Could not create the audio capture client: {error}"))?;
+        let wave_format =
+            WaveFormat::new(BITS, BITS, &SampleType::Int, SAMPLE_RATE_HZ, CHANNELS, None);
+        let stream_mode = StreamMode::EventsShared {
+            autoconvert: true,
+            buffer_duration_hns: 2_000_000,
         };
-        if let Some(error) = capture_error {
-            report_wasapi_error_once(&error_sink, &mut wasapi_error_reported, error);
-            capture_state = None;
-        }
-        queued_audio.clear();
-    };
+        audio_client
+            .initialize_client(&wave_format, &Direction::Capture, &stream_mode)
+            .map_err(|error| format!("Could not initialize loopback audio: {error}"))?;
+        let event_handle = audio_client
+            .set_get_eventhandle()
+            .map_err(|error| format!("Could not initialize the audio event: {error}"))?;
+        let capture_client = audio_client
+            .get_audiocaptureclient()
+            .map_err(|error| format!("Could not create the audio input client: {error}"))?;
+        audio_client
+            .start_stream()
+            .map_err(|error| format!("Could not start loopback audio: {error}"))?;
+        Ok((id, WasapiStream { capture_client, audio_client, event_handle }))
+    }
 
-    if let Some((_, capture_client)) = capture_state.as_ref() {
-        if let Err(error) = drain_capture_packets(capture_client, &mut queued_audio, &mut scratch, &stop) {
-            report_wasapi_error_once(
-                &error_sink,
-                &mut wasapi_error_reported,
-                format!("Failed to capture system audio: {error}"),
-            );
-            capture_state = None;
+    fn close(&self, stream: WasapiStream) {
+        if let Err(error) = stream.audio_client.stop_stream() {
+            eprintln!("Failed to stop the audio capture: {error}");
         }
     }
-    queued_audio.clear();
 
-    let mut pushed_samples = 0_u64;
-    let stopped_by_flag = loop {
-        if stop.get().is_some() {
-            break true;
-        }
-
-        let capture_error = if let Some((event_handle, capture_client)) = capture_state.as_ref() {
-            match event_handle.wait_for_event(100) {
-                Ok(()) | Err(WasapiError::EventTimeout) => {
-                    drain_capture_packets(capture_client, &mut queued_audio, &mut scratch, &stop)
-                        .err()
-                        .map(|error| format!("Failed to capture system audio: {error}"))
-                }
-                Err(error) => Some(format!("Failed to wait for the system audio event: {error}")),
-            }
-        } else {
-            thread::sleep(Duration::from_millis(100));
-            None
+    fn wait(&self, stream: Option<&WasapiStream>, timeout: Duration) -> Result<(), String> {
+        let Some(stream) = stream else {
+            thread::sleep(timeout);
+            return Ok(());
         };
-        if let Some(error) = capture_error {
-            report_wasapi_error_once(&error_sink, &mut wasapi_error_reported, error);
-            capture_state = None;
-            queued_audio.clear();
+        match stream.event_handle.wait_for_event(timeout.as_millis() as u32) {
+            Ok(()) | Err(WasapiError::EventTimeout) => Ok(()),
+            Err(error) => Err(format!("Failed to wait for the system audio event: {error}")),
         }
+    }
 
-        if stop.get().is_some() {
-            break true;
+    fn read_packet(
+        &self,
+        stream: &WasapiStream,
+        scratch: &mut Vec<u8>,
+    ) -> Result<Option<(usize, bool)>, String> {
+        let client = &stream.capture_client;
+        (|| match client.get_next_packet_size()? {
+            Some(0) | None => Ok(None),
+            Some(packet_frames) => {
+                scratch.resize(packet_frames as usize * BLOCK_ALIGN, 0);
+                let (frames, buffer_info) = client.read_from_device(scratch)?;
+                Ok(Some((frames as usize * BLOCK_ALIGN, buffer_info.flags.silent)))
+            }
+        })()
+        .map_err(|error: WasapiError| format!("Failed to capture system audio: {error}"))
+    }
+}
+
+struct OpenStream<T> {
+    id: String,
+    opened_at: Instant,
+    stream: T,
+}
+
+struct Capture<S: CaptureSource> {
+    source: S,
+    stream: Option<OpenStream<S::Stream>>,
+    // When to compare the default device next or, without a stream, to open it.
+    next_poll: Instant,
+    queued_audio: VecDeque<u8>,
+    scratch: Vec<u8>,
+    first_frame: FirstFrameSignal,
+    stop: EndBoundary,
+    lost_since: Option<Instant>,
+    lost: Duration,
+    first_error: Option<String>,
+}
+
+impl<S: CaptureSource> Capture<S> {
+    fn new(source: S, first_frame: FirstFrameSignal, stop: EndBoundary) -> Self {
+        Self {
+            next_poll: source.now(),
+            source,
+            stream: None,
+            queued_audio: VecDeque::new(),
+            scratch: Vec::new(),
+            first_frame,
+            stop,
+            lost_since: None,
+            lost: Duration::ZERO,
+            first_error: None,
         }
+    }
 
-        trim_excess_audio(&mut queued_audio);
-        let target_samples = elapsed_samples(t0, Instant::now());
-        let queued_frames = (queued_audio.len() / BLOCK_ALIGN) as u64;
-        let silence_target = target_samples.saturating_sub(queued_frames);
-        if pushed_samples.saturating_add(HYSTERESIS_SAMPLES) < silence_target {
-            match push_silence(&sink, &stop, &mut pushed_samples, silence_target, true) {
+    fn run(mut self, sink: &AudioSink, error_sink: &AudioErrorSink) {
+        if let Some(t0) = self.wait_for_first_frame() {
+            self.record(sink, t0);
+            if let Some(error) = self.outage_error() {
+                error_sink(error);
+            }
+        }
+        self.close();
+    }
+
+    fn wait_for_first_frame(&mut self) -> Option<Instant> {
+        let t0 = loop {
+            // A very short recording may already have ended when we wake.
+            // Still fill the interval from the first frame to the latched end.
+            let ended = self.stop.get().is_some();
+            if let Some(first_frame) = self.first_frame.get() {
+                break *first_frame;
+            }
+            if ended {
+                return None;
+            }
+            if self.receive(Duration::from_millis(50)) {
+                self.reopen();
+            }
+            self.queued_audio.clear();
+        };
+        if self.drain_packets() {
+            self.reopen();
+        }
+        self.queued_audio.clear();
+        Some(t0)
+    }
+
+    fn record(&mut self, sink: &AudioSink, t0: Instant) {
+        let mut pushed_samples = 0_u64;
+        loop {
+            if self.stop.get().is_some() {
+                break;
+            }
+            match self.step(sink, t0, &mut pushed_samples) {
                 PushResult::Continue => {}
-                PushResult::StopRequested => break true,
-                PushResult::SinkGone => break false,
+                PushResult::StopRequested => break,
+                PushResult::SinkGone => return,
             }
         }
 
-        match push_real_audio(
-            &sink,
-            &stop,
-            &mut queued_audio,
-            &mut pushed_samples,
-            target_samples,
-            true,
-        ) {
-            PushResult::Continue => {}
-            PushResult::StopRequested => break true,
-            PushResult::SinkGone => break false,
-        }
-    };
-
-    if stopped_by_flag {
         // Only use PCM accepted before stop. A fresh device drain here
         // could move a later sound into a gap at the end of an idle capture.
-        trim_excess_audio(&mut queued_audio);
+        trim_excess_audio(&mut self.queued_audio);
         // An event timeout, slow capture teardown or a device failure must
         // not add extra samples to the recording after the video has stopped.
-        let target_samples = elapsed_samples(t0, *stop.get().expect("latched video end"));
+        let target_samples = elapsed_samples(t0, *self.stop.get().expect("latched video end"));
         if push_real_audio(
-            &sink,
-            &stop,
-            &mut queued_audio,
+            sink,
+            &self.stop,
+            &mut self.queued_audio,
             &mut pushed_samples,
             target_samples,
             false,
         ) != PushResult::SinkGone
         {
-            let _ = push_silence(&sink, &stop, &mut pushed_samples, target_samples, false);
+            let _ = push_silence(sink, &self.stop, &mut pushed_samples, target_samples, false);
         }
     }
 
-    if let Err(error) = audio_client.stop_stream() {
-        eprintln!("Failed to stop the audio capture: {error}");
-    }
-}
+    fn step(&mut self, sink: &AudioSink, t0: Instant, pushed_samples: &mut u64) -> PushResult {
+        let reopen = self.receive(Duration::from_millis(100));
+        if self.stop.get().is_some() {
+            return PushResult::StopRequested;
+        }
 
-fn drain_capture_packets(
-    capture_client: &wasapi::AudioCaptureClient,
-    queued_audio: &mut VecDeque<u8>,
-    scratch: &mut Vec<u8>,
-    stop: &OnceLock<Instant>,
-) -> Result<(), WasapiError> {
-    while stop.get().is_none() {
-        match capture_client.get_next_packet_size()? {
-            Some(0) | None => return Ok(()),
-            Some(packet_frames) => {
-                scratch.resize(packet_frames as usize * BLOCK_ALIGN, 0);
-                let (frames, buffer_info) = capture_client.read_from_device(scratch)?;
-                let bytes = &scratch[..frames as usize * BLOCK_ALIGN];
-                queue_packet(queued_audio, bytes, buffer_info.flags.silent, stop);
+        trim_excess_audio(&mut self.queued_audio);
+        let target_samples = elapsed_samples(t0, self.source.now());
+        let queued_frames = (self.queued_audio.len() / BLOCK_ALIGN) as u64;
+        let silence_target = target_samples.saturating_sub(queued_frames);
+        if pushed_samples.saturating_add(HYSTERESIS_SAMPLES) < silence_target {
+            match push_silence(sink, &self.stop, pushed_samples, silence_target, true) {
+                PushResult::Continue => {}
+                result => return result,
+            }
+        }
+        let result = push_real_audio(
+            sink,
+            &self.stop,
+            &mut self.queued_audio,
+            pushed_samples,
+            target_samples,
+            true,
+        );
+        if result != PushResult::Continue || !reopen {
+            return result;
+        }
+
+        self.reopen();
+        // The new stream has sound from its opening on. Filling exactly up to
+        // there keeps its first packet from landing early or late.
+        let filled_until = match &self.stream {
+            Some(open) => open.opened_at,
+            None => self.source.now(),
+        };
+        let target_samples = elapsed_samples(t0, filled_until);
+        push_silence(sink, &self.stop, pushed_samples, target_samples, true)
+    }
+
+    // Queues the available packets. Returns true when the stream must be (re)opened.
+    fn receive(&mut self, timeout: Duration) -> bool {
+        let Some(open) = &self.stream else {
+            let until_retry = self.next_poll.saturating_duration_since(self.source.now());
+            let _ = self.source.wait(None, timeout.min(until_retry));
+            return self.source.now() >= self.next_poll;
+        };
+        if let Err(error) = self.source.wait(Some(&open.stream), timeout) {
+            self.lose_stream(error);
+            return true;
+        }
+        let mut changed = false;
+        if self.stop.get().is_none() && self.source.now() >= self.next_poll {
+            // A failed lookup says nothing about the stream that is still open.
+            changed = self.source.default_id().is_ok_and(|id| id != open.id);
+            self.next_poll = self.source.now() + DEVICE_POLL_INTERVAL;
+        }
+        self.drain_packets() || changed
+    }
+
+    // Returns true when the stream failed.
+    fn drain_packets(&mut self) -> bool {
+        let Some(open) = &self.stream else { return false };
+        while self.stop.get().is_none() {
+            match self.source.read_packet(&open.stream, &mut self.scratch) {
+                Ok(None) => break,
+                Ok(Some((length, silent))) => {
+                    queue_packet(&mut self.queued_audio, &self.scratch[..length], silent, &self.stop);
+                }
+                Err(error) => {
+                    self.lose_stream(error);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn lose_stream(&mut self, error: String) {
+        self.lost_since.get_or_insert(self.source.now());
+        self.first_error.get_or_insert(error);
+    }
+
+    fn reopen(&mut self) {
+        // The queue still holds sound for the time up to the latched end.
+        if self.stop.get().is_some() {
+            return;
+        }
+        // Sound of the old device that is not due yet would play over the new one.
+        self.queued_audio.clear();
+        if let Some(old) = self.stream.take() {
+            self.lost_since.get_or_insert(self.source.now());
+            self.source.close(old.stream);
+            // A device that opens but fails at once must not be reopened in a tight loop.
+            self.next_poll = old.opened_at + DEVICE_POLL_INTERVAL;
+        }
+        if self.stop.get().is_some() || self.source.now() < self.next_poll {
+            return;
+        }
+        match self.open() {
+            Ok(opened_at) => {
+                // A device that opened only after the video end stays lost.
+                if self.stop.get().is_none_or(|end| opened_at <= *end) {
+                    self.end_outage(opened_at);
+                }
+            }
+            Err(error) => {
+                self.first_error.get_or_insert(error);
             }
         }
     }
-    Ok(())
+
+    fn open(&mut self) -> Result<Instant, String> {
+        let result = self.source.open();
+        let opened_at = self.source.now();
+        self.next_poll = opened_at + DEVICE_POLL_INTERVAL;
+        let (id, stream) = result?;
+        self.stream = Some(OpenStream { id, opened_at, stream });
+        Ok(opened_at)
+    }
+
+    fn end_outage(&mut self, opened_at: Instant) {
+        let Some(since) = self.lost_since.take() else { return };
+        match self.first_frame.get() {
+            Some(t0) if *t0 < opened_at => {
+                self.lost += opened_at.saturating_duration_since(since.max(*t0));
+            }
+            // Nothing was missing from the video, so this error explains no gap.
+            _ => self.first_error = None,
+        }
+    }
+
+    fn outage_error(&mut self) -> Option<String> {
+        if self.lost_since.is_none() && self.lost < MIN_REPORTED_OUTAGE {
+            return None;
+        }
+        Some(self.first_error.take().unwrap_or_else(|| {
+            "System audio was interrupted while the output device changed".to_string()
+        }))
+    }
+
+    fn close(&mut self) {
+        if let Some(open) = self.stream.take() {
+            self.source.close(open.stream);
+        }
+    }
 }
 
 fn queue_packet(queue: &mut VecDeque<u8>, bytes: &[u8], silent: bool, stop: &OnceLock<Instant>) {
@@ -465,17 +628,6 @@ fn queue_packet(queue: &mut VecDeque<u8>, bytes: &[u8], silent: bool, stop: &Onc
         queue.resize(queue.len().saturating_add(bytes.len()), 0);
     } else {
         queue.extend(bytes);
-    }
-}
-
-fn report_wasapi_error_once(
-    error_sink: &AudioErrorSink,
-    wasapi_error_reported: &mut bool,
-    error: String,
-) {
-    if !*wasapi_error_reported {
-        error_sink(error);
-        *wasapi_error_reported = true;
     }
 }
 
@@ -567,6 +719,8 @@ enum PushResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
     #[test]
     fn audio_cannot_run_past_the_video_end_while_waiting_for_a_device() {
@@ -638,5 +792,372 @@ mod tests {
         expected.resize(PUSH_CHUNK_BYTES + 4 * BLOCK_ALIGN, 0);
         assert_eq!(*bytes.lock().unwrap(), expected);
         assert_eq!(pushed, PUSH_CHUNK_SAMPLES + 4);
+    }
+
+    const A: u8 = 1;
+    const B: u8 = 2;
+    const IDLE: u8 = 3;
+
+    // Time in milliseconds. It moves only inside source calls, so positions are exact.
+    struct Script {
+        defaults: &'static [(u64, u8)],
+        first_frame: u64,
+        stop: u64,
+        stream_fails: Option<u64>,
+        opening_fails: std::ops::Range<u64>,
+        // Extra PCM that device A delivers at 200 ms.
+        burst_frames: u64,
+        // Holds the thread up right after it has read the opening time.
+        delay_after_opening: Duration,
+        // Latches the stop inside the sink call that reaches this position.
+        stop_at_frame: Option<u64>,
+    }
+
+    impl Default for Script {
+        fn default() -> Self {
+            Self {
+                defaults: &[(0, A)],
+                first_frame: 100,
+                stop: 1_100,
+                stream_fails: None,
+                opening_fails: 0..0,
+                burst_frames: 0,
+                delay_after_opening: Duration::ZERO,
+                stop_at_frame: None,
+            }
+        }
+    }
+
+    // The fraction checks that the total is rounded down to a whole sample.
+    const STOP_FRACTION: Duration = Duration::from_micros(333);
+    const OPENING_TIME: Duration = Duration::from_millis(20);
+
+    struct FakeState {
+        script: Script,
+        start: Instant,
+        now: Cell<Duration>,
+        just_opened: Cell<bool>,
+        first_frame: FirstFrameSignal,
+        stop: EndBoundary,
+        log: RefCell<Vec<(u64, String)>>,
+    }
+
+    struct FakeSource(Rc<FakeState>);
+
+    struct FakeStream {
+        device: u8,
+        opened_at: u64,
+        read_until: Cell<Duration>,
+    }
+
+    impl FakeState {
+        fn ms(&self) -> u64 {
+            self.now.get().as_millis() as u64
+        }
+
+        fn advance(&self, time: Duration) {
+            self.now.set(self.now.get() + time);
+            let first_frame = Duration::from_millis(self.script.first_frame);
+            if self.now.get() >= first_frame {
+                let _ = self.first_frame.set(self.start + first_frame);
+            }
+            let stop = Duration::from_millis(self.script.stop) + STOP_FRACTION;
+            if self.now.get() >= stop {
+                let _ = self.stop.set(self.start + stop);
+            }
+        }
+
+        fn default(&self) -> u8 {
+            self.script.defaults.iter().rfind(|(from, _)| *from <= self.ms()).unwrap().1
+        }
+
+        fn log(&self, event: String) {
+            self.log.borrow_mut().push((self.ms(), event));
+        }
+    }
+
+    impl CaptureSource for FakeSource {
+        type Stream = FakeStream;
+
+        fn now(&self) -> Instant {
+            let now = self.0.start + self.0.now.get();
+            if self.0.just_opened.take() {
+                self.0.advance(self.0.script.delay_after_opening);
+            }
+            now
+        }
+
+        fn default_id(&self) -> Result<String, String> {
+            self.0.log("look up".to_string());
+            Ok(self.0.default().to_string())
+        }
+
+        fn open(&self) -> Result<(String, FakeStream), String> {
+            let device = self.0.default();
+            let at = self.0.ms();
+            self.0.log(format!("open {device}"));
+            self.0.advance(OPENING_TIME);
+            if self.0.script.opening_fails.contains(&at) {
+                return Err(format!("opening failed at {at}"));
+            }
+            let stream = FakeStream {
+                device,
+                opened_at: self.0.ms(),
+                read_until: self.0.now.clone(),
+            };
+            self.0.just_opened.set(true);
+            Ok((device.to_string(), stream))
+        }
+
+        fn close(&self, stream: FakeStream) {
+            self.0.log(format!("close {}", stream.device));
+        }
+
+        fn wait(&self, stream: Option<&FakeStream>, timeout: Duration) -> Result<(), String> {
+            let event = Duration::from_millis(10);
+            let has_events = stream.is_some_and(|stream| stream.device != IDLE);
+            self.0.advance(if has_events { event } else { timeout });
+            Ok(())
+        }
+
+        fn read_packet(
+            &self,
+            stream: &FakeStream,
+            scratch: &mut Vec<u8>,
+        ) -> Result<Option<(usize, bool)>, String> {
+            let now = self.0.ms();
+            if let Some(at) = self.0.script.stream_fails {
+                if stream.opened_at < at && at <= now {
+                    return Err(format!("reading failed at {now}"));
+                }
+            }
+            let previous = stream.read_until.replace(self.0.now.get());
+            if stream.device == IDLE || previous == self.0.now.get() {
+                return Ok(None);
+            }
+            let start = self.0.start;
+            let mut frames = elapsed_samples(start + previous, start + self.0.now.get());
+            if stream.device == A && previous.as_millis() < 200 && now >= 200 {
+                frames += self.0.script.burst_frames;
+            }
+            scratch.clear();
+            scratch.resize(frames as usize * BLOCK_ALIGN, stream.device);
+            Ok(Some((scratch.len(), false)))
+        }
+    }
+
+    struct Recorded {
+        // Runs of equal samples in frames, with 0 for silence.
+        runs: Vec<(u8, u64)>,
+        log: Vec<(u64, String)>,
+        errors: Vec<String>,
+    }
+
+    impl Recorded {
+        fn log(&self) -> Vec<(u64, &str)> {
+            self.log.iter().map(|(at, event)| (*at, event.as_str())).collect()
+        }
+
+        fn openings(&self) -> Vec<u64> {
+            let openings = self.log.iter().filter(|(_, event)| event.starts_with("open"));
+            openings.map(|(at, _)| *at).collect()
+        }
+    }
+
+    fn frames(milliseconds: u64) -> u64 {
+        milliseconds * SAMPLE_RATE / 1_000
+    }
+
+    // The part of the last 10 ms event that the stop cuts off.
+    const TAIL: (u8, u64) = (0, 15);
+
+    fn record(script: Script) -> Recorded {
+        let expected_frames = frames(script.stop - script.first_frame) + TAIL.1;
+        let state = Rc::new(FakeState {
+            script,
+            start: Instant::now(),
+            now: Cell::default(),
+            just_opened: Cell::default(),
+            first_frame: FirstFrameSignal::default(),
+            stop: EndBoundary::default(),
+            log: RefCell::default(),
+        });
+        let pcm = Arc::new(Mutex::new(Vec::new()));
+        let output = pcm.clone();
+        let stop = state.stop.clone();
+        let stop_at_frame = state.script.stop_at_frame;
+        let end = state.start + Duration::from_millis(state.script.stop) + STOP_FRACTION;
+        let sink: AudioSink = Arc::new(move |packet| {
+            let mut output = output.lock().unwrap();
+            output.extend_from_slice(packet);
+            if stop_at_frame.is_some_and(|frame| output.len() as u64 / BLOCK_ALIGN as u64 >= frame) {
+                let _ = stop.set(end);
+            }
+            AudioSinkResult::Sent
+        });
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let reported = errors.clone();
+        let error_sink: AudioErrorSink = Arc::new(move |error| reported.lock().unwrap().push(error));
+
+        let source = FakeSource(state.clone());
+        let mut capture = Capture::new(source, state.first_frame.clone(), state.stop.clone());
+        capture.open().unwrap();
+        capture.run(&sink, &error_sink);
+
+        let mut runs: Vec<(u8, u64)> = Vec::new();
+        for frame in pcm.lock().unwrap().chunks(BLOCK_ALIGN) {
+            assert_eq!(frame, [frame[0]; BLOCK_ALIGN]);
+            match runs.last_mut() {
+                Some((value, count)) if *value == frame[0] => *count += 1,
+                _ => runs.push((frame[0], 1)),
+            }
+        }
+        assert_eq!(runs.iter().map(|(_, count)| count).sum::<u64>(), expected_frames);
+        let errors = errors.lock().unwrap().clone();
+        let log = state.log.borrow().clone();
+        Recorded { runs, log, errors }
+    }
+
+    #[test]
+    fn a_new_default_device_replaces_a_healthy_one_without_its_queued_sound() {
+        let recorded = record(Script {
+            defaults: &[(0, A), (450, B)],
+            burst_frames: frames(300),
+            ..Script::default()
+        });
+        assert_eq!(recorded.runs, [(A, frames(420)), (0, frames(20)), (B, frames(560)), TAIL]);
+        assert_eq!(
+            recorded.log(),
+            [
+                (0, "open 1"),
+                (520, "look up"),
+                (520, "close 1"),
+                (520, "open 2"),
+                (1_040, "look up"),
+                (1_110, "close 2"),
+            ]
+        );
+        assert!(recorded.errors.is_empty());
+    }
+
+    #[test]
+    fn a_new_default_device_is_found_while_no_audio_events_arrive() {
+        let recorded = record(Script { defaults: &[(0, IDLE), (450, B)], ..Script::default() });
+        assert_eq!(recorded.runs, [(0, frames(440)), (B, frames(560)), TAIL]);
+        assert_eq!(recorded.openings(), [0, 520]);
+    }
+
+    #[test]
+    fn a_failed_stream_reopens_the_same_device_at_once() {
+        let recorded = record(Script { stream_fails: Some(700), ..Script::default() });
+        assert_eq!(recorded.runs, [(A, frames(590)), (0, frames(30)), (A, frames(380)), TAIL]);
+        assert_eq!(
+            recorded.log(),
+            [(0, "open 1"), (520, "look up"), (700, "close 1"), (700, "open 1"), (1_110, "close 1")]
+        );
+        assert!(recorded.errors.is_empty());
+    }
+
+    #[test]
+    fn a_device_that_fails_right_after_opening_waits_for_the_next_retry() {
+        let recorded = record(Script { stream_fails: Some(300), ..Script::default() });
+        assert_eq!(recorded.runs, [(A, frames(190)), (0, frames(250)), (A, frames(560)), TAIL]);
+        assert_eq!(recorded.openings(), [0, 520]);
+    }
+
+    #[test]
+    fn only_a_long_recovered_outage_is_reported() {
+        let retry = |opening_fails: std::ops::Range<u64>| {
+            record(Script {
+                defaults: &[(0, A), (450, B)],
+                stop: 3_100,
+                opening_fails,
+                ..Script::default()
+            })
+        };
+        let short = retry(500..1_400);
+        assert_eq!(short.runs, [(A, frames(420)), (0, frames(1_060)), (B, frames(1_520)), TAIL]);
+        assert_eq!(short.openings(), [0, 520, 1_040, 1_560]);
+        assert!(short.errors.is_empty());
+
+        let long = retry(500..2_400);
+        assert_eq!(long.runs, [(A, frames(420)), (0, frames(2_100)), (B, frames(480)), TAIL]);
+        assert_eq!(long.openings(), [0, 520, 1_040, 1_560, 2_080, 2_600]);
+        assert_eq!(long.errors, ["opening failed at 520"]);
+    }
+
+    #[test]
+    fn an_outage_that_lasts_until_stop_is_reported() {
+        let recorded = record(Script {
+            stream_fails: Some(700),
+            opening_fails: 700..u64::MAX,
+            ..Script::default()
+        });
+        assert_eq!(recorded.runs, [(A, frames(590)), (0, frames(410) + TAIL.1)]);
+        assert_eq!(recorded.openings(), [0, 700]);
+        assert_eq!(recorded.errors, ["reading failed at 700"]);
+    }
+
+    #[test]
+    fn a_stop_during_reopening_adds_no_sound_from_the_new_device() {
+        let recorded = record(Script {
+            defaults: &[(0, A), (450, B)],
+            stop: 530,
+            ..Script::default()
+        });
+        assert_eq!(recorded.runs, [(A, frames(420)), (0, frames(10) + TAIL.1)]);
+        assert_eq!(recorded.log().last(), Some(&(540, "close 2")));
+        assert_eq!(
+            recorded.errors,
+            ["System audio was interrupted while the output device changed"]
+        );
+    }
+
+    #[test]
+    fn a_delay_after_reopening_does_not_move_the_new_sound() {
+        let recorded = record(Script {
+            defaults: &[(0, A), (450, B)],
+            delay_after_opening: Duration::from_millis(30),
+            ..Script::default()
+        });
+        assert_eq!(recorded.runs, [(A, frames(420)), (0, frames(20)), (B, frames(560)), TAIL]);
+    }
+
+    #[test]
+    fn a_stop_that_meets_a_device_change_is_not_an_outage() {
+        let before_reopening = record(Script {
+            defaults: &[(0, A), (450, B)],
+            stop: 525,
+            burst_frames: frames(300),
+            stop_at_frame: Some(frames(420)),
+            ..Script::default()
+        });
+        assert_eq!(before_reopening.runs, [(A, frames(425) + TAIL.1)]);
+        assert_eq!(before_reopening.openings(), [0]);
+        assert!(before_reopening.errors.is_empty());
+
+        let after_opening = record(Script {
+            defaults: &[(0, A), (450, B)],
+            stop: 545,
+            delay_after_opening: Duration::from_millis(30),
+            ..Script::default()
+        });
+        assert_eq!(after_opening.runs, [(A, frames(420)), (0, frames(25) + TAIL.1)]);
+        assert_eq!(after_opening.openings(), [0, 520]);
+        assert!(after_opening.errors.is_empty());
+    }
+
+    #[test]
+    fn an_outage_counts_only_from_the_first_video_frame() {
+        let recorded = record(Script {
+            first_frame: 1_000,
+            stop: 3_000,
+            stream_fails: Some(60),
+            opening_fails: 500..2_400,
+            ..Script::default()
+        });
+        assert_eq!(recorded.openings(), [0, 520, 1_040, 1_560, 2_080, 2_600]);
+        assert_eq!(recorded.runs, [(0, frames(1_620)), (A, frames(380)), TAIL]);
+        assert!(recorded.errors.is_empty());
     }
 }

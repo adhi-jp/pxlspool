@@ -117,6 +117,7 @@ export function checkDiagnostics(assert) {
     [timedOut, "ロスレス映像のエンコードがタイムアウトしたため、ffmpeg を終了しました: ffmpeg の標準エラー出力は空です。"],
     [noStatus, "FLAC 音声の多重化の終了ステータスを取得できませんでした: os error 5: ffmpeg の標準エラー出力は空です。"],
     [empty, empty],
+    [fromRust(audio, "System audio was interrupted while the output device changed"), "出力デバイスの切り替え中にシステム音声が途切れました。"],
     [wrapped, `録画を開始できませんでした: 既定の音声出力デバイスを取得できませんでした: ${errorDetail}`],
     ["", ""],
     [`Unknown diagnostic / ${failedSave}`, `Unknown diagnostic / ${failedSave}`],
