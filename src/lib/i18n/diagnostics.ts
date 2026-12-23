@@ -16,7 +16,7 @@ const exactMessages = new Map([
   ["The selected region is outside the screen. Select the region again", "選択した範囲が画面の外にあります。範囲を選び直してください。"],
   ["The screen resolution changed and the region no longer fits on the screen, so the recording ended", "画面の解像度が変わり、録画範囲が画面に収まらなくなったため、録画を終了しました。"],
   ["The selected window has already been closed. Refresh the window list and select again", "選択したウィンドウはすでに閉じられています。一覧を更新して選び直してください。"],
-  ["Could not get the selected monitor: Monitor not found. It may have been disconnected. Restart the app and select the monitor again", "選択したモニターが見つかりません。接続が解除された可能性があります。アプリを再起動してモニターを選び直してください。"],
+  ["Could not get the selected monitor: Monitor not found. It may have been disconnected. Refresh the monitor list and select the monitor again", "選択したモニターが見つかりません。接続が解除された可能性があります。モニター一覧を更新して選び直してください。"],
   ["Could not find the main window", "メインウィンドウが見つかりませんでした。"],
   ["The region selection overlay is already open", "範囲選択ウィンドウはすでに開いています。"],
   ["Could not get the position of the selected monitor", "選択したモニターの位置を取得できませんでした。"],
@@ -188,26 +188,56 @@ function localizeMessage(message: string, unwrap = true): string {
   return message;
 }
 
-function localizeRecordingFailure(details: string): string {
-  const reservedOutput = / \/ Output reserved\. Check the file and retry with another name: (\/[\s\S]*)$/.exec(details);
-  if (reservedOutput) {
-    const cause = localizeMessage(details.slice(0, reservedOutput.index));
-    const output = localizeMessage(reservedOutput[0].slice(3));
-    return `録画に失敗しました: ${cause} / ${output}`;
-  }
+type RecordingFailure = {
+  causes: string;
+  recovery?: { label: string; path: string };
+  audio?: { label: string; path: string };
+};
+
+const recordingFailure = "Recording failed: ";
+const videoSaved = "Video saved";
+const outputReserved = "Output reserved. Check the file and retry with another name";
+
+function parseRecordingFailure(message: string): RecordingFailure | null {
+  if (!message.startsWith(recordingFailure)) return null;
+  const details = message.slice(recordingFailure.length);
 
   // Rust joins causes with " / " and appends recovery paths after a named field.
-  const recovery = / \/ (Video saved|Temporary files kept|Check for temporary files): ((?:[a-zA-Z]:[\\/]|[\\/]{2}|\/)[\s\S]*)$/.exec(details);
-  const causes = recovery ? details.slice(0, recovery.index) : details;
+  // The first field wins because a Linux path can contain any of these texts.
+  const field = / \/ (Video saved|Temporary files kept|Check for temporary files|Output reserved\. Check the file and retry with another name): ((?:[a-zA-Z]:[\\/]|[\\/]{2}|\/)[\s\S]*)$/.exec(details);
+  if (!field) return { causes: details };
+  const causes = details.slice(0, field.index);
+  const [, label, path] = field;
+  if (label !== videoSaved) return { causes, recovery: { label, path } };
+
+  // Videos end in .mp4 or .mkv, so only a real note ends with the WAV name.
+  const audio = / \/ (Audio left as WAV|Check for a WAV file): ((?:[a-zA-Z]:[\\/]|[\\/]{2})[\s\S]*\.audio\.tmp\.wav)$/.exec(path);
+  if (!audio) return { causes, recovery: { label, path } };
+  return {
+    causes,
+    recovery: { label, path: path.slice(0, audio.index) },
+    audio: { label: audio[1], path: audio[2] },
+  };
+}
+
+// The path of a video that was saved although its recording reported an error.
+export function savedVideoPath(message: string): string | null {
+  const recovery = parseRecordingFailure(message)?.recovery;
+  return recovery?.label === videoSaved ? recovery.path : null;
+}
+
+function localizeRecordingFailure({ causes, recovery, audio }: RecordingFailure): string {
+  if (recovery?.label === outputReserved) {
+    return `録画に失敗しました: ${localizeMessage(causes)} / ${localizeMessage(`${recovery.label}: ${recovery.path}`)}`;
+  }
+
   const failure = "録画に失敗しました: " + causes.split(" / ").map((part) => localizeMessage(part)).join(" / ");
   if (!recovery) return failure;
-  if (recovery[1] === "Temporary files kept") return `${failure} / 一時ファイルの保存先: ${recovery[2]}`;
-  if (recovery[1] === "Check for temporary files") return `${failure} / 一時ファイルの有無を確認してください: ${recovery[2]}`;
-
-  const audio = / \/ (Audio left as WAV|Check for a WAV file): ((?:[a-zA-Z]:[\\/]|[\\/]{2})[\s\S]*)$/.exec(recovery[2]);
-  if (!audio) return `${failure} / 動画の保存先: ${recovery[2]}`;
-  const label = audio[1] === "Audio left as WAV" ? "音声の WAV ファイル" : "WAV ファイルの有無を確認してください";
-  return `${failure} / 動画の保存先: ${recovery[2].slice(0, audio.index)} / ${label}: ${audio[2]}`;
+  if (recovery.label === "Temporary files kept") return `${failure} / 一時ファイルの保存先: ${recovery.path}`;
+  if (recovery.label === "Check for temporary files") return `${failure} / 一時ファイルの有無を確認してください: ${recovery.path}`;
+  if (!audio) return `${failure} / 動画の保存先: ${recovery.path}`;
+  const label = audio.label === "Audio left as WAV" ? "音声の WAV ファイル" : "WAV ファイルの有無を確認してください";
+  return `${failure} / 動画の保存先: ${recovery.path} / ${label}: ${audio.path}`;
 }
 
 // Hotkey operations can append registration and rollback failures to the primary error.
@@ -216,8 +246,8 @@ const hotkeyFailure = /^(?:Invalid hotkey format: |Could not (?:register the hot
 
 export function localizeDiagnostic(message: string, locale: "en" | "ja"): string {
   if (locale === "en" || message === "") return message;
-  const recordingFailure = "Recording failed: ";
-  if (message.startsWith(recordingFailure)) return localizeRecordingFailure(message.slice(recordingFailure.length));
+  const failure = parseRecordingFailure(message);
+  if (failure) return localizeRecordingFailure(failure);
   if (message.startsWith(en.hotkeyModifierRule) || hotkeyFailure.test(message)) {
     return message.split(hotkeyContinuations).map((part) => localizeMessage(part)).join(" / ");
   }

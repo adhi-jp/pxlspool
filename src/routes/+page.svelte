@@ -4,7 +4,7 @@
   import Icon from "$lib/Icon.svelte";
   import TitleBar from "$lib/TitleBar.svelte";
   import { catalogs, resolveLocale, type LanguagePreference, type Locale } from "$lib/i18n";
-  import { localizeDiagnostic } from "$lib/i18n/diagnostics";
+  import { localizeDiagnostic, savedVideoPath } from "$lib/i18n/diagnostics";
 
   type MonitorInfo = {
     index: number;
@@ -80,8 +80,8 @@
   let captureMode = $state<CaptureMode>("monitor");
   const linux = typeof navigator !== "undefined" && navigator.platform.startsWith("Linux");
   let windowOnly = $state(false);
-  let selectedMonitorIndex = $state<number | undefined>(undefined);
   // null keeps a lost selection distinct from an initially empty list.
+  let selectedMonitorIndex = $state<number | null | undefined>(undefined);
   let selectedWindowHwnd = $state<number | null | undefined>(undefined);
   let selectedRegion = $state<Region | null>(null);
   let selectingRegion = $state(false);
@@ -127,15 +127,28 @@
   let savedPath = $state("");
   let savedByHotkey = $state(false);
   let savedByTimeLimit = $state(false);
-  let errorMessage = $state<string | { selectTarget: CaptureMode }>("");
+  let errorMessage = $state<
+    string | { selectTarget: CaptureMode } | { recordingError: string; revealError: string }
+  >("");
   let warningMessage = $state("");
   let settingsError = $state<string | { saveError: string; reloadError: string }>("");
+  // Separate from settingsError so that saving another setting does not hide it.
+  let hotkeyError = $state("");
   let displayedError = $derived(
     typeof errorMessage === "string"
       ? localizeDiagnostic(errorMessage, locale)
-      : messages.selectTarget[errorMessage.selectTarget],
+      : "selectTarget" in errorMessage
+        ? messages.selectTarget[errorMessage.selectTarget]
+        : `${localizeDiagnostic(errorMessage.recordingError, locale)} / ${localizeDiagnostic(errorMessage.revealError, locale)}`,
   );
+  let recordingError = $derived(
+    typeof errorMessage === "string"
+      ? errorMessage
+      : "recordingError" in errorMessage ? errorMessage.recordingError : "",
+  );
+  let errorVideoPath = $derived(savedVideoPath(recordingError));
   let displayedWarning = $derived(localizeDiagnostic(warningMessage, locale));
+  let displayedHotkeyError = $derived(localizeDiagnostic(hotkeyError, locale));
   let displayedSettingsError = $derived(
     typeof settingsError === "string"
       ? localizeDiagnostic(settingsError, locale)
@@ -150,7 +163,6 @@
   let settingsButton = $state<HTMLButtonElement>();
   let recordButton = $state<HTMLButtonElement>();
   let refreshButton = $state<HTMLButtonElement>();
-  let revealButton = $state<HTMLButtonElement>();
   let settingsHeading = $state<HTMLHeadingElement>();
   let settingsPage = $state<HTMLElement>();
   let contentArea = $state<HTMLElement>();
@@ -366,17 +378,11 @@
     try {
       await queueHotkey(() => invoke("end_hotkey_capture"));
     } catch (error) {
-      settingsError = formatError(error);
+      hotkeyError = formatError(error);
     }
 
     try {
-      monitors = await invoke<MonitorInfo[]>("list_monitors");
-      selectedMonitorIndex = monitors[0]?.index;
-      // Linux returns an empty list when only X11 windows can be recorded.
-      if (monitors.length === 0 && linux) {
-        windowOnly = true;
-        captureMode = "window";
-      }
+      await loadMonitors();
       await loadWindows();
     } catch (error) {
       errorMessage = formatError(error);
@@ -409,10 +415,32 @@
         countdown = Math.ceil(remaining / 1000);
         return;
       }
-      cancelCountdown();
-      void startRecording();
+      clearInterval(timer);
+      countdown = 1;
+      void finishCountdown(timer);
     }, 100);
     countdownTimer = timer;
+  }
+
+  // Another recording can start and end between two polls, so check before starting.
+  // The countdown stays cancellable until the status arrives.
+  async function finishCountdown(timer: typeof countdownTimer) {
+    // Drop the answer of a poll sent before this check.
+    recordingOperation++;
+    let status: RecordingStatus;
+    try {
+      status = await invoke<RecordingStatus>("recording_status");
+    } catch (error) {
+      if (timer !== countdownTimer) return;
+      cancelCountdown();
+      errorMessage = `Could not start recording: ${formatError(error)}`;
+      return;
+    }
+    if (timer !== countdownTimer) return;
+    applyRecordingStatus(status);
+    if (timer !== countdownTimer) return;
+    cancelCountdown();
+    await startRecording();
   }
 
   async function toggleRecording() {
@@ -504,19 +532,45 @@
     await restoreFocus(() => recordButton, returnFocus);
   }
 
-  async function refreshWindows() {
+  async function refreshTargets() {
     const returnFocus = focusedOrNull(refreshButton);
     busy = true;
     errorMessage = "";
 
     try {
-      await loadWindows();
+      // A window-only session shows no monitor controls, so look for monitors here too.
+      if (captureMode !== "window" || windowOnly) await loadMonitors();
+      if (captureMode === "window") await loadWindows();
     } catch (error) {
       errorMessage = formatError(error);
     } finally {
       busy = false;
     }
     await restoreFocus(() => refreshButton, returnFocus);
+  }
+
+  async function loadMonitors() {
+    const previous = monitors;
+    monitors = await invoke<MonitorInfo[]>("list_monitors");
+    // Windows can give another monitor the same number, so the name must match too.
+    const kept = monitors.filter((monitor) =>
+      previous.some(({ index, name }) => index === monitor.index && name === monitor.name));
+    if (selectedMonitorIndex === undefined) {
+      selectedMonitorIndex = monitors[0]?.index;
+    } else if (!kept.some((monitor) => monitor.index === selectedMonitorIndex)) {
+      selectedMonitorIndex = null;
+    }
+    const region = selectedRegion;
+    if (region && !kept.some((monitor) =>
+      monitor.index === region.monitor_index &&
+      region.x + region.width <= monitor.width &&
+      region.y + region.height <= monitor.height
+    )) {
+      selectedRegion = null;
+    }
+    // Linux returns an empty list when only X11 windows can be recorded.
+    windowOnly = linux && monitors.length === 0;
+    if (windowOnly) captureMode = "window";
   }
 
   async function loadWindows() {
@@ -531,7 +585,7 @@
 
   // Wait until the selection overlay closes. On cancel (null), keep the previous region.
   async function selectRegion() {
-    if (selectedMonitorIndex === undefined) return;
+    if (selectedMonitorIndex == null) return;
     selectingRegion = true;
     errorMessage = "";
     try {
@@ -551,7 +605,7 @@
 
   function selectedTarget(): CaptureTarget | undefined {
     if (captureMode === "monitor") {
-      return selectedMonitorIndex === undefined
+      return selectedMonitorIndex == null
         ? undefined
         : { kind: "monitor", monitor_index: selectedMonitorIndex };
     }
@@ -634,6 +688,7 @@
 
     try {
       await invoke("update_settings", { settings: { ...settings } });
+      if (next.hotkey_enabled !== previous.hotkey_enabled) hotkeyError = "";
     } catch (error) {
       const saveError = formatError(error);
       settingsError = saveError;
@@ -658,19 +713,21 @@
     if (page === "settings" && focusLost) returnFocus?.focus();
   }
 
-  async function revealSavedFile() {
-    if (!savedPath) return;
-    const returnFocus = focusedOrNull(revealButton);
+  async function revealFile(path: string, button: HTMLButtonElement) {
+    const returnFocus = focusedOrNull(button);
+    // An error that names a saved video stays visible.
+    const keptError = errorVideoPath === null ? "" : recordingError;
     busy = true;
-    errorMessage = "";
+    errorMessage = keptError;
     try {
-      await invoke("reveal_in_folder", { path: savedPath });
+      await invoke("reveal_in_folder", { path });
     } catch (error) {
-      errorMessage = formatError(error);
+      const revealError = formatError(error);
+      errorMessage = keptError ? { recordingError: keptError, revealError } : revealError;
     } finally {
       busy = false;
     }
-    await restoreFocus(() => revealButton, returnFocus);
+    await restoreFocus(() => button, returnFocus);
   }
 
   function syncElapsedTimer(elapsedMs: number) {
@@ -850,13 +907,14 @@
     hotkeyCapture = "starting";
     hotkeyRuleError = "";
     settingsError = "";
+    hotkeyError = "";
     try {
       await queueHotkey(() => invoke("begin_hotkey_capture"));
       if (isCurrentAttempt(attempt)) hotkeyCapture = "capturing";
     } catch (error) {
       if (isCurrentAttempt(attempt)) {
         hotkeyCapture = "idle";
-        settingsError = formatError(error);
+        hotkeyError = formatError(error);
       }
     }
   }
@@ -870,7 +928,7 @@
     try {
       await queueHotkey(() => invoke("end_hotkey_capture"));
     } catch (error) {
-      settingsError = formatError(error);
+      hotkeyError = formatError(error);
     }
   }
 
@@ -879,6 +937,7 @@
     hotkeyCapture = "applying";
     hotkeyRuleError = "";
     settingsError = "";
+    hotkeyError = "";
     busy = true;
     try {
       const savedSettings = await queueHotkey(() =>
@@ -886,7 +945,7 @@
       );
       replaceSettings(savedSettings);
     } catch (error) {
-      settingsError = formatError(error);
+      hotkeyError = formatError(error);
     } finally {
       busy = false;
       hotkeyCapture = "idle";
@@ -944,6 +1003,31 @@
 <svelte:window onkeydown={(event) => {
   if (countdown && event.key === "Escape") cancelCountdown();
 }} />
+
+{#snippet refreshControl(label: string)}
+  <button
+    type="button"
+    class="secondary refresh"
+    bind:this={refreshButton}
+    aria-label={label}
+    title={label}
+    onclick={refreshTargets}
+  >
+    <Icon name="refresh" />
+  </button>
+{/snippet}
+
+{#snippet openFolder(path: string)}
+  <button
+    type="button"
+    class="secondary"
+    disabled={busy || recording || countdown > 0}
+    onclick={(event) => void revealFile(path, event.currentTarget)}
+  >
+    <Icon name="folderOpen" />
+    {messages.openFolder}
+  </button>
+{/snippet}
 
 <div class="app" class:localizing={!languageReady}>
   <TitleBar
@@ -1018,8 +1102,11 @@
                     </button>
                   {/if}
                   {#if monitors.length === 0}
-                    <option value={undefined}>{messages.noMonitors}</option>
+                    <option value={selectedMonitorIndex}>{messages.noMonitors}</option>
                   {:else}
+                    {#if selectedMonitorIndex === null}
+                      <option value={null} disabled>{messages.selectTarget.monitor}</option>
+                    {/if}
                     {#each monitors as monitor (monitor.index)}
                       <option value={monitor.index}>
                         {monitor.name} ({monitor.width} × {monitor.height})
@@ -1032,7 +1119,7 @@
                     type="button"
                     class="secondary region-button"
                     aria-describedby="region-summary"
-                    disabled={selectedMonitorIndex === undefined}
+                    disabled={selectedMonitorIndex == null}
                     bind:this={regionButton}
                     onclick={() => void selectRegion()}
                   >
@@ -1040,6 +1127,7 @@
                     {currentRegion ? messages.reselectRegion : messages.selectRegion}
                   </button>
                 {/if}
+                {@render refreshControl(messages.refreshMonitors)}
               </div>
               {#if captureMode === "region"}
                 {@const summary = currentRegion
@@ -1074,16 +1162,7 @@
                     {/each}
                   {/if}
                 </select>
-                <button
-                  type="button"
-                  class="secondary refresh"
-                  bind:this={refreshButton}
-                  aria-label={messages.refreshWindows}
-                  title={messages.refreshWindows}
-                  onclick={refreshWindows}
-                >
-                  <Icon name="refresh" />
-                </button>
+                {@render refreshControl(messages.refreshWindows)}
               </div>
               {#if windowOnly && initialized}
                 <p class="target-hint" role="status">
@@ -1102,16 +1181,7 @@
                   {savedPrefix}
                   {savedPath}
                 </p>
-                <button
-                  type="button"
-                  class="secondary"
-                  bind:this={revealButton}
-                  disabled={busy || recording || countdown > 0}
-                  onclick={revealSavedFile}
-                >
-                  <Icon name="folderOpen" />
-                  {messages.openFolder}
-                </button>
+                {@render openFolder(savedPath)}
               </div>
             {/if}
 
@@ -1120,7 +1190,12 @@
             {/if}
 
             {#if displayedError}
-              <p class="error" role="alert">{displayedError}</p>
+              <div class="error error-row">
+                <p role="alert">{displayedError}</p>
+                {#if errorVideoPath !== null}
+                  {@render openFolder(errorVideoPath)}
+                {/if}
+              </div>
             {/if}
           </div>
         {/if}
@@ -1390,6 +1465,9 @@
           </div>
         </fieldset>
 
+        {#if displayedHotkeyError}
+          <p class="error" role="alert">{displayedHotkeyError}</p>
+        {/if}
         {#if displayedSettingsError}
           <p class="error" role="alert">{displayedSettingsError}</p>
         {/if}
@@ -2200,7 +2278,20 @@
     overflow-wrap: anywhere;
   }
 
-  .saved-row .secondary {
+  .error-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+  }
+
+  .error-row p {
+    min-width: 0;
+    flex: 1 1 16rem;
+  }
+
+  .saved-row .secondary,
+  .error-row .secondary {
     margin-left: auto;
   }
 

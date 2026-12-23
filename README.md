@@ -27,12 +27,16 @@ capture native Wayland windows or desktops.
    launching the target with `GDK_BACKEND=x11`, then refresh the list.
    If the selected window disappears from the refreshed list, choose another
    window. Neither the button nor the hotkey starts without a selected target.
+   After you connect, remove or change a monitor, press "Refresh monitor list" in
+   Monitor or Region mode, and choose again if the selected monitor is gone or replaced.
+   In a window-only session, "Refresh window list" also looks for monitors.
    - **Region**: choose a monitor and press "Select region", and the screen of that monitor
      dims. Drag to draw a region, drag inside it to move it, and use the corner and edge
      handles to resize it (arrow keys move it by 1px, with Shift by 10px, and
      Ctrl+arrow keys extend or shrink the right and bottom edges). "Confirm" or Enter confirms,
      Esc cancels. The region width and height are made even (in physical pixels).
-     The selected region is kept until the app exits.
+     The selected region is kept until the app exits, or until a refresh finds that its
+     monitor is gone or replaced, or that the region no longer fits.
 2. If needed, change settings in "Settings". Changes are kept after a restart.
    Selectors and checkboxes save immediately. For the video bitrate and save
    folder, use "Apply" or press Enter to save an edit.
@@ -67,6 +71,7 @@ capture native Wayland windows or desktops.
    During recording the summary shows the requested settings for that session,
    including CLI overrides. When idle it shows the saved settings.
    After stopping, the saved path is shown, and "Open folder" opens the file manager.
+   If an error is reported but the video was saved, "Open folder" appears beside the error.
    Linux shortcuts depend on X11 key delivery. When a Windows or native Wayland
    app has focus, use the GUI button or CLI because the shortcut may never reach X11.
 4. File names are `pxlspool_YYYYMMDD_HHMMSS.mp4` or `pxlspool_YYYYMMDD_HHMMSS.mkv`.
@@ -684,7 +689,7 @@ partial or empty file. An unfinished MP4 may be unplayable.
   H.264 / HEVC ends with an error when the region no longer fits on the screen. Select the region within one
   monitor (a region spanning multiple monitors cannot be selected).
 - **Hotkey conflicts**: if the default Ctrl+Shift+F9 (or the key you set) is used by another app,
-  pxlspool launches without the hotkey (the record button still works).
+  pxlspool launches without the hotkey (the record button still works). "Settings" shows the error.
 - **Closing the window and signing out**: closing the window while recording
   finalizes the recording, then the app exits. The window disappears immediately, and for a lossless
   recording with audio a recovery mux may continue in the background. If finalization

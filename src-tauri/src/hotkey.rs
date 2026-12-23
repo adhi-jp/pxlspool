@@ -122,6 +122,16 @@ impl Lifecycle {
             .map_err(|error| format!("{error} / No hotkey is currently registered"))
     }
 
+    // End any capture, then retry a registration that failed earlier, such as at launch.
+    fn restore(
+        &mut self,
+        settings: &Settings,
+        registrar: &mut impl Registrar,
+    ) -> Result<(), String> {
+        self.end_capture(settings, registrar)?;
+        self.register_stored(settings, registrar)
+    }
+
     fn recover(
         &mut self,
         settings: &Settings,
@@ -149,8 +159,7 @@ impl Lifecycle {
             Err(error) => return Err(self.recover(stored, registrar, error)),
         };
         if parse(&stored.hotkey).ok() == Some(candidate) {
-            self.end_capture(stored, registrar)?;
-            self.register_stored(stored, registrar)?;
+            self.restore(stored, registrar)?;
             return Ok(stored.clone());
         }
         self.capturing = false;
@@ -241,7 +250,7 @@ pub fn end_hotkey_capture(
     hotkeys: State<'_, HotkeyState>,
 ) -> Result<(), String> {
     let mut lifecycle = hotkeys.lock();
-    lifecycle.end_capture(&state.get(), &mut PluginRegistrar(&app))
+    lifecycle.restore(&state.get(), &mut PluginRegistrar(&app))
 }
 
 #[tauri::command(async)]
@@ -628,6 +637,43 @@ mod tests {
         assert!(lifecycle.registered.is_none());
         assert!(registrar.registered.is_empty());
         lifecycle.end_capture(&settings, &mut registrar).unwrap();
+    }
+
+    #[test]
+    fn restoring_retries_a_failed_launch_registration_and_reports_it() {
+        let mut lifecycle = Lifecycle::default();
+        let mut settings = Settings::default();
+        let shortcut = parse(&settings.hotkey).unwrap();
+        let mut registrar = FakeRegistrar {
+            fail_registration: Some(shortcut),
+            ..FakeRegistrar::default()
+        };
+        assert!(lifecycle.register_stored(&settings, &mut registrar).is_err());
+        assert_eq!(
+            lifecycle.restore(&settings, &mut registrar),
+            Err("Registration failed".to_string())
+        );
+        assert!(lifecycle.registered.is_none());
+
+        // A failed restoration after capture is reported once, without a second attempt.
+        lifecycle.begin_capture(&mut registrar).unwrap();
+        registrar.operations.clear();
+        let error = lifecycle.restore(&settings, &mut registrar).unwrap_err();
+        assert!(error.contains("No hotkey is currently registered"));
+        assert_eq!(registrar.operations, vec![Operation::Register(shortcut)]);
+
+        registrar.fail_registration = None;
+        registrar.operations.clear();
+        lifecycle.restore(&settings, &mut registrar).unwrap();
+        lifecycle.restore(&settings, &mut registrar).unwrap();
+        assert_registered(&lifecycle, &registrar, &settings.hotkey);
+        assert_eq!(registrar.operations, vec![Operation::Register(shortcut)]);
+
+        settings.hotkey_enabled = false;
+        lifecycle = Lifecycle::default();
+        registrar.operations.clear();
+        lifecycle.restore(&settings, &mut registrar).unwrap();
+        assert!(registrar.operations.is_empty());
     }
 
     #[test]

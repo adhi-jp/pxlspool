@@ -2,7 +2,7 @@ import { mount, unmount, tick } from "svelte";
 import Page from "../../src/routes/+page.svelte";
 import RegionPage from "../../src/routes/region/+page.svelte";
 import { mock, reset, idle } from "./tauri.mjs";
-import { checkDiagnostics } from "./diagnostics.mjs";
+import { checkDiagnostics, checkSavedVideoPaths } from "./diagnostics.mjs";
 
 // Control the page's real interval callbacks without waiting for wall-clock polls.
 const timers = new Map();
@@ -160,6 +160,42 @@ await test("revealing the saved file returns focus to the reveal button", async 
   assert(document.activeElement === revealButton(), "Reveal lost keyboard focus");
 });
 
+for (const [platform, path, note] of [
+  ["Windows", "C:\\Videos\\out.mkv", " / Audio left as WAV: C:\\Videos\\out.mkv.audio.tmp.wav"],
+  ["Linux", "/home/user/a / b/out.mp4", ""],
+]) {
+  await test(`a video saved despite an error can be revealed on ${platform}`, async () => {
+    const error = `Recording failed: Device removed / Video saved: ${path}${note}`;
+    const alert = () => find('[role="alert"]')?.textContent;
+    await click(find(".record-button"));
+    mock.handlers.set("stop_recording", () => Promise.reject(error));
+    await click(find(".record-button"));
+    mock.status = { ...idle, error, failure_serial: 1 };
+    await poll();
+    assert(alert() === error && revealButton(), "Error or folder action missing");
+    const reveal = deferred();
+    mock.handlers.set("reveal_in_folder", () => reveal.promise);
+    await click(revealButton());
+    assert(argsOf("reveal_in_folder")[0].path === path, `Wrong path: ${argsOf("reveal_in_folder")[0].path}`);
+    assert(alert() === error && revealButton().disabled, "Error vanished or button stayed enabled during reveal");
+    await frame();
+    reveal.reject("Could not open the save folder: denied");
+    await settle();
+    assert(alert() === `${error} / Could not open the save folder: denied`, `Reveal failure replaced the error: ${alert()}`);
+    assert(document.activeElement === revealButton(), "Reveal lost keyboard focus");
+    mock.handlers.set("reveal_in_folder", () => {});
+    await click(revealButton());
+    assert(argsOf("reveal_in_folder")[1].path === path && alert() === error, "Retry lost the path or the error");
+  });
+}
+
+await test("an error without a saved video offers no folder action", async () => {
+  const error = "Recording failed: Device removed / Temporary files kept: C:\\Videos\\out.mkv.video.tmp.mkv";
+  mock.status = { ...idle, error, failure_serial: 1 };
+  await poll();
+  assert(find('[role="alert"]')?.textContent === error && !revealButton(), "Folder action offered for temporary files");
+});
+
 await test("record button leaves focus alone when the user moved it during start", async () => {
   const start = deferred();
   mock.handlers.set("start_recording", () => start.promise);
@@ -231,6 +267,80 @@ for (const action of ["button", "Escape", "settings", "external start"]) {
     assert(!countdownTimer() && !argsOf("start_recording").length, "Pending start survived cancellation");
   }, { setup: () => { mock.settings.start_countdown = true; } });
 }
+
+// Press the record button, then run the countdown past its deadline.
+async function expireCountdown() {
+  let now = 0;
+  Object.defineProperty(performance, "now", { configurable: true, value: () => now });
+  try {
+    await click(find(".record-button"));
+    now = 3000;
+    countdownTimer().callback();
+    await settle();
+  } finally {
+    delete performance.now;
+  }
+}
+const withCountdown = { setup: () => { mock.settings.start_countdown = true; } };
+
+for (const [result, status, visible] of [
+  ["was saved", { saved_path: savedFile }, () => find(".saved")?.textContent.includes(savedFile)],
+  ["failed", { error: "Capture failed", failure_serial: 1 }, () => find('[role="alert"]')?.textContent === "Capture failed"],
+  ["is still running", { recording: true }, () => find(".record-button").textContent.includes("Stop recording")],
+]) {
+  await test(`an expired countdown does not start when an unseen recording ${result}`, async () => {
+    mock.status = { ...idle, ...status };
+    await expireCountdown();
+    assert(!argsOf("start_recording").length, "A second recording started");
+    assert(!countdownTimer() && !find(".record-button").textContent.includes("Cancel"), "Countdown is still pending");
+    assert(visible(), "The other recording's result is hidden");
+  }, withCountdown);
+}
+
+await test("an expired countdown starts when the last result was already shown", async () => {
+  mock.status = { ...idle, saved_path: savedFile };
+  await poll();
+  await expireCountdown();
+  assert(argsOf("start_recording").length === 1, "The requested recording did not start");
+}, withCountdown);
+
+await test("a failed status check at countdown expiry reports that recording did not start", async () => {
+  mock.handlers.set("recording_status", () => Promise.reject("IPC failed"));
+  await expireCountdown();
+  assert(!argsOf("start_recording").length, "Recording started without a status");
+  assert(find('[role="alert"]')?.textContent === "Could not start recording: IPC failed", "The lost start was not reported");
+  assert(find(".record-button").textContent.includes("Start in 3s"), "The start cannot be retried");
+}, withCountdown);
+
+for (const action of ["button", "Escape", "settings"]) {
+  await test(`${action} still cancels while an expired countdown checks the status`, async () => {
+    const status = deferred();
+    mock.handlers.set("recording_status", () => status.promise);
+    await expireCountdown();
+    const button = find(".record-button");
+    assert(button.textContent.includes("Cancel") && !argsOf("start_recording").length, "Started before the status arrived");
+    if (action === "button") await click(button);
+    if (action === "Escape") window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    if (action === "settings") await click(gear());
+    status.resolve({ ...idle });
+    await settle();
+    assert(!argsOf("start_recording").length, "Cancelled countdown started a recording");
+  }, withCountdown);
+}
+
+await test("a poll sent before the countdown expired cannot replace the newer result", async () => {
+  const stale = deferred();
+  mock.handlers.set("recording_status", () => stale.promise);
+  await poll();
+  const newer = "C:\\Videos\\newer.mp4";
+  mock.handlers.set("recording_status", () => ({ ...idle, saved_path: newer }));
+  await expireCountdown();
+  assert(find(".saved")?.textContent.includes(newer), "The newer result is hidden");
+  stale.resolve({ ...idle, saved_path: savedFile });
+  await settle();
+  assert(find(".saved")?.textContent.includes(newer), "A stale poll replaced the newer result");
+  assert(!argsOf("start_recording").length && !countdownTimer(), "A recording started or is still pending");
+}, withCountdown);
 
 await test("Japanese countdown fits the minimum window and cleans up on unmount", () =>
   atAppSize(320, 200, async (app) => {
@@ -435,6 +545,32 @@ await test("ordinary settings save preserves control focus", async () => {
   await settle();
   assert(document.activeElement === checkbox, "Ordinary save lost keyboard focus");
 });
+
+const settingsAlerts = () => [...document.querySelectorAll('.settings-page > [role="alert"]')].map((alert) => alert.textContent);
+const hotkeyFailure = "Could not register the hotkey: in use";
+const failedHotkey = { setup: () => mock.handlers.set("end_hotkey_capture", () => Promise.reject(hotkeyFailure)) };
+const settingsCheckbox = (label) => [...document.querySelectorAll(".checkbox")]
+  .find((item) => item.textContent.trim().startsWith(label)).querySelector("input");
+
+await test("a launch hotkey error survives unrelated saves and clears once a hotkey applies", async () => {
+  await click(gear());
+  assert(same(settingsAlerts(), [hotkeyFailure]), "Launch error missing");
+  await click(settingsCheckbox("Include cursor"));
+  assert(same(settingsAlerts(), [hotkeyFailure]), "An unrelated save hid the hotkey error");
+  mock.handlers.set("update_settings", () => Promise.reject("Save failed"));
+  await click(settingsCheckbox("Include cursor"));
+  assert(same(settingsAlerts(), [hotkeyFailure, "Save failed"]), `Wrong errors: ${settingsAlerts()}`);
+  await click(settingsCheckbox("Enable hotkey"));
+  assert(settingsAlerts().includes(hotkeyFailure), "A failed switch-off hid the hotkey error");
+  await click([...document.querySelectorAll("button")].find((button) => button.textContent.trim() === "Reset to default"));
+  assert(mock.calls.includes("apply_hotkey") && !settingsAlerts().length, "Errors survived a successful apply");
+}, failedHotkey);
+
+await test("switching the hotkey off clears its launch error", async () => {
+  await click(gear());
+  await click(settingsCheckbox("Enable hotkey"));
+  assert(mock.settings.hotkey_enabled === false && !settingsAlerts().length, "Error survived switching the hotkey off");
+}, failedHotkey);
 
 const saveDirApplied = () => argsOf("update_settings").map((args) => args.settings.save_dir);
 
@@ -741,6 +877,93 @@ await test("refreshing after a window closes requires a new selection", async ()
   assert(argsOf("start_recording")[0].target.hwnd === 43, "Button and shortcut disagree");
 });
 
+const refreshMonitors = () => find('button[aria-label="Refresh monitor list"]');
+const monitorPicker = () => find("#monitor");
+const chooseMonitor = async (index) => {
+  monitorPicker().selectedIndex = index;
+  monitorPicker().dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+};
+const monitorSizes = (...sizes) => () => sizes.map(([index, width, height]) => ({ index, name: `Monitor ${index}`, width, height }));
+
+await test("refreshing monitors keeps a connected selection and returns focus", async () => {
+  await chooseMonitor(1);
+  const refresh = deferred();
+  mock.handlers.set("list_monitors", () => refresh.promise);
+  await click(refreshMonitors());
+  assert(find("fieldset.target").disabled, "Refresh did not disable the target controls");
+  await frame();
+  assert(document.activeElement !== refreshMonitors(), "Focus was not lost during refresh");
+  refresh.resolve(monitorSizes([2, 1280, 720], [3, 800, 600])());
+  await settle();
+  assert(document.activeElement === refreshMonitors(), "Refresh lost keyboard focus");
+  assert(same(hotkeyTarget(), { kind: "monitor", monitor_index: 2 }), "Refresh changed the selected monitor");
+  assert(monitorPicker().selectedOptions[0].textContent.includes("1280 × 720"), "Monitor size is stale");
+  assert(monitorPicker().options.length === 2, "Monitor list is stale");
+}, { setup: twoMonitors });
+
+await test("refreshing after a monitor is removed requires a new selection", async () => {
+  await chooseMonitor(1);
+  mock.handlers.set("list_monitors", monitorSizes([1, 1920, 1080]));
+  await click(refreshMonitors());
+  assert(monitorPicker().selectedOptions[0]?.textContent.trim() === "Select a monitor to record", "Missing selection prompt");
+  assert(hotkeyTarget() === null && find(".record-button").disabled, "Another monitor was selected silently");
+  await click(modeRadio("region"));
+  assert(regionButton().disabled, "Region selection enabled without a monitor");
+  await chooseMonitor(1);
+  await click(modeRadio("monitor"));
+  assert(same(hotkeyTarget(), { kind: "monitor", monitor_index: 1 }) && !find(".record-button").disabled, "Cannot select the remaining monitor");
+}, { setup: twoMonitors });
+
+for (const [change, name, width, kept] of [
+  ["another monitor takes its number", "Dock", 1920, false],
+  ["only its size changes", "Monitor 1", 1600, true],
+]) {
+  await test(`refreshing monitors ${kept ? "keeps" : "clears"} the selection and region when ${change}`, async () => {
+    await click(modeRadio("region"));
+    mock.handlers.set("select_region", () => firstRegion);
+    await click(regionButton());
+    await click(modeRadio("monitor"));
+    mock.handlers.set("list_monitors", () => [{ index: 1, name, width, height: 1080 }]);
+    await click(refreshMonitors());
+    assert(same(hotkeyTarget(), kept ? { kind: "monitor", monitor_index: 1 } : null), "Wrong monitor after refresh");
+    if (!kept) {
+      assert(monitorPicker().selectedOptions[0]?.textContent.trim() === "Select a monitor to record", "Missing selection prompt");
+      await chooseMonitor(1);
+    }
+    await click(modeRadio("region"));
+    assert(same(hotkeyTarget(), kept ? { kind: "region", ...firstRegion } : null), "Wrong region after refresh");
+  }, { setup: twoMonitors });
+}
+
+await test("a failed monitor refresh keeps the list and shows the error", async () => {
+  mock.handlers.set("list_monitors", () => Promise.reject("Could not get the monitor list: denied"));
+  await click(refreshMonitors());
+  assert(find('[role="alert"]')?.textContent === "Could not get the monitor list: denied", "Refresh failure missing");
+  assert(same(hotkeyTarget(), { kind: "monitor", monitor_index: 1 }), "Refresh failure lost the selection");
+});
+
+for (const [change, sizes, kept] of [
+  ["still fits", [[1, 1380, 920], [2, 2560, 1440]], true],
+  ["is too wide", [[1, 1378, 920], [2, 2560, 1440]], false],
+  ["is too tall", [[1, 1380, 918], [2, 2560, 1440]], false],
+  ["lost its monitor", [[2, 2560, 1440]], false],
+]) {
+  await test(`refreshing monitors ${kept ? "keeps" : "drops"} a region that ${change}`, async () => {
+    await click(modeRadio("region"));
+    mock.handlers.set("select_region", () => firstRegion);
+    await click(regionButton());
+    mock.handlers.set("list_monitors", monitorSizes(...sizes));
+    await click(refreshMonitors());
+    // A region of a monitor that comes back must not return either.
+    twoMonitors();
+    await click(refreshMonitors());
+    if (monitorPicker().value !== "1") await chooseMonitor(1);
+    assert(same(hotkeyTarget(), kept ? { kind: "region", ...firstRegion } : null), "Wrong region after refresh");
+    assert(find(".record-button").disabled === !kept, "Wrong recording state after refresh");
+  }, { setup: twoMonitors });
+}
+
 await test("CLI overrides appear only during the recording", async () => {
   const summary = () => find(".summary").textContent;
   const original = summary();
@@ -796,6 +1019,25 @@ await test("a window-only Linux session starts with a recordable X11 window", as
   await click(find(".record-button"));
   assert(same(argsOf("start_recording")[0]?.target, target), "Recording did not use the selected X11 window");
 }, { setup: windowOnlySession });
+
+await test("a window-only Linux session offers monitors once a refresh finds one", async () => {
+  mock.handlers.set("list_monitors", monitorSizes([7, 1920, 1080]));
+  await click(find(".refresh"));
+  assert(modeRadio("window")?.checked && modeRadio("monitor") && !find(".target-hint"), "Monitor modes stayed hidden");
+  assert(document.activeElement === find(".refresh"), "Refresh lost keyboard focus");
+  assert(same(hotkeyTarget(), { kind: "window", hwnd: 42 }), "Refresh changed the selected window");
+  await click(modeRadio("monitor"));
+  assert(same(hotkeyTarget(), { kind: "monitor", monitor_index: 7 }), "The new monitor cannot be recorded");
+}, { setup: windowOnlySession });
+
+await test("Linux switches to current windows when a refresh finds no monitor", async () => {
+  mock.handlers.set("list_monitors", () => []);
+  mock.handlers.set("list_windows", () => [{ hwnd: 42, title: "Window" }, { hwnd: 43, title: "New" }]);
+  await click(refreshMonitors());
+  assert(find("#window")?.options.length === 2 && !modeRadio("monitor"), "Window-only selection missing or stale");
+  assert(document.activeElement === find('button[aria-label="Refresh window list"]'), "Refresh lost keyboard focus");
+  assert(same(hotkeyTarget(), { kind: "window", hwnd: 42 }), "The removed monitor is still the hotkey target");
+}, { setup: () => { mock.platform = "Linux x86_64"; } });
 
 await test("an empty window-only session explains how to refresh and clears its hotkey", () => atAppSize(320, 200, async (app) => {
   assert(document.documentElement.lang === "ja", "Japanese language was not applied");
@@ -1159,6 +1401,21 @@ for (const [width, height] of [[320, 200], [420, 336]]) {
   }));
 }
 
+for (const language of ["en", "ja"]) {
+  await test(`region and refresh controls fit side by side in ${language}`, () => atAppSize(320, 200, async (app) => {
+    await click(modeRadio("region"));
+    const refresh = find(".refresh");
+    assert(refresh?.getAttribute("aria-label") === (language === "ja" ? "モニター一覧を更新" : "Refresh monitor list") &&
+      refresh.title === refresh.getAttribute("aria-label"), "Wrong refresh name");
+    const content = find(".content");
+    refresh.scrollIntoView({ block: "nearest" });
+    const boxes = [monitorPicker(), regionButton(), refresh].map((control) =>
+      visibleBox(control, content.getBoundingClientRect(), control.id || control.textContent.trim() || "Refresh"));
+    assert(boxes[0].width >= 64 && !overlap(boxes[0], boxes[1]) && !overlap(boxes[1], boxes[2]), "Region controls are cramped");
+    assert(app.scrollWidth === app.clientWidth && content.scrollWidth === content.clientWidth, "Recorder scrolls sideways");
+  }), { setup: () => { mock.settings.language = language; } });
+}
+
 await test("a focused target fits and recording controls stay visible while content scrolls", () =>
   atAppSize(320, 200, async (app) => {
     await click(modeRadio("region"));
@@ -1241,6 +1498,7 @@ for (const ratio of [1, 1.5]) {
 }
 
 await test("localized diagnostics match Rust messages and preserve file details", () => checkDiagnostics(assert));
+await test("saved video paths are taken only from errors that name one", () => checkSavedVideoPaths(assert));
 
 await test("Japanese recording status preserves the warning values, save path and announcement", async () => {
   const warning = "The recording is expected to exceed 4 GiB (about 5.2 GiB at the limit of 3600 seconds). Review --max-duration";

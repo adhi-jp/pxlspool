@@ -1478,7 +1478,7 @@ pub(crate) fn find_monitor(monitor_index: usize) -> Result<Monitor, String> {
         .into_iter()
         .find(|monitor| monitor.index().ok() == Some(monitor_index))
         .ok_or_else(|| {
-            "Could not get the selected monitor: Monitor not found. It may have been disconnected. Restart the app and select the monitor again"
+            "Could not get the selected monitor: Monitor not found. It may have been disconnected. Refresh the monitor list and select the monitor again"
                 .to_string()
         })
 }

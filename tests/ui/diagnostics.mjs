@@ -6,7 +6,7 @@ import linux from "../../src-tauri/src/recording/linux.rs?raw";
 import region from "../../src-tauri/src/region.rs?raw";
 import settings from "../../src-tauri/src/settings.rs?raw";
 import x11 from "../../src-tauri/src/x11.rs?raw";
-import { localizeDiagnostic } from "../../src/lib/i18n/diagnostics.ts";
+import { localizeDiagnostic, savedVideoPath } from "../../src/lib/i18n/diagnostics.ts";
 
 /** @param {(condition: boolean, message: string) => void} assert */
 export function checkDiagnostics(assert) {
@@ -67,6 +67,8 @@ export function checkDiagnostics(assert) {
   const missingAudio = fromRust(audio, "Could not get the default audio output device: {error}", errorDetail);
   const wrapped = fromRust(recording, "Could not start recording: {audio_error}", missingAudio);
 
+  // Linux allows a file name that looks like the WAV note.
+  const wavLikePath = "//home/user/a / Audio left as WAV: //b/録画.mp4";
   const linuxPath = "/home/user/ビデオ / Could not create the output file: 録画.mp4";
   const logCause = fromRust(recording, "Could not save the input log: {detail}", errorDetail);
   const logFailure = fromRust(recording, "Recording failed: {cause} / Video saved: {path}", logCause, linuxPath);
@@ -87,6 +89,7 @@ export function checkDiagnostics(assert) {
     [fromRust(settings, "The video bitrate must be from 500 to 200000 kbps"), "映像ビットレートは 500～200000 kbps にしてください。"],
     [fromRust(recording, "Already recording"), "すでに録画中です。"],
     [fromRust(recording, "The selected window has already been closed. Refresh the window list and select again"), "選択したウィンドウはすでに閉じられています。一覧を更新して選び直してください。"],
+    [fromRust(recording, "Could not get the selected monitor: Monitor not found. It may have been disconnected. Refresh the monitor list and select the monitor again"), "選択したモニターが見つかりません。接続が解除された可能性があります。モニター一覧を更新して選び直してください。"],
     [fromRust(region, "Could not open the region selection: {error}", errorDetail), `範囲選択を開けませんでした: ${errorDetail}`],
     [fromRust(x11, "Only X11 windows can be recorded on XWayland"), "XWayland では X11 ウィンドウを録画できます。"],
     [fromRust(linux, "Resize the two-pixel window before recording lossless video"), "1×2 または 2×1 ピクセルのウィンドウは、サイズを変更してからロスレスで録画してください。"],
@@ -108,6 +111,7 @@ export function checkDiagnostics(assert) {
     [recovered, `録画に失敗しました: PCM 音声ファイルを確定できませんでした: 残りの PCM 音声を WAV ファイルに書き込めませんでした: ${errorDetail} / WAV の長さが一致しなかったため、動画に記録済みの音声を残しました。 / 動画の保存先: ${video} / 音声の WAV ファイル: ${wav}`],
     [uncSaved, `録画に失敗しました: ${errorDetail} / 動画の保存先: ${unc} / 音声の WAV ファイル: ${unc}.audio.tmp.wav`],
     [checkWav, `録画に失敗しました: ${errorDetail} / 動画の保存先: ${video} / WAV ファイルの有無を確認してください: ${wav}`],
+    [`Recording failed: ${errorDetail} / Video saved: ${wavLikePath}`, `録画に失敗しました: ${errorDetail} / 動画の保存先: ${wavLikePath}`],
     [losslessFailure, `FLAC 音声の多重化に失敗しました (exit code: 1): ${ffmpegDetail}`],
     [failedEncode, "ロスレス映像のエンコードに失敗しました (exit code: 1): ffmpeg の標準エラー出力は空です。"],
     [timedOut, "ロスレス映像のエンコードがタイムアウトしたため、ffmpeg を終了しました: ffmpeg の標準エラー出力は空です。"],
@@ -121,4 +125,31 @@ export function checkDiagnostics(assert) {
     assert(localizeDiagnostic(message, "ja") === expected, `Incorrect Japanese display: ${message}`);
     assert(localizeDiagnostic(message, "en") === message, `English diagnostic changed: ${message}`);
   }
+}
+
+/** @param {(condition: boolean, message: string) => void} assert */
+export function checkSavedVideoPaths(assert) {
+  const cause = "Lossless encoding could not keep up / Failed to capture system audio: 0x88890004";
+  const windowsPaths = ["C:\\Videos\\録画.mkv", "D:/a / b/out.mkv", "\\\\server\\share\\out.mkv", "//server/share/out.mkv"];
+  const linuxPaths = [
+    "/home/user/out.mp4", "/a / b/out.mkv", "//a / Audio left as WAV: //b/out.mkv",
+    "/a / Video saved: /b.mp4", "/a / Temporary files kept: /b.mp4",
+  ];
+  for (const path of [...windowsPaths, ...linuxPaths]) {
+    const message = `Recording failed: ${cause} / Video saved: ${path}`;
+    assert(savedVideoPath(message) === path, `Wrong path from: ${message}`);
+  }
+  for (const path of windowsPaths) {
+    for (const note of ["Audio left as WAV", "Check for a WAV file"]) {
+      const message = `Recording failed: ${cause} / Video saved: ${path} / ${note}: ${path}.audio.tmp.wav`;
+      assert(savedVideoPath(message) === path, `Wrong path from: ${message}`);
+    }
+  }
+  for (const message of [
+    "", cause, "Already recording",
+    "Recording failed: Device removed",
+    "Recording failed: Device removed / Temporary files kept: C:\\out.mkv.video.tmp.mkv / C:\\out.mkv.audio.tmp.wav",
+    "Recording failed: Device removed / Check for temporary files: C:\\out.mkv.video.tmp.mkv",
+    "Recording failed: Failed / Output reserved. Check the file and retry with another name: /a / Video saved: /b.mp4",
+  ]) assert(savedVideoPath(message) === null, `Unexpected path from: ${message}`);
 }
