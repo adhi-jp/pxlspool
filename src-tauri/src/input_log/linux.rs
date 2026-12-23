@@ -7,9 +7,13 @@ use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
 use x11rb::protocol::ErrorKind;
 use x11rb::protocol::xinput::{ConnectionExt as _, Device, EventMask, XIEventMask};
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, InputFocus, Mapping, Window};
+use x11rb::protocol::xproto::{
+    AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask as CoreMask, InputFocus, Mapping,
+    PropMode, Window, WindowClass,
+};
 use x11rb::protocol::Event as XEvent;
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
 use super::{keys, Button, Capture, Clock, Event, Key, Keys, Pointer, Position, STALE_MS};
 
@@ -48,6 +52,13 @@ impl Target {
         if (version.major_version, version.minor_version) < (2, 1) {
             return Err("The input log requires XInput 2.1 or later".into());
         }
+        let started = Instant::now();
+        // The smallest local-minus-server time seen, in wrapping milliseconds.
+        let mut delay = None;
+        if self.window.is_some() {
+            // Before the mapping queries and the event selection, because this discards events.
+            measure_delay(&connection, root, started, &mut delay)?;
+        }
         let mut mapping = connection.get_pointer_mapping()?.reply()?.map;
         let mut keysyms = keyboard_mapping(&connection)?;
         connection.xinput_xi_select_events(root, &[EventMask {
@@ -64,9 +75,6 @@ impl Target {
         }
         ready.send(())?;
 
-        let started = Instant::now();
-        // The smallest local-minus-server time seen, in wrapping milliseconds.
-        let mut delay = None;
         let mut next = Instant::now() + capture.tick;
         while !capture.stopped() {
             let now = Instant::now();
@@ -148,6 +156,29 @@ impl Target {
     }
 }
 
+// Without this the first key would set its own baseline and pass however late it is.
+// A slow round trip gives a larger delay, which only makes the check more lenient.
+fn measure_delay(connection: &RustConnection, root: Window, started: Instant, delay: &mut Option<u32>)
+    -> Result<(), Error>
+{
+    let window = connection.generate_id()?;
+    connection.create_window(0, window, root, 0, 0, 1, 1, 0, WindowClass::INPUT_ONLY, 0,
+        &CreateWindowAux::new().event_mask(CoreMask::PROPERTY_CHANGE))?.check()?;
+    for _ in 0..5 {
+        // The checked reply follows the event, so the event is already queued.
+        connection.change_property8(PropMode::REPLACE, window, AtomEnum::WM_NAME,
+            AtomEnum::STRING, b"")?.check()?;
+        let now = started.elapsed().as_millis() as u32;
+        while let Some(event) = connection.poll_for_event()? {
+            if let XEvent::PropertyNotify(event) = event {
+                fresh(delay, now, event.time);
+            }
+        }
+    }
+    connection.destroy_window(window)?.check()?;
+    Ok(())
+}
+
 // Server and local clocks have different origins, so compare with the fastest delivery seen.
 fn fresh(delay: &mut Option<u32>, now: u32, sent: u32) -> bool {
     let current = now.wrapping_sub(sent);
@@ -227,12 +258,11 @@ mod tests {
     use crate::input_log::Press;
     use x11rb::protocol::xinput::KeyEventFlags;
     use x11rb::protocol::xproto::{
-        CreateWindowAux, EventMask as CoreMask, GrabMode, GrabStatus, PropMode, WindowClass,
+        GrabMode, GrabStatus,
         BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
         MOTION_NOTIFY_EVENT,
     };
     use x11rb::protocol::xtest::ConnectionExt as _;
-    use x11rb::wrapper::ConnectionExt as _;
 
     #[test]
     fn a_key_delivered_late_is_not_fresh_whatever_the_clock_origins() {
@@ -360,6 +390,16 @@ mod tests {
         assert_eq!(next(), "focus false");
         focus(child)?;
         assert_eq!(next(), "focus true");
+        // The reader cannot see this visit to another window, so the age of the
+        // very first key has to give it away.
+        conn.grab_server()?.check()?;
+        std::thread::sleep(Duration::from_millis(100));
+        focus(other)?;
+        key(43, true)?;
+        key(43, false)?;
+        focus(child)?;
+        std::thread::sleep(Duration::from_millis(200));
+        conn.ungrab_server()?.check()?;
         key(38, true)?;
         key(38, false)?;
         let sample = rx.iter().find(|sample| matches!(sample.event, Event::Key(..))).unwrap();

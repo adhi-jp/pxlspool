@@ -67,6 +67,10 @@ export function checkDiagnostics(assert) {
   const missingAudio = fromRust(audio, "Could not get the default audio output device: {error}", errorDetail);
   const wrapped = fromRust(recording, "Could not start recording: {audio_error}", missingAudio);
 
+  const stall = fromRust(linux, "FFmpeg stopped adding video frames. The system clock may have been set back or the audio source may have stalled");
+  const linuxFailure = (detail) =>
+    fromRust(linux, "FFmpeg failed. Check X11 capture, fd output and the selected codec: {detail}", detail);
+
   // Linux allows a file name that looks like the WAV note.
   const wavLikePath = "//home/user/a / Audio left as WAV: //b/録画.mp4";
   const linuxPath = "/home/user/ビデオ / Could not create the output file: 録画.mp4";
@@ -77,7 +81,7 @@ export function checkDiagnostics(assert) {
     translated.includes(errorDetail) && translated.endsWith(linuxPath), "Input log translation lost detail or path");
   assert(localizeDiagnostic(logFailure, "en") === logFailure, "English input log failure changed");
   const startFfmpegError = fromRust(linux, "Could not run FFmpeg. Install ffmpeg on PATH: {detail}", errorDetail);
-  const linuxRecordingFailure = fromRust(linux, "Recording failed: {error} / Output reserved. Check the file and retry with another name: {path}", startFfmpegError, linuxPath);
+  const linuxRecordingFailure = fromRust(linux, "Recording failed: {detail} / Output reserved. Check the file and retry with another name: {path}", startFfmpegError, linuxPath);
   const linuxAudioError = fromRust(
     linux,
     "FFmpeg failed. Check X11 capture, fd output and the selected codec. For audio, check the PulseAudio playback monitor or use --audio off: {detail}",
@@ -97,6 +101,8 @@ export function checkDiagnostics(assert) {
     [fromRust(x11, "The selected X11 window is unavailable. Refresh the window list and select again"), "選択した X11 ウィンドウを利用できません。一覧を更新して選び直してください。"],
     [fromRust(x11, "Could not connect to X11: {error}", errorDetail), `X11 に接続できませんでした: ${errorDetail}`],
     [linuxRecordingFailure, `録画に失敗しました: FFmpeg を実行できませんでした。ffmpeg をインストールして PATH に追加してください: ${errorDetail} / 出力ファイルを確保しました。ファイルを確認し、別のファイル名でやり直してください: ${linuxPath}`],
+    [linuxFailure(stall), "FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください: FFmpeg による映像の記録が止まりました。システムの時計が戻されたか、音声の入力元が停止した可能性があります"],
+    [linuxFailure(`${stall}: ${ffmpegDetail}`), `FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください: FFmpeg による映像の記録が止まりました。システムの時計が戻されたか、音声の入力元が停止した可能性があります: ${ffmpegDetail}`],
     [linuxAudioError, `FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください。音声については PulseAudio の再生モニターを確認してください。音声が不要な場合は --audio off を指定してください: ${ffmpegDetail}`],
     [failedSave, `設定を保存できませんでした: ${errorDetail}`],
     [fromRust(hotkey, "A hotkey must include Ctrl, Alt, Shift, or Win (F13 to F24 can be used alone)"), "Ctrl、Alt、Shift、Win のいずれかが必要です（F13～F24 は単独で使用できます）"],

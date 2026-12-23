@@ -80,8 +80,7 @@ const detailLabels = new Map([
   ["Could not create the output file", "出力ファイルを作成できませんでした"],
   ["The output file already exists", "出力ファイルはすでに存在します"],
   ["Could not run FFmpeg. Install ffmpeg on PATH", "FFmpeg を実行できませんでした。ffmpeg をインストールして PATH に追加してください"],
-  ["FFmpeg failed. Check X11 capture, fd output and the selected codec", "FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください"],
-  ["FFmpeg failed. Check X11 capture, fd output and the selected codec. For audio, check the PulseAudio playback monitor or use --audio off", "FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください。音声については PulseAudio の再生モニターを確認してください。音声が不要な場合は --audio off を指定してください"],
+  ["FFmpeg stopped adding video frames. The system clock may have been set back or the audio source may have stalled", "FFmpeg による映像の記録が止まりました。システムの時計が戻されたか、音声の入力元が停止した可能性があります"],
   ["The recording output is empty or has been replaced", "録画の出力ファイルが空か、置き換えられています"],
   ["Output reserved. Check the file and retry with another name", "出力ファイルを確保しました。ファイルを確認し、別のファイル名でやり直してください"],
   ["Could not start the video keep-alive thread", "映像の維持処理スレッドを開始できませんでした"],
@@ -124,6 +123,8 @@ const wrapperLabels = new Map([
   ["Could not start recording", "録画を開始できませんでした"],
   ["Failed to stop the audio capture", "音声キャプチャーを停止できませんでした"],
   ["Failed to finalize the PCM audio file", "PCM 音声ファイルを確定できませんでした"],
+  ["FFmpeg failed. Check X11 capture, fd output and the selected codec", "FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください"],
+  ["FFmpeg failed. Check X11 capture, fd output and the selected codec. For audio, check the PulseAudio playback monitor or use --audio off", "FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください。音声については PulseAudio の再生モニターを確認してください。音声が不要な場合は --audio off を指定してください"],
 ]);
 
 const ffmpegOperations = new Map([
@@ -136,7 +137,7 @@ function ffmpegDetail(stderr: string): string {
 }
 
 function localizeMessage(message: string, unwrap = true): string {
-  const exact = exactMessages.get(message);
+  const exact = exactMessages.get(message) ?? detailLabels.get(message);
   if (exact !== undefined) return exact;
 
   const boundary = message.indexOf(": ");

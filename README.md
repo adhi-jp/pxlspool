@@ -468,7 +468,8 @@ $r.saved_path
   directly (when the window was closed and when it was stopped with the record button in the app,
   both are `false`). After a successful recording, `status` and a later
   `stop` return the same saved path and `stopped_by_time_limit` value.
-  On Linux, losing the capture target is an error. Check `status.error`
+  On Linux, losing the capture target is an error, and so is a recording that
+  gets no new video frames for about 30 seconds. Check `status.error`
   before using the file.
 - **When ok:false still leaves a file** on Windows, check `error` in the
   `stop` or `status` result. If the app saved the video despite an error,
@@ -486,6 +487,11 @@ $r.saved_path
   If capture fails before muxing, `Check for temporary files` lists possible
   recovery paths. A failure on the first frame can leave no video file.
   Even on `ok:false`, check whether a file exists at this path.
+- **On Linux**, `error` ends with `Video saved: <path>` if a failed recording left a
+  readable file, even when FFmpeg itself failed. It holds the footage up to that
+  point. If `error` ends with `Output reserved` and a path instead, that file can be
+  empty, partial or, as an MP4, unplayable. The app checks that an MP4 has its
+  index, not the footage itself.
 - **When a recording ends on its own**, the first operation to finalize it reports
   any error. If that operation is `start`, it returns the failure once. If the GUI,
   `status`, or `stop` already finalized the recording, the next `start` can proceed.
@@ -645,8 +651,15 @@ monitor or changing its position or resolution. The recorder stops with an
 error if it detects that the selected output has changed. A few frames from
 the new layout may be captured before the change is detected.
 
-Closing the GUI waits for FFmpeg to finish. A failed recording can leave a
-partial or empty file. An unfinished MP4 may be unplayable.
+If the target is lost, or no new video frames arrive for about 30 seconds,
+the recorder ends with an error and gives FFmpeg about two seconds to finish
+the file. The system clock being set back or a stalled audio server can stop
+the frames. If the file is readable afterwards, the error ends with
+`Video saved: <path>`. The same applies when FFmpeg itself fails.
+
+Closing the GUI waits for FFmpeg to finish. A failed recording can also leave
+a partial or empty file, and an MP4 that FFmpeg could not finish is unplayable.
+That includes an MP4 being recorded when the app crashes or is killed.
 
 ### Windows capture
 
