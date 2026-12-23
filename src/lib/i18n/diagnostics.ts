@@ -15,6 +15,7 @@ const exactMessages = new Map([
   ["The region width and height must be even numbers of 2 or more", "録画範囲の幅と高さは、2 以上の偶数にしてください。"],
   ["The selected region is outside the screen. Select the region again", "選択した範囲が画面の外にあります。範囲を選び直してください。"],
   ["The screen resolution changed and the region no longer fits on the screen, so the recording ended", "画面の解像度が変わり、録画範囲が画面に収まらなくなったため、録画を終了しました。"],
+  ["The system or the app was suspended, or the clock was changed", "システムかアプリが一時停止したか、時計が変更されたため、録画を終了しました。"],
   ["The selected window has already been closed. Refresh the window list and select again", "選択したウィンドウはすでに閉じられています。一覧を更新して選び直してください。"],
   ["Could not get the selected monitor: Monitor not found. It may have been disconnected. Refresh the monitor list and select the monitor again", "選択したモニターが見つかりません。接続が解除された可能性があります。モニター一覧を更新して選び直してください。"],
   ["Could not find the main window", "メインウィンドウが見つかりませんでした。"],

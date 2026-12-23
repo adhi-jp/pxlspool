@@ -71,6 +71,7 @@ export function checkDiagnostics(assert) {
   const wrapped = fromRust(recording, "Could not start recording: {audio_error}", missingAudio);
 
   const stall = fromRust(linux, "FFmpeg stopped adding video frames. The system clock may have been set back or the audio source may have stalled");
+  const clockJump = fromRust(linux, "The system or the app was suspended, or the clock was changed");
   const linuxFailure = (detail) =>
     fromRust(linux, "FFmpeg failed. Check X11 capture, fd output and the selected codec: {detail}", detail);
 
@@ -104,6 +105,8 @@ export function checkDiagnostics(assert) {
     [fromRust(x11, "The selected X11 window is unavailable. Refresh the window list and select again"), "選択した X11 ウィンドウを利用できません。一覧を更新して選び直してください。"],
     [fromRust(x11, "Could not connect to X11: {error}", errorDetail), `X11 に接続できませんでした: ${errorDetail}`],
     [linuxRecordingFailure, `録画に失敗しました: FFmpeg を実行できませんでした。ffmpeg をインストールして PATH に追加してください: ${errorDetail} / 出力ファイルを確保しました。ファイルを確認し、別のファイル名でやり直してください: ${linuxPath}`],
+    [clockJump, "システムかアプリが一時停止したか、時計が変更されたため、録画を終了しました。"],
+    [fromRust(linux, "Recording failed: {detail} / Video saved: {path}", clockJump, linuxPath), `録画に失敗しました: システムかアプリが一時停止したか、時計が変更されたため、録画を終了しました。 / 動画の保存先: ${linuxPath}`],
     [linuxFailure(stall), "FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください: FFmpeg による映像の記録が止まりました。システムの時計が戻されたか、音声の入力元が停止した可能性があります"],
     [linuxFailure(`${stall}: ${ffmpegDetail}`), `FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください: FFmpeg による映像の記録が止まりました。システムの時計が戻されたか、音声の入力元が停止した可能性があります: ${ffmpegDetail}`],
     [linuxAudioError, `FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください。音声については PulseAudio の再生モニターを確認してください。音声が不要な場合は --audio off を指定してください: ${ffmpegDetail}`],

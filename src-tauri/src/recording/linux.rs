@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustix::process;
 
@@ -16,9 +16,11 @@ use crate::x11::{self, Source, TargetWatch};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(20);
-// FFmpeg normally writes the MP4 trailer well within a second.
-const GRACE: Duration = Duration::from_secs(2);
 const STALL: Duration = Duration::from_secs(30);
+// A step of the wall clock from this size up ends the recording. Keep it below the
+// threshold in ffmpeg_command(), where FFmpeg starts to invent timestamps.
+const JUMP: Duration = Duration::from_secs(30);
+const CLOCK_JUMPED: &str = "The system or the app was suspended, or the clock was changed";
 const ERROR_LIMIT: usize = 4096;
 
 pub(super) struct ActiveCapture {
@@ -97,6 +99,7 @@ pub(super) fn launch(
             start_deadline: limit.map(|duration| started_at + duration.min(TIMEOUT)),
             timeout: TIMEOUT,
             stall: STALL,
+            jump: JUMP,
             clock: input_log.as_ref().map(|log| log.clock.clone()),
         },
     )
@@ -156,6 +159,9 @@ fn ffmpeg_command(source: &Source, settings: &AppSettings) -> Command {
         ])
         .arg("-framerate")
         .arg(settings.fps.to_string())
+        // Without a limit, FFmpeg would first encode silence for the whole time of a suspend.
+        // Above it, sound and picture can lose sync, so supervise() ends the recording earlier.
+        .args(["-dts_error_threshold", "60"])
         .arg("-video_size")
         .arg(format!("{}x{}", source.width, source.height));
     if let Some(id) = source.window_id {
@@ -174,7 +180,9 @@ fn ffmpeg_command(source: &Source, settings: &AppSettings) -> Command {
         // after the first frame rather than shifting the audio back to zero.
         command.args(["-f", "pulse", "-isync", "0", "-i", "@DEFAULT_MONITOR@"]);
     }
-    command.args(["-map", "0:v:0", "-fps_mode", "cfr"]);
+    // With a constant frame rate, FFmpeg encodes repeated frames for every gap in the wall clock
+    // and acts on neither "q" nor SIGTERM until it is done.
+    command.args(["-map", "0:v:0", "-fps_mode", "vfr"]);
     if settings.with_audio {
         // Fill initial silence and gaps in the playback clock at the sample rate.
         command.args(["-map", "1:a:0", "-af", "aresample=async=1:first_pts=0"]);
@@ -254,6 +262,7 @@ struct Timing {
     start_deadline: Option<Instant>,
     timeout: Duration,
     stall: Duration,
+    jump: Duration,
     clock: Option<Clock>,
 }
 
@@ -281,6 +290,7 @@ fn start(
             }
             let mut child = spawn_ffmpeg(&mut command, &claim)?;
             let mut progress = Progress::default();
+            let timeout = timing.timeout;
             let result = supervise(
                 &mut child,
                 &mut progress,
@@ -293,12 +303,12 @@ fn start(
             if let Err(detail) = result {
                 // Nothing after the failure belongs to the recording.
                 drop(end);
-                let lost = matches!(
+                let external = matches!(
                     detail.as_str(),
-                    x11::WINDOW_UNAVAILABLE | x11::MONITOR_UNAVAILABLE
+                    x11::WINDOW_UNAVAILABLE | x11::MONITOR_UNAVAILABLE | CLOCK_JUMPED
                 );
                 if progress.active {
-                    conclude(&mut child, &mut progress);
+                    conclude(&mut child, &mut progress, timeout);
                 }
                 // Also covers pipe failures, an abandoned start and every deadline.
                 let _ = child.kill();
@@ -309,7 +319,7 @@ fn start(
                 } else {
                     has_moov(&claim.file).unwrap_or(false)
                 };
-                let detail = if lost { detail } else { ffmpeg_error(&detail, with_audio) };
+                let detail = if external { detail } else { ffmpeg_error(&detail, with_audio) };
                 return Err(Failure { detail, saved });
             }
             Ok(())
@@ -341,7 +351,7 @@ fn spawn_ffmpeg(command: &mut Command, output: &OutputClaim) -> Result<Child, St
     let parent = process::getpid();
     // PR_SET_PDEATHSIG tracks the spawning thread. Keep this worker alive through wait().
     // Nobody is left to end an FFmpeg that cannot act on SIGTERM, such as one waiting for a
-    // stalled audio server or filling the gap of a system suspend, so only SIGKILL is safe.
+    // stalled audio server, so only SIGKILL is safe.
     // SAFETY: after fork the closure uses only Linux syscalls and allocation-free errors.
     unsafe {
         command.pre_exec(move || {
@@ -381,11 +391,11 @@ fn output_ready(claim: &OutputClaim) -> Result<bool, String> {
 
 // An MP4 is unreadable without the trailer that FFmpeg writes on SIGTERM.
 // The caller still has to kill and reap the child.
-fn conclude(child: &mut Child, progress: &mut Progress) {
+fn conclude(child: &mut Child, progress: &mut Progress, timeout: Duration) {
     if matches!(child.try_wait(), Ok(None)) {
         let _ = process::kill_process(process::Pid::from_child(child), process::Signal::TERM);
     }
-    let deadline = Instant::now() + GRACE;
+    let deadline = Instant::now() + timeout;
     while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
         // Keep reading, or a full pipe could block the trailer.
         if let Some(stderr) = &mut child.stderr {
@@ -426,50 +436,40 @@ fn has_moov(file: &fs::File) -> io::Result<bool> {
     Ok(false)
 }
 
+// FFmpeg stamps frames with the wall clock, so a suspend, a pause and a clock set
+// forward all leave the same gap. After a clock set back the picture would stand
+// still. Comparing two polls keeps small corrections from adding up.
+fn clock_jumped(before: SystemTime, now: SystemTime, limit: Duration) -> bool {
+    now.duration_since(before).unwrap_or_else(|error| error.duration()) >= limit
+}
+
 // Tracks whether FFmpeg still adds frames. A static screen does not matter,
-// because x11grab delivers every frame period and cfr keeps each one.
+// because x11grab delivers every frame period and vfr keeps each one.
 struct Advance {
     frames: u64,
-    size: u64,
     at: Instant,
     polled: Instant,
 }
 
 impl Advance {
-    fn new(frames: u64, size: u64) -> Self {
+    fn new(frames: u64) -> Self {
         let now = Instant::now();
-        Self { frames, size, at: now, polled: now }
+        Self { frames, at: now, polled: now }
     }
 
-    fn stalled(&mut self, progress: &Progress, output: &OutputClaim, limit: Duration) -> bool {
+    fn stalled(&mut self, frames: u64, limit: Duration) -> bool {
         let now = Instant::now();
-        // The monotonic clock leaves out a system suspend, but not a paused
-        // virtual machine or process group, where FFmpeg had no time either.
+        // The monotonic clock also runs while a virtual machine or process group
+        // is paused, when FFmpeg had no time either. Pauses from JUMP up normally
+        // end the recording before this.
         let paused = now.duration_since(self.polled) > Duration::from_secs(1);
         self.polled = now;
-        if progress.frames == self.frames && !paused {
-            let still = now.duration_since(self.at);
-            if still < limit {
-                if still < limit / 2 {
-                    self.size = file_size(output);
-                }
-                return false;
-            }
-            // After a suspend FFmpeg fills the wall-clock gap with repeated frames
-            // and reports nothing until it is done, but the file keeps growing.
-            // While it reports, only audio can add to the file.
-            let silent = progress.reported.is_none_or(|at| now.duration_since(at) > limit / 2);
-            if !(silent && file_size(output) > self.size) {
-                return true;
-            }
+        if frames == self.frames && !paused {
+            return now.duration_since(self.at) >= limit;
         }
-        *self = Self::new(progress.frames, file_size(output));
+        *self = Self::new(frames);
         false
     }
-}
-
-fn file_size(output: &OutputClaim) -> u64 {
-    output.file.metadata().map_or(0, |metadata| metadata.len())
 }
 
 fn supervise(
@@ -483,13 +483,16 @@ fn supervise(
 ) -> Result<(), String> {
     let stderr = child.stderr.as_ref().ok_or("Could not open ffmpeg stderr")?;
     rustix::io::ioctl_fionbio(stderr, true).map_err(|error| error.to_string())?;
-    let Timing { start_deadline, timeout, stall, clock } = timing;
+    let Timing { start_deadline, timeout, stall, jump, clock } = timing;
     progress.clock = clock;
-    let mut advance = Advance::new(0, 0);
+    let mut advance = Advance::new(0);
+    let mut polled = SystemTime::now();
     // A CLI recording's clock already runs while FFmpeg starts. The normal
     // time-limit worker can only take over once we acknowledge the first frame.
     let mut deadline = start_deadline.unwrap_or_else(|| Instant::now() + timeout);
     loop {
+        let now = SystemTime::now();
+        let jumped = clock_jumped(std::mem::replace(&mut polled, now), now, jump);
         let exited = child.try_wait().map_err(|error| error.to_string())?;
         let stderr = child.stderr.as_mut().ok_or("Could not open ffmpeg stderr")?;
         progress.drain(stderr).map_err(|error| error.to_string())?;
@@ -515,7 +518,7 @@ fn supervise(
                     .send(())
                     .map_err(|_| "Recording start was cancelled")?;
                 progress.active = true;
-                advance = Advance::new(progress.frames, file_size(output));
+                advance = Advance::new(progress.frames);
             }
         }
         if child.stdin.is_none() {
@@ -523,7 +526,9 @@ fn supervise(
                 return Err(progress.failure("Timed out stopping FFmpeg"));
             }
             thread::sleep(POLL);
-        } else if progress.active && advance.stalled(progress, output, stall) {
+        } else if progress.active && jumped {
+            return Err(CLOCK_JUMPED.into());
+        } else if progress.active && advance.stalled(progress.frames, stall) {
             return Err(progress.failure("FFmpeg stopped adding video frames. The system clock may have been set back or the audio source may have stalled"));
         } else if !matches!(
             stop.recv_timeout(POLL),
@@ -560,7 +565,6 @@ struct Progress {
     // The recording has started, so its file may hold footage worth keeping.
     active: bool,
     frames: u64,
-    reported: Option<Instant>,
     pending: Vec<u8>,
     errors: Vec<u8>,
 }
@@ -642,7 +646,6 @@ impl Progress {
                 Some(("frame", count)) => {
                     if let Ok(frames) = count.trim().parse() {
                         self.frames = frames;
-                        self.reported = Some(Instant::now());
                     }
                 }
                 Some((key, _))
@@ -749,6 +752,8 @@ mod tests {
                 ["-window_id", "42"],
                 ["-draw_mouse", "0"],
                 ["-framerate", "30"],
+                ["-dts_error_threshold", "60"],
+                ["-fps_mode", "vfr"],
                 ["-video_size", "320x240"],
                 ["-i", ":17"],
                 ["-c:v", encoder],
@@ -868,6 +873,8 @@ mod tests {
             ["-grab_y", "7"],
             ["-draw_mouse", "1"],
             ["-framerate", "60"],
+            ["-dts_error_threshold", "60"],
+            ["-fps_mode", "vfr"],
         ] {
             assert!(args.windows(2).any(|args| args == pair), "{pair:?}");
         }
@@ -931,7 +938,7 @@ mod tests {
             r"printf '[info] Input #0, x11grab\n[info] Duration: N/A, start: 5.0,\n[info] Input #1, pulse\n[info] Duration: N/A, start: {now}.0,\n' >&2; {UNTIL_STOP}"
         )]);
         let capture = start(command, &fixture.0, (320, 240), None, Codec::H264, false, Timing {
-            start_deadline: None, timeout: Duration::from_secs(1), stall: STALL, clock: Some(clock.clone()),
+            start_deadline: None, timeout: Duration::from_secs(1), stall: STALL, jump: JUMP, clock: Some(clock.clone()),
         }).unwrap();
         assert_eq!(clock.failure.get().unwrap(), "FFmpeg did not report the X11 start time");
         assert!(clock.origin.get().is_none());
@@ -954,6 +961,10 @@ mod tests {
         }
 
         fn run_until_stall(&self, codec: Codec, script: &str, stall: Duration) -> Result<ActiveCapture, String> {
+            self.run_until(codec, script, stall, JUMP)
+        }
+
+        fn run_until(&self, codec: Codec, script: &str, stall: Duration, jump: Duration) -> Result<ActiveCapture, String> {
             let mut command = Command::new("/bin/sh");
             command.args(["-c", script]);
             start(
@@ -963,7 +974,7 @@ mod tests {
                 None,
                 codec,
                 true,
-                Timing { start_deadline: None, timeout: Duration::from_millis(500), stall, clock: None },
+                Timing { start_deadline: None, timeout: Duration::from_millis(500), stall, jump, clock: None },
             )
         }
     }
@@ -991,7 +1002,7 @@ mod tests {
             None,
             Codec::H264,
             false,
-            Timing { start_deadline: Some(Instant::now()), timeout: Duration::from_secs(1), stall: STALL, clock: None },
+            Timing { start_deadline: Some(Instant::now()), timeout: Duration::from_secs(1), stall: STALL, jump: JUMP, clock: None },
         );
         assert!(result
             .err()
@@ -1025,7 +1036,7 @@ mod tests {
             started,
             stopping,
             None,
-            Timing { start_deadline: Some(deadline), timeout: Duration::from_secs(1), stall: STALL, clock: None },
+            Timing { start_deadline: Some(deadline), timeout: Duration::from_secs(1), stall: STALL, jump: JUMP, clock: None },
         );
         let _ = child.kill();
         child.wait().unwrap();
@@ -1083,7 +1094,10 @@ mod tests {
     // Never sends a stop request. A script that traps TERM waits for a background
     // sleep, because a shell handles a signal only after its foreground child.
     fn ends_by_itself(fixture: &Fixture, codec: Codec, script: &str) -> String {
-        let capture = fixture.run_until_stall(codec, script, Duration::from_millis(500)).unwrap();
+        failure(fixture, fixture.run_until_stall(codec, script, Duration::from_millis(500)).unwrap())
+    }
+
+    fn failure(fixture: &Fixture, capture: ActiveCapture) -> String {
         let started = Instant::now();
         while !capture.is_finished() {
             assert!(started.elapsed() < Duration::from_secs(6), "the recording went on without frames");
@@ -1181,16 +1195,38 @@ mod tests {
     }
 
     #[test]
-    fn slow_frames_and_a_silently_growing_file_do_not_end_a_recording() {
-        for progress in ["i=$((i+1)); printf 'frame=%s\n' $i >&2; sleep 0.2", "printf more; sleep 0.05"] {
-            let fixture = Fixture::new();
-            let capture = fixture.run_until_stall(Codec::H264, &format!(r"
-                i=1; printf video; printf 'frame=1\n' >&2
-                while :; do {progress}; done"), Duration::from_secs(1)).unwrap();
-            thread::sleep(Duration::from_millis(3500));
-            assert!(!capture.is_finished(), "{progress}");
-            let _ = capture.finish();
+    fn only_a_clock_step_from_the_limit_up_is_a_jump() {
+        let start = SystemTime::now();
+        for (seconds, jumped) in [(0, false), (29, false), (30, true), (3600, true)] {
+            let later = start + Duration::from_secs(seconds);
+            assert_eq!(clock_jumped(start, later, JUMP), jumped, "{seconds}");
+            assert_eq!(clock_jumped(later, start, JUMP), jumped, "-{seconds}");
         }
+    }
+
+    #[test]
+    fn a_jump_ends_the_recording_and_keeps_the_finished_file() {
+        let fixture = Fixture::new();
+        // Every wait between two polls is longer than this limit.
+        let capture = fixture.run_until(Codec::H264, r"
+            trap 'printf \\000\\000\\000\\010moov; exit 255' TERM
+            printf '\000\000\000\010ftyp'; printf 'frame=1\n' >&2
+            while :; do sleep 0.05 & wait; done", STALL, Duration::from_millis(1)).unwrap();
+        assert_eq!(
+            failure(&fixture, capture),
+            format!("Recording failed: {CLOCK_JUMPED} / Video saved: {}", fixture.0.path.display())
+        );
+    }
+
+    #[test]
+    fn slow_frames_do_not_end_a_recording() {
+        let fixture = Fixture::new();
+        let capture = fixture.run_until_stall(Codec::H264, r"
+            i=1; printf video; printf 'frame=1\n' >&2
+            while :; do i=$((i+1)); printf 'frame=%s\n' $i >&2; sleep 0.2; done", Duration::from_secs(1)).unwrap();
+        thread::sleep(Duration::from_millis(2500));
+        assert!(!capture.is_finished());
+        let _ = capture.finish();
     }
 
     #[test]

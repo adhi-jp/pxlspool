@@ -85,6 +85,9 @@ front, also from the tray. A second `--background` launch from the CLI exits wit
 On Windows, pxlspool requests that the system stay awake during recording.
 The display may still turn off, and manual sleep and closing the lid still work.
 On Linux, check your desktop's sleep settings before a long recording.
+On Linux, a suspend, a pause of the app or a clock change of 30 seconds or more
+ends the recording there. The video up to that point is normally kept.
+A shorter gap shows as a still picture.
 
 Audio is 48 kHz stereo, recorded as AAC in MP4 and as FLAC (lossless) in MKV.
 On Windows, lossless recording normally writes both tracks into the MKV as
@@ -136,6 +139,7 @@ recording on Windows might look like this.
   The video can be a few frames shorter or longer. A missing `end` means the
   log is incomplete. On Linux, `t` follows the system clock like the video
   does. While the clock is being set back, several events can share one time.
+  If a suspend, pause or clock change ends the recording, the last lines can show the time after it.
 - `x` and `y` are video pixels from the top left of the monitor, region or
   current window. Interpolate each axis linearly in time between consecutive
   positions, including buttons and wheel steps. In the example, at 50 ms
@@ -653,7 +657,7 @@ error if it detects that the selected output has changed. A few frames from
 the new layout may be captured before the change is detected.
 
 If the target is lost, or no new video frames arrive for about 30 seconds,
-the recorder ends with an error and gives FFmpeg about two seconds to finish
+the recorder ends with an error and gives FFmpeg up to 10 seconds to finish
 the file. The system clock being set back or a stalled audio server can stop
 the frames. If the file is readable afterwards, the error ends with
 `Video saved: <path>`. The same applies when FFmpeg itself fails.
