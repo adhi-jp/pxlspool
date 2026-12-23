@@ -1254,9 +1254,12 @@ fn spawn_video_encoder(
         // The sidecar writes to a file. Use its otherwise unused descriptor 1
         // as a second inherited read handle, without creating a named pipe.
         // The PCM format is known. Probing would stall the first video frames.
+        // Without the small probe size, the WAV demuxer still holds back 32 packets
+        // (2.7 seconds) to look for DTS, and FFmpeg stops reading video meanwhile.
         command
             .stdout(reader)
-            .args(["-f", "wav", "-nofind_stream_info", "-ignore_length", "1", "-i", "pipe:1"])
+            .args(["-f", "wav", "-nofind_stream_info", "-probesize", "32"])
+            .args(["-ignore_length", "1", "-i", "pipe:1"])
             .args(["-map", "0:v:0", "-map", "1:a:0"])
             .args(FLAC_OPTIONS);
     } else {
@@ -1896,6 +1899,31 @@ pub(crate) mod tests {
             assert_eq!(fs::read(&tail.paths.final_path).unwrap(), original);
             assert_eq!(decode_pcm(&tail.paths.final_path), pcm);
         }
+    }
+
+    #[test]
+    fn the_first_half_second_of_audio_is_enough_for_video_to_keep_flowing() {
+        const FRAME_BYTES: usize = 256 * 256 * 4;
+        let directory = TestDirectory::new();
+        let (reader, mut audio) = io::pipe().unwrap();
+        let output = directory.0.join("live.mkv");
+        let mut child = spawn_video_encoder(256, 256, &output, Some(reader), 60).unwrap();
+        let mut video = child.take_stdin().unwrap();
+        let (sender, accepted) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            for _ in 0..20 {
+                video.write_all(&[0; FRAME_BYTES]).unwrap();
+            }
+            sender.send(()).unwrap();
+        });
+        audio.write_all(&wav_header(u32::MAX)).unwrap();
+        audio.write_all(&[0; 96_000]).unwrap();
+        // The audio input stays open without more data, as in a live recording.
+        let result = accepted.recv_timeout(Duration::from_secs(10));
+        drop(audio);
+        writer.join().unwrap();
+        assert!(wait_for_child_timeout(&mut child, "test encode").unwrap().status.success());
+        assert!(result.is_ok(), "FFmpeg held the video back until it had more audio");
     }
 
     #[test]
