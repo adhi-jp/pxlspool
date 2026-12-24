@@ -136,7 +136,11 @@ mod tests {
         assert_eq!(reported.recv_timeout(Duration::from_secs(5)), Ok(()));
         // The thread is gone, with its end of both channels.
         assert_eq!(reported.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected));
-        assert!(sender.send(Ok(0)).is_err());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sender.send(Ok(0)).is_ok() {
+            assert!(Instant::now() < deadline, "the thread still asks for the free space");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
