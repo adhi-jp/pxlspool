@@ -11,6 +11,7 @@ mod audio;
 mod disk;
 mod hotkey;
 mod i18n;
+mod identifier_migration;
 mod input_log;
 mod ipc;
 mod ipc_protocol;
@@ -378,6 +379,8 @@ pub fn run() {
     if background && listener.is_none() {
         std::process::exit(1);
     }
+    // Runs under the per-user claim, before anything reads the settings or creates the app folders.
+    identifier_migration::run(&context.config().identifier);
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(RecordingState::default())
