@@ -1,15 +1,25 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { catalogs, resolveLocale } from "$lib/i18n";
+  import { blockReloadMenu, isReloadKey } from "$lib/reload";
 
   // The selection is in physical pixels from this screen (= monitor) top-left. Width and height are even.
   type Rect = { x: number; y: number; width: number; height: number };
   type Point = { x: number; y: number };
   type Drag = { pointerId: number; mode: string; start: Point; origin: Rect | null };
 
-  // 8 handles. Each moves the edges for the directions (n/s/e/w) in its name.
-  const handles = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
+  // 8 handles with their cursors. Each moves the edges for the directions (n/s/e/w) in its name.
+  const handles: Record<string, string> = {
+    nw: "nwse-resize",
+    n: "ns-resize",
+    ne: "nesw-resize",
+    e: "ew-resize",
+    se: "nwse-resize",
+    s: "ns-resize",
+    sw: "nesw-resize",
+    w: "ew-resize",
+  };
   const arrows: Record<string, Point> = {
     ArrowLeft: { x: -1, y: 0 },
     ArrowRight: { x: 1, y: 0 },
@@ -29,12 +39,15 @@
   let selection = $state.raw<Rect | null>(null);
   let selectionAnnouncement = $state(messages.regionEmptyAnnouncement);
   let drag = $state.raw<Drag | null>(null);
+  // The pointer capture makes the overlay choose the cursor during a drag.
+  let dragCursor = $derived(drag && (drag.mode === "move" ? "move" : handles[drag.mode]));
   let surface = $state<HTMLElement>();
   let badgeWidth = $state(0);
   let badgeHeight = $state(0);
   let toolbarWidth = $state(0);
   let toolbarHeight = $state(0);
   let finished = false;
+  let announceTimer: ReturnType<typeof setTimeout> | undefined;
 
   // The selection is limited to the physical pixel dimensions of the monitor, passed as width/height on open.
   // With a fractional scale factor, conversion from CSS px can be off by 1 pixel, so use them when passed.
@@ -92,6 +105,7 @@
     document.documentElement.lang = locale;
     surface?.focus();
   });
+  onDestroy(() => clearTimeout(announceTimer));
 
   function dimension(value: string | null) {
     const parsed = Number(value);
@@ -151,6 +165,7 @@
     if (drag || event.button !== 0 || target.closest(".toolbar")) return;
     const handle = target.closest<HTMLElement>("[data-handle]")?.dataset.handle;
     const inside = selection !== null && target.closest(".selection") !== null;
+    clearTimeout(announceTimer);
     drag = {
       pointerId: event.pointerId,
       mode: handle ?? (inside ? "move" : "draw"),
@@ -183,9 +198,21 @@
 
   // Do not update the announcement while dragging; report the physical pixel values when the action ends.
   function announceSelection() {
+    clearTimeout(announceTimer);
+    announceTimer = undefined;
     selectionAnnouncement = selection
       ? messages.regionAnnouncement(selection)
       : messages.regionEmptyAnnouncement;
+  }
+
+  // A held arrow key repeats faster than a screen reader can speak.
+  function announceSoon() {
+    clearTimeout(announceTimer);
+    announceTimer = setTimeout(announceSelection, 300);
+  }
+
+  function handleKeyup(event: KeyboardEvent) {
+    if (arrows[event.key] && announceTimer !== undefined) announceSelection();
   }
 
   function endDrag(event: PointerEvent) {
@@ -203,6 +230,7 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
+    if (isReloadKey(event)) event.preventDefault();
     if (event.key === "Escape") {
       event.preventDefault();
       finish(null);
@@ -227,7 +255,7 @@
         width,
         height,
       };
-      announceSelection();
+      announceSoon();
       return;
     }
     const { x, y, width, height } = selection;
@@ -249,7 +277,7 @@
         height,
       };
     }
-    announceSelection();
+    announceSoon();
   }
 </script>
 
@@ -262,6 +290,8 @@
   bind:innerHeight
   onresize={() => (dpr = window.devicePixelRatio)}
   onkeydown={handleKeydown}
+  onkeyup={handleKeyup}
+  oncontextmenu={blockReloadMenu}
 />
 
 <!-- The whole screen is the drag surface. The keyboard does the same actions (arrows, Enter, Esc). -->
@@ -269,6 +299,7 @@
 <div
   class="overlay"
   class:dragging={drag !== null}
+  style:cursor={dragCursor}
   role="application"
   aria-label={messages.regionTitle}
   aria-describedby="region-hint"
@@ -288,8 +319,8 @@
       style:width="{box.width}px"
       style:height="{box.height}px"
     >
-      {#each handles as handle (handle)}
-        <div class="handle {handle}" data-handle={handle}></div>
+      {#each Object.entries(handles) as [handle, cursor] (handle)}
+        <div class="handle {handle}" data-handle={handle} style:cursor></div>
       {/each}
     </div>
   {:else}
@@ -440,26 +471,6 @@
   .handle.e,
   .handle.se {
     left: 100%;
-  }
-
-  .handle.nw,
-  .handle.se {
-    cursor: nwse-resize;
-  }
-
-  .handle.ne,
-  .handle.sw {
-    cursor: nesw-resize;
-  }
-
-  .handle.n,
-  .handle.s {
-    cursor: ns-resize;
-  }
-
-  .handle.e,
-  .handle.w {
-    cursor: ew-resize;
   }
 
   p {

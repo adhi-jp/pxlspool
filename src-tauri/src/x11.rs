@@ -78,6 +78,7 @@ struct Scanout {
 struct Output {
     index: usize,
     name: String,
+    primary: bool,
     area: CaptureRegion,
     scanout: Option<Scanout>,
 }
@@ -188,6 +189,7 @@ impl X11 {
             return Ok(vec![Output {
                 index: 1,
                 name: self.display.clone(),
+                primary: true,
                 scanout: None,
                 area: CaptureRegion {
                     x: 0,
@@ -233,6 +235,7 @@ impl X11 {
             monitors.push(Output {
                 index: output as usize,
                 name: String::from_utf8_lossy(&info.name).into_owned(),
+                primary: output == primary,
                 scanout: Some(Scanout {
                     crtc: info.crtc,
                     rotation: crtc.rotation,
@@ -248,7 +251,7 @@ impl X11 {
         }
         // Keep the output ID as the index so an index cannot move to another output when
         // a connector is unplugged. The primary output is the default when present.
-        monitors.sort_by_key(|output| (output.index != primary as usize, output.index));
+        monitors.sort_by_key(|output| (!output.primary, output.index));
         Ok(monitors)
     }
 
@@ -432,6 +435,7 @@ pub(crate) fn monitors() -> Result<Vec<MonitorInfo>, String> {
         .map(|output| MonitorInfo {
             index: output.index,
             name: output.name,
+            primary: output.primary,
             width: output.area.width,
             height: output.area.height,
         })
@@ -689,6 +693,7 @@ mod tests {
         let output = Output {
             index: 44,
             name: "HDMI-1".into(),
+            primary: false,
             area: CaptureRegion {
                 x: 800,
                 y: 0,
@@ -790,6 +795,7 @@ mod tests {
         let output = Output {
             index: 44,
             name: "HDMI-1".to_string(),
+            primary: false,
             scanout: None,
             area: CaptureRegion {
                 x: 1920,

@@ -6,7 +6,7 @@ export const defaults = {
 };
 export const idle = {
   recording: false, elapsed_ms: 0, settings: null, saved_path: null, error: null, saved_by_hotkey: false,
-  stopped_by_time_limit: false, warning: null, failure_serial: 0,
+  stopped_by_time_limit: false, warning: null, failure_serial: 0, from_cli: false,
 };
 // calls keeps command names; invocations also keeps each call's arguments.
 export const mock = {
@@ -28,7 +28,7 @@ export async function invoke(command, args) {
   switch (command) {
     case "system_locale": return "en";
     case "get_settings": return { ...mock.settings };
-    case "list_monitors": return [{ index: 1, name: "Monitor", width: 1920, height: 1080 }];
+    case "list_monitors": return [{ index: 1, name: "Monitor", width: 1920, height: 1080, primary: true }];
     case "list_windows": return [{ hwnd: 42, title: "Window" }];
     case "recording_status": return { ...mock.status };
     case "update_settings": mock.settings = { ...args.settings }; return;

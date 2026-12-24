@@ -5,6 +5,8 @@ type RegionDimensions = {
   height: number;
 };
 
+type MonitorDetails = { index: number; name: string; width: number; height: number; primary: boolean };
+
 export const en = {
   languageName: "English",
   language: "Language",
@@ -16,12 +18,15 @@ export const en = {
   close: "Close",
   back: "Back",
   recordingTarget: "Recording target",
+  nextRecordingTarget: "Target for the next recording",
   monitor: "Monitor",
   window: "Window",
   region: "Region",
   monitorToRecord: "Monitor to record",
   windowToRecord: "Window to record",
   noMonitors: "No monitors found",
+  monitorOption: ({ index, name, width, height, primary }: MonitorDetails) =>
+    `${index}${primary ? " (primary)" : ""}: ${name} (${width} × ${height})`,
   noWindows: "No windows found",
   x11WindowsOnly: "This session can record X11 windows.",
   noX11WindowsHint: "Open an X11 app, then refresh the window list.",
@@ -44,6 +49,8 @@ export const en = {
   startRecording: "Start recording",
   stopRecording: "Stop recording",
   recording: "Recording",
+  hotkeyStarts: (hotkey: string) => `${hotkey} to start`,
+  hotkeyStops: (hotkey: string) => `${hotkey} to stop`,
   saved: "Saved to:",
   savedByHotkey: "Stopped by the hotkey. Saved to:",
   savedByTimeLimit: "Stopped at the time limit. Saved to:",
@@ -61,6 +68,8 @@ export const en = {
   audioOff: "Audio off",
   saveFolder: "Save folder",
   apply: "Apply",
+  notApplied: "(not applied)",
+  settingsLockedWhileRecording: "Settings cannot be changed while recording.",
   includeCursor: "Include cursor",
   recordSystemAudio: "Record system audio",
   logInput: "Log keyboard and mouse input",

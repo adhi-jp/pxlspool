@@ -16,6 +16,10 @@ const exactMessages = new Map([
   ["The selected region is outside the screen. Select the region again", "選択した範囲が画面の外にあります。範囲を選び直してください。"],
   ["The screen resolution changed and the region no longer fits on the screen, so the recording ended", "画面の解像度が変わり、録画範囲が画面に収まらなくなったため、録画を終了しました。"],
   ["The system or the app was suspended, or the clock was changed", "システムかアプリが一時停止したか、時計が変更されたため、録画を終了しました。"],
+  ["The system or the app was suspended", "システムかアプリが一時停止したため、録画を終了しました。"],
+  ["The drive for the recording is almost full", "録画を保存するドライブの空き容量が残りわずかになったため、録画を終了しました。"],
+  ["The window was moved off the screen or made smaller", "ウィンドウが画面の外に移動したか、小さくなったため、録画を終了しました。"],
+  ["H.264 and HEVC recording needs Windows 11 24H2 or later. Choose Lossless instead", "H.264 と HEVC の録画には Windows 11 24H2 以降が必要です。代わりにロスレスを選んでください。"],
   ["The selected window has already been closed. Refresh the window list and select again", "選択したウィンドウはすでに閉じられています。一覧を更新して選び直してください。"],
   ["Could not get the selected monitor: Monitor not found. It may have been disconnected. Refresh the monitor list and select the monitor again", "選択したモニターが見つかりません。接続が解除された可能性があります。モニター一覧を更新して選び直してください。"],
   ["Could not find the main window", "メインウィンドウが見つかりませんでした。"],
@@ -30,8 +34,8 @@ const exactMessages = new Map([
   ["Could not create the save folder: Specify an absolute path", "保存先フォルダーを作成できませんでした。絶対パスを指定してください。"],
   ["Invalid save folder", "保存先フォルダーが無効です。"],
   ["Invalid output file name", "出力ファイル名が無効です。"],
-  [String.raw`H.264/HEVC cannot save directly to the WSL side (\\wsl.localhost). Specify a path on a Windows drive or use --codec lossless`, String.raw`H.264/HEVC では WSL 側（\\wsl.localhost）に直接保存できません。Windows ドライブ上のパスを指定するか、--codec lossless を使ってください。`],
-  ["The current H.264/HEVC encoder cannot save directly to a UNC path. Specify a path on a Windows drive or use --codec lossless", "現在の H.264/HEVC エンコーダーでは UNC パスに直接保存できません。Windows ドライブ上のパスを指定するか、--codec lossless を使ってください。"],
+  [String.raw`H.264/HEVC cannot save directly to the WSL side (\\wsl.localhost). Specify a path on a Windows drive or choose Lossless (--codec lossless)`, String.raw`H.264/HEVC では WSL 側（\\wsl.localhost）に直接保存できません。Windows ドライブ上のパスを指定するか、ロスレス（--codec lossless）を選んでください。`],
+  ["The current H.264/HEVC encoder cannot save directly to a UNC path. Specify a path on a Windows drive or choose Lossless (--codec lossless)", "現在の H.264/HEVC エンコーダーでは UNC パスに直接保存できません。Windows ドライブ上のパスを指定するか、ロスレス（--codec lossless）を選んでください。"],
   ["Invalid BGRA frame dimensions", "BGRA フレームの寸法が無効です。"],
   ["The frame size is too large", "フレームのサイズが大きすぎます。"],
   ["Invalid BGRA frame row pitch or buffer length", "BGRA フレームの行ピッチまたはバッファー長が無効です。"],
@@ -125,7 +129,7 @@ const wrapperLabels = new Map([
   ["Failed to stop the audio capture", "音声キャプチャーを停止できませんでした"],
   ["Failed to finalize the PCM audio file", "PCM 音声ファイルを確定できませんでした"],
   ["FFmpeg failed. Check X11 capture, fd output and the selected codec", "FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください"],
-  ["FFmpeg failed. Check X11 capture, fd output and the selected codec. For audio, check the PulseAudio playback monitor or use --audio off", "FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください。音声については PulseAudio の再生モニターを確認してください。音声が不要な場合は --audio off を指定してください"],
+  ["FFmpeg failed. Check X11 capture, fd output and the selected codec. For audio, check the PulseAudio playback monitor or turn off system audio (--audio off)", "FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください。音声については PulseAudio の再生モニターを確認してください。音声が不要な場合は「システム音声を録音」をオフにしてください（--audio off）"],
 ]);
 
 const ffmpegOperations = new Map([
@@ -162,9 +166,9 @@ function localizeMessage(message: string, unwrap = true): string {
     return `ロスレスエンコードが録画に追いつきませんでした（停止時点で ${lag[1]} 秒の遅れ）。${early}${tail}映像と音声がずれている可能性があります。`;
   }
 
-  const network = /^The current H\.264\/HEVC encoder cannot save directly to a network save location \((.+)\)\. Specify a path on a local drive or use --codec lossless$/.exec(message);
+  const network = /^The current H\.264\/HEVC encoder cannot save directly to a network save location \((.+)\)\. Specify a path on a local drive or choose Lossless \(--codec lossless\)$/.exec(message);
   if (network) {
-    return `現在の H.264/HEVC エンコーダーではネットワーク上の保存先（${network[1]}）に直接保存できません。ローカルドライブ上のパスを指定するか、--codec lossless を使ってください。`;
+    return `現在の H.264/HEVC エンコーダーではネットワーク上の保存先（${network[1]}）に直接保存できません。ローカルドライブ上のパスを指定するか、ロスレス（--codec lossless）を選んでください。`;
   }
 
   const extension = /^The output file extension must be (\.(?:mp4|mkv))$/.exec(message);

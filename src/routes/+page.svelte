@@ -5,12 +5,14 @@
   import TitleBar from "$lib/TitleBar.svelte";
   import { catalogs, resolveLocale, type LanguagePreference, type Locale } from "$lib/i18n";
   import { localizeDiagnostic, savedVideoPath } from "$lib/i18n/diagnostics";
+  import { blockReloadMenu, isReloadKey } from "$lib/reload";
 
   type MonitorInfo = {
     index: number;
     name: string;
     width: number;
     height: number;
+    primary: boolean;
   };
 
   type WindowInfo = {
@@ -66,6 +68,7 @@
   type RecordingStatus = {
     elapsed_ms: number;
     failure_serial: number;
+    from_cli: boolean;
     settings: RecordingTargets | null;
     recording: boolean;
     saved_path: string | null;
@@ -110,6 +113,7 @@
   let locale = $derived(resolveLocale(settings.language, systemLocale));
   let messages = $derived(catalogs[locale]);
   let saveDirDraft = $state("");
+  let saveDirInput = $state<HTMLInputElement>();
   let bitrateDraft = $state("");
   let bitrateError = $state(false);
   let bitrateInput = $state<HTMLInputElement>();
@@ -119,9 +123,12 @@
   let settingsLoaded = $state(false);
   let initialized = $state(false);
   let recording = $state(false);
+  // The CLI can record another target than the one shown.
+  let fromCli = $state(false);
   let busy = $state(false);
   let settingsDisabled = $derived(busy || recording || !settingsLoaded);
   let countdown = $state(0);
+  let targetsLocked = $derived(busy || recording || selectingRegion || countdown > 0);
   let countdownTimer: ReturnType<typeof setInterval> | undefined;
   let elapsedSeconds = $state(0);
   let savedPath = $state("");
@@ -228,6 +235,7 @@
     "MEDIATRACKPREVIOUS",
   ]);
   let hotkeyDisplay = $derived(formatHotkey(settings.hotkey));
+  let hotkeyWorks = $derived(settingsLoaded && initialized && settings.hotkey_enabled && !hotkeyError);
   let savedPrefix = $derived(
     savedByTimeLimit
       ? messages.savedByTimeLimit
@@ -281,6 +289,8 @@
   let statusTimer: ReturnType<typeof setInterval> | undefined;
   let polling = false;
   let recordingOperation = 0;
+  // A number for ignoring a window list that a newer request has replaced.
+  let windowRequest = 0;
   // The backend retains recording failures across polls. The visible alert can
   // already belong to a newer action, such as a failed region selection.
   let lastStatusError: string | null = null;
@@ -491,6 +501,7 @@
       await invoke("start_recording", { target });
       lastStatusError = commandError = null;
       recording = true;
+      fromCli = false;
       syncElapsedTimer(0);
     } catch (error) {
       commandError = formatError(error);
@@ -533,7 +544,8 @@
   }
 
   async function refreshTargets() {
-    const returnFocus = focusedOrNull(refreshButton);
+    const returnFocus = document.activeElement;
+    const fromButton = returnFocus === refreshButton;
     busy = true;
     errorMessage = "";
 
@@ -546,7 +558,11 @@
     } finally {
       busy = false;
     }
-    await restoreFocus(() => refreshButton, returnFocus);
+    // The refresh can replace its button. The keyboard shortcut can leave the focus anywhere.
+    await restoreFocus(
+      () => fromButton ? refreshButton : returnFocus instanceof HTMLElement ? returnFocus : undefined,
+      returnFocus,
+    );
   }
 
   async function loadMonitors() {
@@ -556,7 +572,7 @@
     const kept = monitors.filter((monitor) =>
       previous.some(({ index, name }) => index === monitor.index && name === monitor.name));
     if (selectedMonitorIndex === undefined) {
-      selectedMonitorIndex = monitors[0]?.index;
+      selectedMonitorIndex = (monitors.find((monitor) => monitor.primary) ?? monitors[0])?.index;
     } else if (!kept.some((monitor) => monitor.index === selectedMonitorIndex)) {
       selectedMonitorIndex = null;
     }
@@ -574,7 +590,25 @@
   }
 
   async function loadWindows() {
-    const nextWindows = await invoke<WindowInfo[]>("list_windows");
+    windowRequest++;
+    showWindows(await invoke<WindowInfo[]>("list_windows"));
+  }
+
+  // Windows come and go while the page is open. Unlike the refresh button, this neither locks
+  // the controls nor reports an error, and it leaves an open list alone.
+  async function reloadWindows() {
+    const blocked = () => targetsLocked || openPickers().length > 0;
+    if (blocked()) return;
+    const request = ++windowRequest;
+    try {
+      const nextWindows = await invoke<WindowInfo[]>("list_windows");
+      if (request === windowRequest && !blocked()) showWindows(nextWindows);
+    } catch {
+      // The refresh button reports it.
+    }
+  }
+
+  function showWindows(nextWindows: WindowInfo[]) {
     windows = nextWindows;
     if (selectedWindowHwnd === undefined) {
       selectedWindowHwnd = windows[0]?.hwnd;
@@ -634,7 +668,7 @@
     key: K,
     value: AppSettings[K],
   ) {
-    await persistSettings({ ...settings, [key]: value }, key === "language");
+    await persistSettings({ ...settings, [key]: value }, key);
   }
 
   async function changeQuality(quality: Preset | "custom") {
@@ -674,15 +708,20 @@
   }
 
   async function applySaveDir() {
-    await persistSettings({ ...settings, save_dir: saveDirDraft });
+    // "Copy as path" in Windows Explorer puts the path in quotes.
+    saveDirDraft = saveDirDraft.replace(/^"(.*)"$/, "$1");
+    await persistSettings({ ...settings, save_dir: saveDirDraft }, "save_dir");
   }
 
-  async function persistSettings(next: AppSettings, changingLanguage = false) {
+  async function persistSettings(next: AppSettings, changed?: keyof AppSettings) {
+    const changingLanguage = changed === "language";
+    const keepDrafts = changingLanguage || changed === "save_dir";
     const previous = settings;
     replaceSettings(next);
     const returnFocus = document.activeElement instanceof HTMLElement
       ? document.activeElement
       : undefined;
+    let focusTarget = returnFocus;
     busy = true;
     settingsError = "";
 
@@ -692,12 +731,13 @@
     } catch (error) {
       const saveError = formatError(error);
       settingsError = saveError;
+      if (changed === "save_dir") focusTarget = saveDirInput;
       // Do not carry a refused change into a later save if reload also fails.
-      replaceSettings(previous, !changingLanguage);
+      replaceSettings(previous, !keepDrafts);
       try {
         const savedSettings = await invoke<AppSettings>("get_settings");
         if (!changingLanguage) {
-          replaceSettings(savedSettings, true);
+          replaceSettings(savedSettings, !keepDrafts);
         } else {
           replaceSettings({ ...savedSettings, language: previous.language });
         }
@@ -710,7 +750,11 @@
     await tick();
     const active = document.activeElement;
     const focusLost = !active || active === document.body || active === returnFocus;
-    if (page === "settings" && focusLost) returnFocus?.focus();
+    if (page === "settings" && focusLost) {
+      focusTarget?.focus();
+      // A new error takes space from the page, and an element that kept the focus does not scroll.
+      focusTarget?.scrollIntoView({ block: "nearest" });
+    }
   }
 
   async function revealFile(path: string, button: HTMLButtonElement) {
@@ -795,6 +839,7 @@
         errorMessage = "";
       }
       recording = true;
+      fromCli = status.from_cli;
       savedPath = "";
       savedByHotkey = false;
       savedByTimeLimit = false;
@@ -817,11 +862,10 @@
   }
 
   function formatElapsed(seconds: number) {
-    const minutes = Math.floor(seconds / 60);
-    const remainder = seconds % 60;
-    return `${minutes.toString().padStart(2, "0")}:${remainder
-      .toString()
-      .padStart(2, "0")}`;
+    const hours = Math.floor(seconds / 3600);
+    const twoDigits = (value: number) => value.toString().padStart(2, "0");
+    const rest = `${twoDigits(Math.floor(seconds / 60) % 60)}:${twoDigits(seconds % 60)}`;
+    return hours ? `${hours}:${rest}` : rest;
   }
 
   function formatError(error: unknown) {
@@ -860,13 +904,15 @@
     }
   }
 
+  function openPickers() {
+    return Array.from(document.querySelectorAll("select")).filter(isPickerOpen);
+  }
+
   // A base-select picker does not close with blur() or hidePopover(), so
   // set appearance back to auto once to force layout, then restore it on the next frame to close it.
   async function closeOpenPickers() {
     if (!supportsBaseSelect) return;
-    const openSelects = Array.from(document.querySelectorAll("select")).filter(
-      isPickerOpen,
-    );
+    const openSelects = openPickers();
     if (openSelects.length === 0) return;
     for (const select of openSelects) {
       select.style.appearance = "auto";
@@ -998,11 +1044,23 @@
     }
     void applyHotkey([...modifiers, code].join("+"), hotkeyButton);
   }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (countdown && event.key === "Escape") cancelCountdown();
+    if (isReloadKey(event)) {
+      event.preventDefault();
+      if (page === "main" && !targetsLocked) void refreshTargets();
+    }
+  }
 </script>
 
-<svelte:window onkeydown={(event) => {
-  if (countdown && event.key === "Escape") cancelCountdown();
-}} />
+<svelte:window
+  onkeydown={handleWindowKeydown}
+  onfocus={() => {
+    if (captureMode === "window") void reloadWindows();
+  }}
+  oncontextmenu={blockReloadMenu}
+/>
 
 {#snippet refreshControl(label: string)}
   <button
@@ -1040,8 +1098,10 @@
   <main class="content" bind:this={contentArea}>
     {#if page === "main"}
       <div class="main-view">
-        <fieldset class="target" disabled={busy || recording || selectingRegion || countdown > 0}>
-          <legend class="target-label">{messages.recordingTarget}</legend>
+        <fieldset class="target" disabled={targetsLocked}>
+          <legend class="target-label" class:next={recording && fromCli}>
+            {recording && fromCli ? messages.nextRecordingTarget : messages.recordingTarget}
+          </legend>
           {#if !windowOnly}
             <div class="segmented">
               <label class="segment">
@@ -1064,6 +1124,7 @@
                   name="capture-mode"
                   value="window"
                   bind:group={captureMode}
+                  onchange={() => void reloadWindows()}
                 />
                 <span class="segment-face">
                   <Icon name="window" />
@@ -1108,9 +1169,7 @@
                       <option value={null} disabled>{messages.selectTarget.monitor}</option>
                     {/if}
                     {#each monitors as monitor (monitor.index)}
-                      <option value={monitor.index}>
-                        {monitor.name} ({monitor.width} × {monitor.height})
-                      </option>
+                      <option value={monitor.index}>{messages.monitorOption(monitor)}</option>
                     {/each}
                   {/if}
                 </select>
@@ -1218,6 +1277,9 @@
           </button>
           <h1 id="settings-heading" tabindex="-1" bind:this={settingsHeading}>{messages.settings}</h1>
         </div>
+        {#if recording}
+          <p class="locked-hint">{messages.settingsLockedWhileRecording}</p>
+        {/if}
 
         <fieldset
           class="settings"
@@ -1309,7 +1371,12 @@
 
           {#if customBitrate}
             <div class="field">
-              <label for="video-bitrate">{messages.videoBitrate}</label>
+              <label for="video-bitrate">
+                {messages.videoBitrate}
+                {#if draftKbps !== settings.video_bitrate_kbps}
+                  <span class="not-applied">{messages.notApplied}</span>
+                {/if}
+              </label>
               <form class="inline" novalidate onsubmit={submitBitrate}>
                 <input
                   id="video-bitrate"
@@ -1336,9 +1403,14 @@
           {/if}
 
           <div class="field">
-            <label for="save-dir">{messages.saveFolder}</label>
+            <label for="save-dir">
+              {messages.saveFolder}
+              {#if saveDirDraft !== settings.save_dir}
+                <span class="not-applied">{messages.notApplied}</span>
+              {/if}
+            </label>
             <form class="inline" onsubmit={submitSaveDir}>
-              <input id="save-dir" type="text" bind:value={saveDirDraft} />
+              <input id="save-dir" type="text" bind:value={saveDirDraft} bind:this={saveDirInput} />
               <button type="submit" class="secondary">{messages.apply}</button>
             </form>
           </div>
@@ -1464,13 +1536,6 @@
             </p>
           </div>
         </fieldset>
-
-        {#if displayedHotkeyError}
-          <p class="error" role="alert">{displayedHotkeyError}</p>
-        {/if}
-        {#if displayedSettingsError}
-          <p class="error" role="alert">{displayedSettingsError}</p>
-        {/if}
       </section>
     {/if}
   </main>
@@ -1484,6 +1549,11 @@
             <span class="dot" aria-hidden="true"></span>
             {messages.recording}
             <span class="elapsed">{formatElapsed(elapsedSeconds)}</span>
+          </p>
+        {/if}
+        {#if hotkeyWorks && !countdown}
+          <p class="hotkey-hint">
+            {recording ? messages.hotkeyStops(hotkeyDisplay) : messages.hotkeyStarts(hotkeyDisplay)}
           </p>
         {/if}
         {#if settingsLoaded || sessionSettings}
@@ -1506,6 +1576,15 @@
           : settings.start_countdown ? messages.delayedStart
           : messages.startRecording}
       </button>
+    </div>
+  {:else if displayedHotkeyError || displayedSettingsError}
+    <div class="settings-errors">
+      {#if displayedHotkeyError}
+        <p class="error" role="alert">{displayedHotkeyError}</p>
+      {/if}
+      {#if displayedSettingsError}
+        <p class="error" role="alert">{displayedSettingsError}</p>
+      {/if}
     </div>
   {/if}
   <p class="visually-hidden" role="status">{announcement}</p>
@@ -1562,7 +1641,7 @@
     line-height: 1.5;
   }
 
-  /* Keep the caption and recording action outside the scrolling content. */
+  /* Keep the caption, recording action and settings errors outside the scrolling content. */
   .app {
     --gutter: clamp(12px, 4cqi, 24px);
     --control-height: 36px;
@@ -1652,7 +1731,8 @@
   }
 
   .region-summary,
-  .target-hint {
+  .target-hint,
+  .locked-hint {
     min-width: 0;
     padding-inline: 2px;
     color: var(--text-muted);
@@ -1778,6 +1858,10 @@
     overflow-wrap: anywhere;
   }
 
+  .settings .not-applied {
+    color: var(--warning);
+  }
+
   .input-log {
     grid-column: 1 / -1;
     overflow-wrap: anywhere;
@@ -1824,6 +1908,14 @@
       border-color 120ms ease-out,
       color 120ms ease-out,
       box-shadow 120ms ease-out;
+  }
+
+  /* WebKitGTK counts the cut-off end of a long selected title as content of the page, which then
+     scrolls sideways. */
+  @supports not (appearance: base-select) {
+    select {
+      contain: layout;
+    }
   }
 
   @supports (appearance: base-select) {
@@ -2142,9 +2234,22 @@
 
   .action-details {
     min-width: 0;
-    display: grid;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
     align-self: center;
-    gap: 3px;
+    gap: 3px 12px;
+  }
+
+  .settings-errors {
+    box-sizing: border-box;
+    max-height: 55cqh;
+    flex: none;
+    padding: 8px var(--gutter);
+    border-top: 1px solid var(--panel-border);
+    display: grid;
+    gap: 8px;
+    overflow: auto;
   }
 
   .record-button {
@@ -2218,13 +2323,19 @@
     gap: 8px;
   }
 
-  .summary {
+  .summary,
+  .hotkey-hint {
+    min-width: 0;
     color: var(--text-muted);
     font-size: 12px;
     line-height: 16px;
     text-wrap: balance;
     word-break: keep-all;
     overflow-wrap: anywhere;
+  }
+
+  .summary {
+    flex: 1 0 100%;
   }
 
   .recording {
@@ -2360,7 +2471,7 @@
       padding-block: 6px 4px;
     }
 
-    .target-label {
+    .target-label:not(.next) {
       position: absolute;
       width: 1px;
       height: 1px;
@@ -2402,6 +2513,15 @@
 
     .action-bar {
       padding-block: 8px;
+    }
+
+    .settings-errors {
+      padding-block: 4px;
+      gap: 4px;
+    }
+
+    .settings-errors .error {
+      padding-block: 2px;
     }
 
     .record-button {

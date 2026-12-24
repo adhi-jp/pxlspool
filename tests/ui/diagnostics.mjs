@@ -1,4 +1,5 @@
 import audio from "../../src-tauri/src/audio.rs?raw";
+import disk from "../../src-tauri/src/disk.rs?raw";
 import hotkey from "../../src-tauri/src/hotkey.rs?raw";
 import lossless from "../../src-tauri/src/lossless.rs?raw";
 import recording from "../../src-tauri/src/recording.rs?raw";
@@ -88,9 +89,19 @@ export function checkDiagnostics(assert) {
   const linuxRecordingFailure = fromRust(linux, "Recording failed: {detail} / Output reserved. Check the file and retry with another name: {path}", startFfmpegError, linuxPath);
   const linuxAudioError = fromRust(
     linux,
-    "FFmpeg failed. Check X11 capture, fd output and the selected codec. For audio, check the PulseAudio playback monitor or use --audio off: {detail}",
+    "FFmpeg failed. Check X11 capture, fd output and the selected codec. For audio, check the PulseAudio playback monitor or turn off system audio (--audio off): {detail}",
     ffmpegDetail,
   );
+  const wslError = fromRust(recording, String.raw`H.264/HEVC cannot save directly to the WSL side (\\wsl.localhost). Specify a path on a Windows drive or choose Lossless (--codec lossless)`);
+  const uncError = fromRust(recording, "The current H.264/HEVC encoder cannot save directly to a UNC path. Specify a path on a Windows drive or choose Lossless (--codec lossless)");
+  const networkError = fromRust(recording, "The current H.264/HEVC encoder cannot save directly to a network save location ({network_path}). Specify a path on a local drive or choose Lossless (--codec lossless)", "Z:\\録画");
+  const earlyEnds = [
+    [fromRust(audio, "The system or the app was suspended"), "システムかアプリが一時停止したため、録画を終了しました。"],
+    [fromRust(disk, "The drive for the recording is almost full"), "録画を保存するドライブの空き容量が残りわずかになったため、録画を終了しました。"],
+    [fromRust(linux, "The window was moved off the screen or made smaller"), "ウィンドウが画面の外に移動したか、小さくなったため、録画を終了しました。"],
+  ];
+  const oldWindows = fromRust(recording, "H.264 and HEVC recording needs Windows 11 24H2 or later. Choose Lossless instead");
+  const oldWindowsJa = "H.264 と HEVC の録画には Windows 11 24H2 以降が必要です。代わりにロスレスを選んでください。";
 
   for (const [message, expected] of [
     [fromRust(settings, "The save folder must be an absolute path"), "保存先フォルダーを絶対パスで指定してください。"],
@@ -109,7 +120,16 @@ export function checkDiagnostics(assert) {
     [fromRust(linux, "Recording failed: {detail} / Video saved: {path}", clockJump, linuxPath), `録画に失敗しました: システムかアプリが一時停止したか、時計が変更されたため、録画を終了しました。 / 動画の保存先: ${linuxPath}`],
     [linuxFailure(stall), "FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください: FFmpeg による映像の記録が止まりました。システムの時計が戻されたか、音声の入力元が停止した可能性があります"],
     [linuxFailure(`${stall}: ${ffmpegDetail}`), `FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください: FFmpeg による映像の記録が止まりました。システムの時計が戻されたか、音声の入力元が停止した可能性があります: ${ffmpegDetail}`],
-    [linuxAudioError, `FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください。音声については PulseAudio の再生モニターを確認してください。音声が不要な場合は --audio off を指定してください: ${ffmpegDetail}`],
+    [linuxAudioError, `FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください。音声については PulseAudio の再生モニターを確認してください。音声が不要な場合は「システム音声を録音」をオフにしてください（--audio off）: ${ffmpegDetail}`],
+    [wslError, String.raw`H.264/HEVC では WSL 側（\\wsl.localhost）に直接保存できません。Windows ドライブ上のパスを指定するか、ロスレス（--codec lossless）を選んでください。`],
+    [uncError, "現在の H.264/HEVC エンコーダーでは UNC パスに直接保存できません。Windows ドライブ上のパスを指定するか、ロスレス（--codec lossless）を選んでください。"],
+    [networkError, "現在の H.264/HEVC エンコーダーではネットワーク上の保存先（Z:\\録画）に直接保存できません。ローカルドライブ上のパスを指定するか、ロスレス（--codec lossless）を選んでください。"],
+    ...earlyEnds.flatMap(([cause, translation]) => [
+      [cause, translation],
+      [`Recording failed: ${cause} / Video saved: ${video}`, `録画に失敗しました: ${translation} / 動画の保存先: ${video}`],
+    ]),
+    [oldWindows, oldWindowsJa],
+    [`Could not start recording: ${oldWindows}`, `録画を開始できませんでした: ${oldWindowsJa}`],
     [failedSave, `設定を保存できませんでした: ${errorDetail}`],
     [fromRust(hotkey, "A hotkey must include Ctrl, Alt, Shift, or Win (F13 to F24 can be used alone)"), "Ctrl、Alt、Shift、Win のいずれかが必要です（F13～F24 は単独で使用できます）"],
     [hotkeyRecovery, "ホットキーの登録を解除できませんでした: Ctrl+Alt+R / ホットキーを登録できませんでした: Ctrl+Shift+F9 / 現在ホットキーは登録されていません。"],

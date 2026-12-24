@@ -546,7 +546,7 @@ await test("ordinary settings save preserves control focus", async () => {
   assert(document.activeElement === checkbox, "Ordinary save lost keyboard focus");
 });
 
-const settingsAlerts = () => [...document.querySelectorAll('.settings-page > [role="alert"]')].map((alert) => alert.textContent);
+const settingsAlerts = () => [...document.querySelectorAll('.settings-errors > [role="alert"]')].map((alert) => alert.textContent);
 const hotkeyFailure = "Could not register the hotkey: in use";
 const failedHotkey = { setup: () => mock.handlers.set("end_hotkey_capture", () => Promise.reject(hotkeyFailure)) };
 const settingsCheckbox = (label) => [...document.querySelectorAll(".checkbox")]
@@ -1073,6 +1073,12 @@ const pointer = (target, type, x, y, options = {}) => target.dispatchEvent(new P
   bubbles: true, cancelable: true, composed: true, pointerId: 1, pointerType: "mouse", isPrimary: true,
   button: type === "pointermove" ? -1 : 0, buttons: type === "pointerup" ? 0 : 1, clientX: x, clientY: y, ...options,
 }));
+const hold = async (key, modifiers) => {
+  const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...modifiers });
+  document.activeElement.dispatchEvent(event);
+  await settle();
+  return event;
+};
 // Press on whatever a real pointer would hit, then move and release on the capturing overlay.
 async function drag([x0, y0], [x1, y1]) {
   const target = document.elementFromPoint(x0, y0);
@@ -1086,6 +1092,7 @@ async function drag([x0, y0], [x1, y1]) {
 }
 async function pressOn(target, key, modifiers = {}) {
   target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...modifiers }));
+  target.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true, cancelable: true, ...modifiers }));
   await settle();
 }
 function press(key, modifiers) {
@@ -1278,7 +1285,7 @@ async function checkBitrateRefusals(language) {
   const refuse = async (action) => {
     mock.handlers.set("update_settings", () => Promise.reject(bitrateText.en.refusal));
     await oneSettingsSave(action);
-    assert(find('.settings-page > [role="alert"]')?.textContent === bitrateText[language].refusal,
+    assert(find('.settings-errors > [role="alert"]')?.textContent === bitrateText[language].refusal,
       "Missing or untranslated bitrate refusal");
     mock.handlers.delete("update_settings");
   };
@@ -1482,6 +1489,320 @@ for (const language of ["en", "ja"]) {
     }
   }), { setup: () => { mock.settings.language = language; } });
 }
+
+const typeFolder = async (value) => {
+  const input = find("#save-dir");
+  input.focus();
+  input.value = value;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  return input;
+};
+const folderError = "The save folder must be an absolute path";
+const refuseFolder = () => mock.handlers.set("update_settings", () => Promise.reject(folderError));
+
+for (const via of ["Enter", "Apply"]) {
+  for (const reload of ["works", "fails"]) {
+    await test(`a folder refused through ${via} keeps the typed text and takes the focus when the reload ${reload}`, async () => {
+      await click(gear());
+      refuseFolder();
+      if (reload === "fails") mock.handlers.set("get_settings", () => Promise.reject("read failed"));
+      const input = await typeFolder("Takes\\Today");
+      if (via === "Enter") input.form.requestSubmit();
+      else await click(input.form.querySelector("button"));
+      await settle();
+      assert(settingsAlerts()[0]?.startsWith(folderError), "Refusal missing");
+      assert(input.value === "Takes\\Today", `Typed folder replaced by ${input.value}`);
+      assert(document.activeElement === input, "The folder field did not take the focus");
+      mock.handlers.clear();
+      await changeSelect("#fps", "30");
+      assert(mock.settings.save_dir === "C:\\Videos", "A refused folder was saved with another setting");
+    });
+  }
+}
+
+await test("one pair of quotes around the folder is removed before it is applied", async () => {
+  await click(gear());
+  for (const [typed, folder] of [['"D:\\My Clips"', "D:\\My Clips"], ['""D:\\x""', '"D:\\x"'], ['D:\\a"b', 'D:\\a"b']]) {
+    const input = await typeFolder(typed);
+    input.form.requestSubmit();
+    await settle();
+    assert(saveDirApplied().at(-1) === folder && input.value === folder, `${typed} was applied as ${saveDirApplied().at(-1)}`);
+  }
+});
+
+for (const [language, mark] of [["en", "(not applied)"], ["ja", "（未適用）"]]) {
+  await test(`unsaved text in the folder and bitrate fields is marked in ${language}`, async () => {
+    await click(gear(language));
+    const marked = (selector) => find(selector).labels[0].textContent.includes(mark);
+    const fields = ["#save-dir", "#video-bitrate"];
+    assert(!fields.some(marked), "Saved values are marked");
+    await typeFolder("D:\\New");
+    await editBitrate("30000");
+    assert(fields.every(marked), "Edited fields are not marked");
+    await click(gear(language));
+    await click(gear(language));
+    assert(find("#save-dir").value === "D:\\New" && fields.every(marked), "Reopening lost a draft or its mark");
+    await submitBitrate();
+    assert(!marked("#video-bitrate") && marked("#save-dir"), "Wrong marks after the bitrate was applied");
+    find("#save-dir").form.requestSubmit();
+    await settle();
+    assert(!fields.some(marked), "An applied folder is still marked");
+    await typeFolder("D:\\Newer");
+    await typeFolder("D:\\New");
+    assert(!marked("#save-dir"), "The saved text is marked after it was typed again");
+  }, { setup: () => { mock.settings.language = language; mock.settings.video_bitrate_kbps = 12000; } });
+
+  for (const [width, height] of [[640, 336], [320, 200]]) {
+    await test(`settings errors stay visible while the page scrolls at ${width} × ${height} in ${language}`, () =>
+      atAppSize(width, height, async (app) => {
+        await click(gear(language));
+        const shown = () => settingsAlerts().length;
+        assert(shown() === 1, "Hotkey error missing");
+        refuseFolder();
+        const input = await typeFolder("Takes");
+        input.form.requestSubmit();
+        await settle();
+        assert(shown() === 2, "Folder error missing");
+        const content = find(".content");
+        visibleBox(input, content.getBoundingClientRect(), "Focused folder field");
+        const errors = find(".settings-errors");
+        for (const top of [0, content.scrollHeight]) {
+          content.scrollTop = top;
+          for (const alert of document.querySelectorAll('[role="alert"]')) {
+            alert.scrollIntoView({ block: "nearest" });
+            visibleBox(alert, belowCaption(app), "Settings error");
+          }
+          assert(!overlap(errors.getBoundingClientRect(), visibleBox(content, belowCaption(app), "Settings")),
+            "The errors cover the settings");
+        }
+        assert(content.scrollWidth <= content.clientWidth && errors.scrollWidth <= errors.clientWidth, "Settings scroll sideways");
+      }), { setup: () => { mock.settings.language = language; failedHotkey.setup(); } });
+  }
+}
+
+for (const [language, reason] of [["en", "Settings cannot be changed while recording."], ["ja", "録画中は設定を変更できません。"]]) {
+  await test(`settings say why they are locked during a recording in ${language}`, async () => {
+    await click(gear(language));
+    assert(!find(".settings-page").textContent.includes(reason), "Idle settings claim a recording");
+    mock.status = { ...idle, recording: true };
+    await poll();
+    assert(find("fieldset.settings").disabled && find(".settings-page").textContent.includes(reason), "Reason missing");
+  }, { setup: () => { mock.settings.language = language; } });
+}
+
+const showingWindows = (...titles) => mock.handlers.set("list_windows", () => titles.map(([hwnd, title]) => ({ hwnd, title })));
+const windowTitles = () => [...find("#window").options].map((option) => option.textContent.trim());
+const focusWindow = async () => { window.dispatchEvent(new Event("focus")); await settle(); };
+const windowRequests = () => argsOf("list_windows").length;
+
+await test("switching to Window and focusing the app reload the window list without locking it", async () => {
+  showingWindows([42, "Window"], [43, "Opened later"]);
+  await click(modeRadio("window"));
+  assert(same(windowTitles(), ["Window", "Opened later"]), `Stale list after the switch: ${windowTitles()}`);
+  await changeSelect("#window", "43");
+  const reload = deferred();
+  mock.handlers.set("list_windows", () => reload.promise);
+  await focusWindow();
+  assert(!find("fieldset.target").disabled && !find(".record-button").disabled, "The reload locked the controls");
+  reload.resolve([{ hwnd: 44, title: "New" }, { hwnd: 43, title: "Renamed" }]);
+  await settle();
+  assert(same(windowTitles(), ["New", "Renamed"]) && hotkeyTarget().hwnd === 43, "Stale list or lost selection after the focus");
+  assert(document.activeElement === find("#window"), "The reload moved the focus");
+  showingWindows([44, "New"]);
+  await focusWindow();
+  assert(hotkeyTarget() === null && find(".record-button").disabled, "Another window was selected silently");
+});
+
+await test("a failed automatic reload of the windows stays silent and the button reports it", async () => {
+  await click(modeRadio("window"));
+  mock.handlers.set("list_windows", () => Promise.reject("Could not get the window list: denied"));
+  await focusWindow();
+  assert(!find('[role="alert"]') && same(windowTitles(), ["Window"]), "The automatic reload showed its error or lost the list");
+  await click(find(".refresh"));
+  assert(find('[role="alert"]')?.textContent === "Could not get the window list: denied", "The button hid its error");
+});
+
+await test("focusing the app in Monitor mode requests no windows", async () => {
+  const before = windowRequests();
+  await focusWindow();
+  assert(windowRequests() === before, "Windows were requested");
+});
+
+for (const [state, enter] of [
+  ["recording", async () => click(find(".record-button"))],
+  ["a refresh", async () => { mock.handlers.set("list_windows", () => new Promise(() => {})); await click(find(".refresh")); }],
+  ["the countdown", async () => { mock.settings.start_countdown = true; await click(find(".record-button")); }],
+  ["an open list", async () => {
+    // Opening a picker needs a real click, so report the state that the page asks for.
+    const matches = find("#window").matches.bind(find("#window"));
+    find("#window").matches = (selector) => selector === ":open" || matches(selector);
+  }],
+]) {
+  await test(`focusing the app during ${state} leaves the window list alone`, async () => {
+    await click(modeRadio("window"));
+    const late = deferred();
+    mock.handlers.set("list_windows", () => late.promise);
+    await focusWindow();
+    mock.handlers.delete("list_windows");
+    await enter();
+    const before = windowRequests();
+    await focusWindow();
+    assert(windowRequests() === before, "The windows were requested");
+    late.resolve([{ hwnd: 43, title: "Late" }]);
+    await settle();
+    assert(same(windowTitles(), ["Window"]), "A late answer replaced the list");
+  }, state === "the countdown" ? withCountdown : {});
+}
+
+for (const [language, primary] of [["en", "2 (primary): DELL U2720Q (3840 × 2160)"], ["ja", "2（メイン）: DELL U2720Q (3840 × 2160)"]]) {
+  await test(`equal monitors differ by number and the primary one is preselected in ${language}`, async () => {
+    const labels = [...monitorPicker().options].map((option) => option.textContent.trim());
+    assert(same(labels, ["1: DELL U2720Q (3840 × 2160)", primary]), `Wrong monitor names: ${labels}`);
+    assert(same(hotkeyTarget(), { kind: "monitor", monitor_index: 2 }), "The primary monitor is not preselected");
+    await chooseMonitor(0);
+    await click(find(".refresh"));
+    assert(same(hotkeyTarget(), { kind: "monitor", monitor_index: 1 }), "A refresh replaced the chosen monitor");
+  }, { setup: () => {
+    mock.settings.language = language;
+    mock.handlers.set("list_monitors", () => [1, 2].map((index) =>
+      ({ index, name: "DELL U2720Q", width: 3840, height: 2160, primary: index === 2 })));
+  } });
+}
+
+const hotkeyHint = () => find(".hotkey-hint")?.textContent.trim();
+for (const [language, starts, stops] of [["en", "to start", "to stop"], ["ja", "で開始", "で停止"]]) {
+  for (const [width, height] of [[640, 336], [320, 200]]) {
+    await test(`the action bar names the hotkey at ${width} × ${height} in ${language}`, () => atAppSize(width, height, async (app) => {
+      const fits = () => {
+        const area = belowCaption(app);
+        const parts = [".recording", ".hotkey-hint", ".summary", ".record-button"].map(find).filter(Boolean);
+        const boxes = parts.map((part) => visibleBox(part, area, part.className));
+        for (const [index, box] of boxes.entries()) {
+          assert(!boxes.slice(index + 1).some((other) => overlap(box, other)), `${parts[index].className} overlaps`);
+        }
+        assert(parts.every((part) => part.scrollWidth <= part.clientWidth), "Text is cut off");
+        assert(find(".content").clientHeight >= 44, `Only ${find(".content").clientHeight}px left for the target`);
+      };
+      assert(hotkeyHint() === `Ctrl+Alt+Shift+Win+R ${starts}`, `Wrong idle hint: ${hotkeyHint()}`);
+      fits();
+      mock.status = { ...idle, recording: true, elapsed_ms: 9_000_000, settings: {
+        codec: "h264", video_bitrate_kbps: 15000, audio_bitrate_kbps: 192, fps: 60,
+        with_audio: true, with_cursor: true, with_input_log: false,
+      } };
+      await poll();
+      assert(hotkeyHint() === `Ctrl+Alt+Shift+Win+R ${stops}`, `Wrong hint while recording: ${hotkeyHint()}`);
+      fits();
+    }), { setup: () => { mock.settings.language = language; mock.settings.hotkey = "Ctrl+Alt+Shift+Super+KeyR"; } });
+  }
+}
+
+await test("the action bar names no hotkey that is off", async () => {
+  assert(!hotkeyHint(), `Hotkey shown: ${hotkeyHint()}`);
+}, { setup: () => { mock.settings.hotkey_enabled = false; } });
+
+await test("the action bar names no hotkey that could not be registered", async () => {
+  assert(!hotkeyHint(), `Hotkey shown: ${hotkeyHint()}`);
+  await click(gear());
+  await click([...document.querySelectorAll("button")].find((button) => button.textContent.trim() === "Reset to default"));
+  await click(gear());
+  assert(hotkeyHint() === "Ctrl+Shift+F9 to start", "The registered hotkey is missing");
+}, failedHotkey);
+
+for (const [key, modifiers] of [["F5", {}], ["r", { ctrlKey: true }], ["R", { ctrlKey: true, shiftKey: true }]]) {
+  await test(`${modifiers.ctrlKey ? "Ctrl+" : ""}${key} refreshes the targets instead of the page`, async () => {
+    await click(modeRadio("region"));
+    mock.handlers.set("select_region", () => firstRegion);
+    await click(regionButton());
+    monitorPicker().focus();
+    const refresh = deferred();
+    mock.handlers.set("list_monitors", () => refresh.promise);
+    const requests = () => argsOf("list_monitors").length;
+    const before = requests();
+    assert((await hold(key, modifiers)).defaultPrevented, "The page would reload");
+    assert(requests() === before + 1, "The monitors were not refreshed");
+    await frame();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key, ...modifiers }));
+    refresh.resolve(monitorSizes([1, 1920, 1080])().map((monitor) => ({ ...monitor, name: "Monitor" })));
+    await settle();
+    assert(requests() === before + 1, "A key press during the refresh started another one");
+    assert(same(hotkeyTarget(), { kind: "region", ...firstRegion }), "The region was lost");
+    assert(document.activeElement === monitorPicker(), "The refresh lost the focus");
+
+    await click(find(".record-button"));
+    assert((await hold(key, modifiers)).defaultPrevented && requests() === before + 1, "Refreshed or reloaded while recording");
+    await click(gear());
+    assert((await hold(key, modifiers)).defaultPrevented && requests() === before + 1, "Refreshed or reloaded in the settings");
+  });
+}
+
+const contextMenu = (target) => {
+  const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+  target.dispatchEvent(event);
+  return !event.defaultPrevented;
+};
+
+await test("only text fields and selected text keep a context menu", async () => {
+  assert(!contextMenu(find(".target-label")) && !contextMenu(modeRadio("monitor")), "The page menu can reload the page");
+  await click(gear());
+  assert(contextMenu(find("#save-dir")) && contextMenu(bitrate()), "Text field menu blocked");
+  assert(!contextMenu(settingsCheckbox("Include cursor")), "The page menu can reload the page from a checkbox");
+  assert(!(await hold("a", { ctrlKey: true })).defaultPrevented, "Select all was blocked");
+  getSelection().selectAllChildren(find("#input-log-hint"));
+  assert(contextMenu(find("#input-log-hint")), "Selected text cannot be copied from its menu");
+  getSelection().removeAllRanges();
+}, { setup: () => { mock.settings.video_bitrate_kbps = 12000; } });
+
+await test("a CLI recording is not shown as a recording of the selected target", async () => {
+  const label = () => find(".target-label").textContent.trim();
+  await click(find(".record-button"));
+  mock.status = { ...idle, recording: true };
+  await poll();
+  assert(label() === "Recording target", "The target of the own recording is in doubt");
+  // Another recording can follow between two polls.
+  mock.status = { ...idle, recording: true, from_cli: true };
+  await poll();
+  assert(label() === "Target for the next recording", "The CLI recording was taken for the previous one");
+  mock.handlers.set("stop_recording", () => { mock.status = { ...idle }; return savedFile; });
+  await click(find(".record-button"));
+  // The hotkey records the selected target.
+  mock.status = { ...idle, recording: true };
+  await poll();
+  assert(label() === "Recording target", "The target of the hotkey recording is in doubt");
+  mock.status = { ...idle };
+  await poll();
+  mock.status = { ...idle, recording: true, from_cli: true, settings: null };
+  await poll();
+  assert(label() === "Target for the next recording", `The CLI recording claims the selected target: ${label()}`);
+  await atAppSize(320, 200, (app) => {
+    assert(visibleBox(find(".target-label"), belowCaption(app), "Target label").height > 10, "The label is hidden in a small window");
+  });
+  mock.status = { ...idle };
+  await poll();
+  assert(label() === "Recording target", "The label survived the recording");
+});
+
+for (const [elapsed, shown] of [[3_599_000, "59:59"], [3_600_000, "1:00:00"], [9_000_000, "2:30:00"], [36_061_000, "10:01:01"]]) {
+  await test(`an elapsed time of ${elapsed / 1000} seconds reads ${shown}`, async () => {
+    mock.status = { ...idle, recording: true, elapsed_ms: elapsed };
+    await poll();
+    assert(find(".elapsed").textContent === shown, `Wrong elapsed time: ${find(".elapsed").textContent}`);
+  });
+}
+
+await test("a long window title does not make the page scroll sideways", async () => {
+  for (const [width, height] of [[640, 336], [320, 200]]) {
+    await atAppSize(width, height, async () => {
+      showingWindows([42, "A window with an exceptionally long title ".repeat(4)]);
+      await click(modeRadio("window"));
+      const content = find(".content");
+      assert(windowTitles()[0].length > 100 && content.scrollWidth <= content.clientWidth,
+        `Content is ${content.scrollWidth}px wide in ${content.clientWidth}px`);
+      visibleBox(find("#window"), find(".inline").getBoundingClientRect(), "Window list");
+      await click(modeRadio("monitor"));
+    });
+  }
+});
 
 for (const ratio of [1, 1.5]) {
   await overlayTest(`the bottom-edge dimensions stay visible beside the toolbar at ${ratio * 100}% scale`, async () => {
@@ -1734,6 +2055,51 @@ await overlayTest("region pointer edits announce at drag end rather than on each
   await settle();
   assert(status.textContent.includes("X 100, Y 100") && status.textContent.includes("Width 210, height 150 physical pixels"), "Drag completion did not announce the selection");
   assert(same(await confirmed(), { x: 100, y: 100, width: 210, height: 150 }), "Release position was ignored");
+});
+
+for (const [mode, at, cursor] of [
+  ["drawing", [500, 400], "crosshair"], ["moving", [200, 170], "move"],
+  ["nw", [100, 100], "nwse-resize"], ["n", [200, 100], "ns-resize"], ["ne", [300, 100], "nesw-resize"],
+  ["e", [300, 170], "ew-resize"], ["se", [300, 240], "nwse-resize"], ["s", [200, 240], "ns-resize"],
+  ["sw", [100, 240], "nesw-resize"], ["w", [100, 170], "ew-resize"],
+]) {
+  await overlayTest(`the ${cursor} cursor stays while the region drag is ${mode}`, async () => {
+    const cursorOf = (element) => getComputedStyle(element).cursor;
+    await drag([100, 100], [300, 240]);
+    const target = document.elementFromPoint(...at);
+    assert(cursorOf(target) === cursor, `Wrong cursor before the drag: ${cursorOf(target)}`);
+    pointer(target, "pointerdown", ...at);
+    pointer(surface(), "pointermove", at[0] + 30, at[1] + 30);
+    await settle();
+    // The overlay captures the pointer, so its cursor is the one shown.
+    assert(cursorOf(surface()) === cursor, `Wrong cursor during the drag: ${cursorOf(surface())}`);
+    pointer(surface(), "pointerup", at[0] + 30, at[1] + 30);
+    await settle();
+    assert(cursorOf(surface()) === "crosshair", "The cursor stayed after the drag");
+  });
+}
+
+await overlayTest("a held arrow key announces the region once, after the release or a pause", async () => {
+  const status = find('.overlay [role="status"]');
+  await press("ArrowRight");
+  const before = status.textContent;
+  for (let step = 0; step < 60; step++) await hold("ArrowRight", { repeat: step > 0 });
+  assert(status.textContent === before, "A repeated step was announced");
+  await press("ArrowRight");
+  const released = status.textContent;
+  assert(released !== before, "The release announced nothing");
+  await hold("ArrowRight");
+  assert(status.textContent === released, "The step was announced at once");
+  await new Promise((r) => setTimeout(r, 400));
+  assert(status.textContent !== released, "The pause announced nothing");
+});
+
+await overlayTest("reload keys and the page menu cannot drop the drawn region", async () => {
+  await drag([100, 100], [300, 240]);
+  for (const [key, modifiers] of [["F5", {}], ["r", { ctrlKey: true }]]) {
+    assert((await hold(key, modifiers)).defaultPrevented, `${key} would reload the page`);
+  }
+  assert(!contextMenu(surface()), "The page menu can reload the page");
 });
 
 await overlayTest("region Enter on the confirm button is left to its click", async () => {

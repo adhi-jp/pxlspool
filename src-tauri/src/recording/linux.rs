@@ -467,7 +467,7 @@ fn spawn_ffmpeg(command: &mut Command, output: &OutputClaim) -> Result<Child, St
 
 fn ffmpeg_error(detail: &str, with_audio: bool) -> String {
     if with_audio {
-        format!("FFmpeg failed. Check X11 capture, fd output and the selected codec. For audio, check the PulseAudio playback monitor or use --audio off: {detail}")
+        format!("FFmpeg failed. Check X11 capture, fd output and the selected codec. For audio, check the PulseAudio playback monitor or turn off system audio (--audio off): {detail}")
     } else {
         format!("FFmpeg failed. Check X11 capture, fd output and the selected codec: {detail}")
     }
@@ -1206,7 +1206,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.contains("missing codec"));
-        assert!(error.contains("--audio off"));
+        assert!(error.contains(" or turn off system audio (--audio off): "));
         assert_eq!(fs::read(&fixture.0.path).unwrap(), b"partial");
 
         let fixture = Fixture::new();

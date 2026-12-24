@@ -22,8 +22,10 @@ capture native Wayland windows or desktops.
 
 1. Launch the app and choose the recording target (Monitor / Window / Region).
    WSLg and other XWayland sessions offer only Window capture.
-   If an app is missing, open a visible window with a title and press
-   "Refresh window list". For a GTK app that starts on Wayland, try
+   The monitor list shows the number of each monitor and marks the primary one,
+   which is selected at the start. The window list is reloaded when you choose
+   Window or return to pxlspool. If an app is missing, open a visible window
+   with a title and press "Refresh window list". For a GTK app that starts on Wayland, try
    launching the target with `GDK_BACKEND=x11`, then refresh the list.
    If the selected window disappears from the refreshed list, choose another
    window. Neither the button nor the hotkey starts without a selected target.
@@ -39,7 +41,8 @@ capture native Wayland windows or desktops.
      monitor is gone or replaced, or that the region no longer fits.
 2. If needed, change settings in "Settings". Changes are kept after a restart.
    Selectors and checkboxes save immediately. For the video bitrate and save
-   folder, use "Apply" or press Enter to save an edit.
+   folder, use "Apply" or press Enter to save an edit. Until then the field is
+   marked "(not applied)".
    - **Language** defaults to System, which follows the Windows display language
      or the Linux message locale, with English as the fallback. You can select
      English or Japanese directly.
@@ -67,9 +70,12 @@ capture native Wayland windows or desktops.
    - **Start/stop recording hotkey**: Ctrl+Shift+F9 by default. Press the key button, then
      press new keys to change it, and "Reset to default" changes it back
 3. "Start recording" or the hotkey (**Ctrl+Shift+F9** by default; it can be changed in the settings)
-   starts and stops recording.
+   starts and stops recording. The hotkey is shown beside the button while it is
+   enabled and registered.
    During recording the summary shows the requested settings for that session,
    including CLI overrides. When idle it shows the saved settings.
+   When the CLI started the recording, the target selected in the window is
+   labeled "Target for the next recording".
    After stopping, the saved path is shown, and "Open folder" opens the file manager.
    If an error is reported but the video was saved, "Open folder" appears beside the error.
    Linux shortcuts depend on X11 key delivery. When a Windows or native Wayland
@@ -354,7 +360,7 @@ pxlspool-cli --help
   `{"ok":false,"error":"pxlspool is not running"}` with exit code 1.
 - `list monitors` / `list windows`: the list of targets that can be passed to `start`.
   ```
-  {"ok":true,"monitors":[{"index":1,"name":"...","width":1920,"height":1080}]}
+  {"ok":true,"monitors":[{"index":1,"name":"...","primary":true,"width":1920,"height":1080}]}
   {"ok":true,"windows":[{"hwnd":1234567,"title":"...","process":"notepad.exe"}]}
   ```
   `process` is the executable name or `null` if unavailable (for example, a

@@ -91,6 +91,7 @@ fn thread_options(codec: Codec, pixels: u64, cpus: usize) -> &'static [&'static 
 pub struct MonitorInfo {
     pub(crate) index: usize,
     pub(crate) name: String,
+    pub(crate) primary: bool,
     pub(crate) width: u32,
     pub(crate) height: u32,
 }
@@ -1309,6 +1310,7 @@ pub fn list_windows(_app: AppHandle) -> Result<Vec<WindowInfo>, String> {
 #[cfg(windows)]
 #[tauri::command]
 pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
+    let primary = Monitor::primary().ok();
     Monitor::enumerate()
         .map_err(|error| format!("Could not get the monitor list: {error}"))?
         .into_iter()
@@ -1329,6 +1331,7 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
             Ok(MonitorInfo {
                 index,
                 name,
+                primary: Some(monitor) == primary,
                 width,
                 height,
             })
@@ -2682,7 +2685,7 @@ fn check_output_location(codec: Codec, output: &Path) -> Result<(), String> {
     }
     if is_wsl_share(output) {
         return Err(
-            r"H.264/HEVC cannot save directly to the WSL side (\\wsl.localhost). Specify a path on a Windows drive or use --codec lossless"
+            r"H.264/HEVC cannot save directly to the WSL side (\\wsl.localhost). Specify a path on a Windows drive or choose Lossless (--codec lossless)"
                 .to_string(),
         );
     }
@@ -2691,7 +2694,7 @@ fn check_output_location(codec: Codec, output: &Path) -> Result<(), String> {
     // before creating directories or claiming an output file.
     if unc_server(output).is_some() {
         return Err(
-            r"The current H.264/HEVC encoder cannot save directly to a UNC path. Specify a path on a Windows drive or use --codec lossless"
+            r"The current H.264/HEVC encoder cannot save directly to a UNC path. Specify a path on a Windows drive or choose Lossless (--codec lossless)"
                 .to_string(),
         );
     }
@@ -2713,7 +2716,7 @@ fn check_output_location(codec: Codec, output: &Path) -> Result<(), String> {
         .and_then(|canonical| canonical_unc_display(&canonical));
     if let Some(network_path) = network_path {
         return Err(format!(
-            r"The current H.264/HEVC encoder cannot save directly to a network save location ({network_path}). Specify a path on a local drive or use --codec lossless"
+            r"The current H.264/HEVC encoder cannot save directly to a network save location ({network_path}). Specify a path on a local drive or choose Lossless (--codec lossless)"
         ));
     }
     Ok(())
@@ -3885,7 +3888,7 @@ pub(crate) mod tests {
             for codec in [Codec::H264, Codec::Hevc] {
                 let error = check_output_location(codec, Path::new(path)).unwrap_err();
                 assert!(error.contains(expected), "{codec:?} {path}: {error}");
-                assert!(error.contains("--codec lossless"), "{error}");
+                assert!(error.ends_with(" or choose Lossless (--codec lossless)"), "{error}");
                 if expected == "UNC" {
                     assert!(!error.contains("WSL"), "{path}: {error}");
                 }
