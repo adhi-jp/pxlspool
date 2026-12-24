@@ -375,7 +375,7 @@ impl Drop for Registration {
     fn drop(&mut self) {
         if let Err(error) = self.restore() {
             // The log itself is complete, so this is not its failure.
-            eprintln!("Could not restore the input registration: {error}");
+            log_error!("Could not restore the input registration: {error}");
         }
         // SAFETY: only the creating thread owns this window.
         unsafe { DestroyWindow(self.hwnd); }

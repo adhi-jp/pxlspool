@@ -100,7 +100,7 @@ fn is_name_taken(error: &std::io::Error) -> bool {
 pub fn spawn_server(app: AppHandle, listener: Listener) {
     tauri::async_runtime::spawn(async move {
         if let Err(error) = serve(&app, listener).await {
-            eprintln!(
+            log_error!(
                 "Could not create the named pipe for the CLI. The app cannot be controlled from the CLI: {error}"
             );
             // A windowless app has no other way to receive a stop or quit.
@@ -126,12 +126,12 @@ async fn serve(app: &AppHandle, listener: Listener) -> std::io::Result<()> {
         let next = endpoint.create(false)?;
         let pipe = std::mem::replace(&mut listener, next);
         if let Err(error) = connected {
-            eprintln!("Could not accept a connection from the CLI: {error}");
+            log_error!("Could not accept a connection from the CLI: {error}");
             continue;
         }
         // Requests are handled one at a time, in order.
         if let Err(error) = serve_connection(app, pipe).await {
-            eprintln!("Failed to communicate with the CLI: {error}");
+            log_error!("Failed to communicate with the CLI: {error}");
         }
     }
 }
@@ -222,7 +222,7 @@ fn allow_server_foreground(pipe: &impl AsHandle) {
     // SAFETY: handle is the client-side handle, open for the duration of the call. server_process receives
     // the result.
     if unsafe { GetNamedPipeServerProcessId(handle, &mut server_process) } == 0 {
-        eprintln!(
+        log_error!(
             "Could not identify the process of the running pxlspool: {}",
             std::io::Error::last_os_error()
         );
@@ -230,7 +230,7 @@ fn allow_server_foreground(pipe: &impl AsHandle) {
     }
     // SAFETY: Only a process ID is passed, no pointer.
     if unsafe { AllowSetForegroundWindow(server_process) } == 0 {
-        eprintln!(
+        log_error!(
             "Could not give the running pxlspool permission to come to the foreground: {}",
             std::io::Error::last_os_error()
         );

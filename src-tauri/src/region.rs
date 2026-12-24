@@ -120,7 +120,7 @@ pub async fn select_region(
             // Close the overlay and restore the main window, including when it failed.
             if let Some(overlay) = app.get_webview_window(&label) {
                 if let Err(error) = overlay.destroy() {
-                    eprintln!("Could not close the region selection window: {error}");
+                    log_error!("Could not close the region selection window: {error}");
                 }
             }
             crate::restore_main_window(&app);
@@ -219,11 +219,11 @@ fn region_url(size: PhysicalSize<u32>, locale: Locale) -> String {
 
 fn minimize_main_window(app: &AppHandle) {
     let Some(window) = app.get_webview_window(crate::MAIN_WINDOW_LABEL) else {
-        eprintln!("Could not find the main window to minimize during region selection");
+        log_error!("Could not find the main window to minimize during region selection");
         return;
     };
     if let Err(error) = window.minimize() {
-        eprintln!("Could not minimize the main window during region selection: {error}");
+        log_error!("Could not minimize the main window during region selection: {error}");
     }
 }
 

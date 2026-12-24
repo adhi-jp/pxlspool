@@ -72,7 +72,7 @@ pub(crate) fn window_resized(window: &tauri::Window) {
         let locale = language.resolve(i18n::os_locale());
         let handle = app.clone();
         if let Err(error) = app.run_on_main_thread(move || store(&handle, enabled, locale)) {
-            eprintln!("Could not move the main window to the tray: {error}");
+            log_error!("Could not move the main window to the tray: {error}");
         }
     });
 }
@@ -98,23 +98,23 @@ pub(crate) fn store(app: &AppHandle, enabled: bool, locale: Locale) {
     // quiet minimize from the CLI) must be recorded before hiding, or tao rewrites the window style
     // and the window can no longer be restored. minimize only rereads the real state here.
     if let Err(error) = window.minimize() {
-        eprintln!("Could not record the minimized state of the main window: {error}");
+        log_error!("Could not record the minimized state of the main window: {error}");
         return;
     }
     match add_icon(app, locale) {
         Ok(true) => {}
         Ok(false) => {
-            eprintln!("The shell did not show the tray icon. The window stays on the taskbar");
+            log_error!("The shell did not show the tray icon. The window stays on the taskbar");
             return;
         }
         Err(error) => {
-            eprintln!("Could not create the tray icon. The window stays on the taskbar: {error}");
+            log_error!("Could not create the tray icon. The window stays on the taskbar: {error}");
             remove_icon(app);
             return;
         }
     }
     if let Err(error) = window.hide() {
-        eprintln!("Could not hide the main window: {error}");
+        log_error!("Could not hide the main window: {error}");
         remove_icon(app);
     }
 }
@@ -177,7 +177,7 @@ fn restore(app: &AppHandle) -> Result<(), String> {
 pub(crate) fn restore_later(app: &AppHandle) {
     let handle = app.clone();
     if let Err(error) = app.run_on_main_thread(move || restore_unless_closing(&handle)) {
-        eprintln!("Could not restore the main window: {error}");
+        log_error!("Could not restore the main window: {error}");
     }
 }
 
@@ -200,7 +200,7 @@ pub(crate) fn restore_and_wait(app: &AppHandle, timeout: Duration) -> Result<(),
 pub(crate) fn minimize_quietly(app: &AppHandle) {
     let handle = app.clone();
     if let Err(error) = app.run_on_main_thread(move || minimize_without_activation(&handle)) {
-        eprintln!("Could not minimize the window after recording started: {error}");
+        log_error!("Could not minimize the window after recording started: {error}");
     }
 }
 
@@ -209,7 +209,7 @@ fn minimize_without_activation(app: &AppHandle) {
         return;
     }
     let Some(window) = app.get_webview_window(crate::MAIN_WINDOW_LABEL) else {
-        eprintln!("Could not find the main window to minimize after recording started");
+        log_error!("Could not find the main window to minimize after recording started");
         return;
     };
     match window.hwnd() {
@@ -220,7 +220,7 @@ fn minimize_without_activation(app: &AppHandle) {
                 ShowWindow(hwnd.0, SW_SHOWMINNOACTIVE);
             }
         },
-        Err(error) => eprintln!("Could not get the main window handle: {error}"),
+        Err(error) => log_error!("Could not get the main window handle: {error}"),
     }
 }
 
@@ -230,7 +230,7 @@ fn minimize_without_activation(app: &AppHandle) {
 pub(crate) fn request_attention(app: &AppHandle) {
     let handle = app.clone();
     if let Err(error) = app.run_on_main_thread(move || flash_on_taskbar(&handle)) {
-        eprintln!("Could not flash the taskbar for the size warning: {error}");
+        log_error!("Could not flash the taskbar for the size warning: {error}");
     }
 }
 
@@ -239,15 +239,15 @@ fn flash_on_taskbar(app: &AppHandle) {
         return;
     }
     let Some(window) = app.get_webview_window(crate::MAIN_WINDOW_LABEL) else {
-        eprintln!("Could not find the main window to notify of the size warning");
+        log_error!("Could not find the main window to notify of the size warning");
         return;
     };
     match window.hwnd() {
         Ok(hwnd) => keep_on_taskbar(app, &window, hwnd.0),
-        Err(error) => eprintln!("Could not get the main window handle: {error}"),
+        Err(error) => log_error!("Could not get the main window handle: {error}"),
     }
     if let Err(error) = window.request_user_attention(Some(UserAttentionType::Critical)) {
-        eprintln!("Could not flash the taskbar for the size warning: {error}");
+        log_error!("Could not flash the taskbar for the size warning: {error}");
     }
 }
 
@@ -267,14 +267,14 @@ fn keep_on_taskbar(app: &AppHandle, window: &WebviewWindow, hwnd: HWND) {
         // Have tao record that the window is visible again, or its next state change hides it. The
         // window is already shown, so this changes nothing on screen.
         if let Err(error) = window.show() {
-            eprintln!("Could not record the visible state of the main window: {error}");
+            log_error!("Could not record the visible state of the main window: {error}");
         }
         remove_icon(app);
     }
     // Have tao record a minimize it did not perform itself, so that it flashes a minimized window.
     // minimize only rereads the real state here.
     if let Err(error) = window.minimize() {
-        eprintln!("Could not record the minimized state of the main window: {error}");
+        log_error!("Could not record the minimized state of the main window: {error}");
     }
 }
 
@@ -306,7 +306,7 @@ fn restore_unless_closing(app: &AppHandle) {
         return;
     }
     if let Err(error) = restore(app) {
-        eprintln!("{error}");
+        log_error!("{error}");
     }
 }
 

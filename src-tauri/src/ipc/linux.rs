@@ -49,7 +49,7 @@ async fn serve(app: &AppHandle, listener: Listener) {
         let (stream, _) = match connection {
             Ok(connection) => connection,
             Err(error) => {
-                eprintln!("Could not accept a connection from the CLI: {error}");
+                log_error!("Could not accept a connection from the CLI: {error}");
                 tokio::time::sleep(HANDOFF_RETRY_INTERVAL).await;
                 continue;
             }
@@ -57,17 +57,17 @@ async fn serve(app: &AppHandle, listener: Listener) {
         match endpoint.peer_is_owner(&stream) {
             Ok(true) => {}
             Ok(false) => {
-                eprintln!("Refused a CLI socket connection from another user");
+                log_error!("Refused a CLI socket connection from another user");
                 continue;
             }
             Err(error) => {
-                eprintln!("Could not verify the CLI socket peer: {error}");
+                log_error!("Could not verify the CLI socket peer: {error}");
                 continue;
             }
         }
         // Serve one request at a time, including the response and drain.
         if let Err(error) = serve_connection(app, stream).await {
-            eprintln!("Failed to communicate with the CLI: {error}");
+            log_error!("Failed to communicate with the CLI: {error}");
         }
     }
 }

@@ -755,7 +755,7 @@ impl LosslessTail {
             };
             if let Some(child) = child {
                 if let Err(error) = child.kill() {
-                    eprintln!("Could not terminate ffmpeg, which did not respond to the stop: {error}");
+                    log_error!("Could not terminate ffmpeg, which did not respond to the stop: {error}");
                 }
             }
         }
@@ -1487,7 +1487,7 @@ fn remove_temp_nonfatal(path: &Path) {
     match fs::remove_file(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => eprintln!(
+        Err(error) => log_error!(
             "Could not delete the temporary file ({}): {error}",
             path.display()
         ),

@@ -1,3 +1,11 @@
+// eprintln! panics when nobody reads stderr anymore, which ends the thread that reports the error.
+macro_rules! log_error {
+    ($($message:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($message)*);
+    }};
+}
+
 #[cfg(windows)]
 mod audio;
 mod hotkey;
@@ -85,7 +93,7 @@ fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWin
         &settings,
         &mut hotkey::PluginRegistrar(app),
     ) {
-        eprintln!(
+        log_error!(
             "Could not initialize the global hotkey ({}). \
              Another app may be using the same key: {error}",
             settings.hotkey
@@ -122,20 +130,20 @@ fn restore_main_window(app: &tauri::AppHandle) {
         return;
     }
     let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
-        eprintln!("Could not find the main window to restore");
+        log_error!("Could not find the main window to restore");
         return;
     };
     // Queue the restore on the same path as any pending minimize request.
     if let Err(error) = window.unminimize() {
-        eprintln!("Could not restore the main window: {error}");
+        log_error!("Could not restore the main window: {error}");
     }
     // A stop holds the recording lock. Do not wait for the UI thread.
     if let Err(error) = app.run_on_main_thread(move || {
         if let Err(error) = present_main_window(&window) {
-            eprintln!("{error}");
+            log_error!("{error}");
         }
     }) {
-        eprintln!("Could not restore the main window: {error}");
+        log_error!("Could not restore the main window: {error}");
     }
 }
 
@@ -143,7 +151,7 @@ fn close_from_cli(app: &tauri::AppHandle) {
     // Window and tray operations belong on the main thread. Exit even if the event loop is gone.
     let handle = app.clone();
     if let Err(error) = app.run_on_main_thread(move || close_app(&handle)) {
-        eprintln!("Could not close pxlspool on the main thread: {error}");
+        log_error!("Could not close pxlspool on the main thread: {error}");
         finalize_and_exit(app);
     }
 }
@@ -153,7 +161,7 @@ fn close_from_cli(app: &tauri::AppHandle) {
 fn close_app(app: &tauri::AppHandle) {
     for (label, window) in app.webview_windows() {
         if let Err(error) = window.hide() {
-            eprintln!("Could not hide the window ({label}): {error}");
+            log_error!("Could not hide the window ({label}): {error}");
         }
     }
     // Nothing may show the window again while the recording is finalized.
@@ -164,7 +172,7 @@ fn close_app(app: &tauri::AppHandle) {
         .name("pxlspool-exit-finalize".to_string())
         .spawn(move || finalize_and_exit(&handle))
     {
-        eprintln!("Could not start the recording finalization thread: {error}");
+        log_error!("Could not start the recording finalization thread: {error}");
         // Even without the thread, wait on the UI thread to finalize the recording, then exit.
         finalize_and_exit(app);
     }
@@ -175,7 +183,7 @@ fn finalize_and_exit(app: &tauri::AppHandle) {
     // message is shown, the finalization in RunEvent::Exit does not wait for this message.
     let state = app.state::<RecordingState>();
     if let Err(error) = recording::finalize_on_exit(state.inner()) {
-        eprintln!("Failed to finalize the recording: {error}");
+        log_error!("Failed to finalize the recording: {error}");
         let language = app.state::<settings::SettingsState>().lock().language;
         let locale = language.resolve(i18n::os_locale());
         show_finalization_error(app, locale.finalize_failed(&error));
@@ -203,7 +211,7 @@ fn show_finalization_error(app: &tauri::AppHandle, message: String) {
         });
         dialog.present();
     }) {
-        eprintln!("Could not show the finalization error: {error}");
+        log_error!("Could not show the finalization error: {error}");
         app.exit(0);
     }
 }
@@ -231,7 +239,7 @@ fn show_error_message(text: &str) {
     use gtk::prelude::{DialogExt, GtkWindowExt, WidgetExt};
 
     if let Err(error) = gtk::init() {
-        eprintln!("{text}\nCould not display the error dialog: {error}");
+        log_error!("{text}\nCould not display the error dialog: {error}");
         return;
     }
     let dialog = error_dialog(text);
@@ -267,11 +275,11 @@ fn hotkey_handler(app: &tauri::AppHandle, shortcut: &Shortcut, event: ShortcutEv
         .name("pxlspool-hotkey-toggle".to_string())
         .spawn(move || {
             if let Err(error) = recording::toggle_from_hotkey(&app) {
-                eprintln!("Failed to run the hotkey action: {error}");
+                log_error!("Failed to run the hotkey action: {error}");
             }
         })
     {
-        eprintln!("Could not start the hotkey handling thread: {error}");
+        log_error!("Could not start the hotkey handling thread: {error}");
     }
 }
 
@@ -283,14 +291,14 @@ fn claim_instance(background: bool, identifier: &str) -> Option<ipc::Listener> {
         Err(ipc::ListenError::NameTaken(endpoint)) => endpoint,
         #[cfg(windows)]
         Err(ipc::ListenError::Failed(error)) => {
-            eprintln!(
+            log_error!(
                 "Could not create the named pipe for the CLI. The app cannot be controlled from the CLI: {error}"
             );
             return None;
         }
         #[cfg(target_os = "linux")]
         Err(ipc::ListenError::Failed(error)) => {
-            eprintln!("Could not claim the pxlspool CLI socket: {error}");
+            log_error!("Could not claim the pxlspool CLI socket: {error}");
             std::process::exit(1);
         }
     };
@@ -302,7 +310,7 @@ fn claim_instance(background: bool, identifier: &str) -> Option<ipc::Listener> {
         ipc::Handoff::Shown => std::process::exit(0),
         #[cfg(windows)]
         ipc::Handoff::OtherOwner => {
-            eprintln!(
+            log_error!(
                 "Did not connect because the pxlspool pipe belongs to another user. \
                  The app cannot be controlled from the CLI"
             );
@@ -433,7 +441,7 @@ pub fn run() {
             state.begin_closing();
             // The UI cannot be shown while the session is ending, so failures are only logged.
             if let Err(error) = recording::finalize_on_exit(state.inner()) {
-                eprintln!("Failed to finalize the recording: {error}");
+                log_error!("Failed to finalize the recording: {error}");
             }
         }
     });
@@ -455,6 +463,28 @@ mod tests {
         assert_eq!(startup_text(std::iter::empty::<&str>()), None);
         assert_eq!(startup_text(["--unknown"]), None);
         assert_eq!(startup_text(["--helpful", "--version=1"]), None);
+    }
+
+    #[test]
+    fn logging_survives_a_stderr_that_nobody_reads() {
+        const CHILD: &str = "PXLSPOOL_TEST_CLOSED_STDERR";
+        if std::env::var_os(CHILD).is_some() {
+            // The parent closes stdin once nobody reads stderr anymore.
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+            log_error!("nobody reads {}", "this");
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", "tests::logging_survives_a_stderr_that_nobody_reads"])
+            .env(CHILD, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take());
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
     }
 
     #[test]

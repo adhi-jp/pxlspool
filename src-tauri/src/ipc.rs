@@ -123,7 +123,7 @@ async fn exchange_with_exit(
         let action = tauri::async_runtime::spawn_blocking(move || handle(request))
             .await
             .map_err(|error| {
-                eprintln!("Handling a request from the CLI terminated abnormally: {error}");
+                log_error!("Handling a request from the CLI terminated abnormally: {error}");
                 format!("An internal error occurred while handling the request: {error}")
             })?;
         match action? {
@@ -197,7 +197,7 @@ where
 
 fn parse_request(line: &[u8]) -> Result<Request, String> {
     let parse_error = |error| {
-        eprintln!("Could not parse the request from the CLI: {error}");
+        log_error!("Could not parse the request from the CLI: {error}");
         format!("Could not parse the request: {error}")
     };
     #[cfg(windows)]

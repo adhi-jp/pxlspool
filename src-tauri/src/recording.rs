@@ -853,7 +853,7 @@ impl Drop for RecordingHandler {
             std::mem::replace(&mut self.encoder, EncoderSlot::Done)
         {
             if let Err(error) = encoder.finish() {
-                eprintln!("Failed to finalize the MP4: {error}");
+                log_error!("Failed to finalize the MP4: {error}");
             }
         }
     }
@@ -985,7 +985,7 @@ impl SystemAwake {
         match Self::new() {
             Ok(awake) => Some(awake),
             Err(error) => {
-                eprintln!("Could not request sleep prevention (recording continues): {error}");
+                log_error!("Could not request sleep prevention (recording continues): {error}");
                 None
             }
         }
@@ -1709,7 +1709,7 @@ where
                     time_limit: None,
                 };
                 if let Err(error) = stop_session(failed_session) {
-                    eprintln!("Failed to finalize after audio capture failed to start: {error}");
+                    log_error!("Failed to finalize after audio capture failed to start: {error}");
                 }
                 return Err(format!("Could not start recording: {audio_error}"));
             }
@@ -2021,7 +2021,7 @@ fn prepare_time_limit(
             if let Err(error) =
                 stop_recording_internal(&mut lifecycle, &app, cause, WindowRestore::Skipped)
             {
-                eprintln!("Failed to stop at the recording time limit: {error}");
+                log_error!("Failed to stop at the recording time limit: {error}");
             }
         })
         .map_err(|error| format!("Could not start the recording time limit timer: {error}"))?;
@@ -2031,11 +2031,11 @@ fn prepare_time_limit(
 #[cfg(target_os = "linux")]
 fn request_attention(app: &AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
-        eprintln!("Could not find the main window to notify of the size warning");
+        log_error!("Could not find the main window to notify of the size warning");
         return;
     };
     if let Err(error) = window.request_user_attention(Some(UserAttentionType::Critical)) {
-        eprintln!("Could not flash the taskbar for the size warning: {error}");
+        log_error!("Could not flash the taskbar for the size warning: {error}");
     }
 }
 
@@ -2537,11 +2537,11 @@ fn minimize_after_start(app: &AppHandle, enabled: bool) -> bool {
         return false;
     }
     let Some(window) = app.get_webview_window("main") else {
-        eprintln!("Could not find the main window to minimize after recording started");
+        log_error!("Could not find the main window to minimize after recording started");
         return false;
     };
     if let Err(error) = window.minimize() {
-        eprintln!("Could not minimize the window after recording started: {error}");
+        log_error!("Could not minimize the window after recording started: {error}");
         return false;
     }
     true

@@ -204,13 +204,13 @@ impl AudioCapture {
             Ok(Ok(())) => Ok(Self { thread, stop }),
             Ok(Err(error)) => {
                 if thread.join().is_err() {
-                    eprintln!("The audio capture thread terminated abnormally");
+                    log_error!("The audio capture thread terminated abnormally");
                 }
                 Err(error)
             }
             Err(error) => {
                 if thread.join().is_err() {
-                    eprintln!("The audio capture thread terminated abnormally");
+                    log_error!("The audio capture thread terminated abnormally");
                 }
                 Err(format!(
                     "Could not initialize the audio capture thread: {error}"
@@ -338,7 +338,7 @@ impl CaptureSource for WasapiSource {
 
     fn close(&self, stream: WasapiStream) {
         if let Err(error) = stream.audio_client.stop_stream() {
-            eprintln!("Failed to stop the audio capture: {error}");
+            log_error!("Failed to stop the audio capture: {error}");
         }
     }
 
