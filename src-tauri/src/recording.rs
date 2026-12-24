@@ -1368,6 +1368,25 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
         .collect()
 }
 
+// Windows keeps the hidden frames of suspended apps and of its own input panel. They have a title,
+// but a recording of one shows nothing. An ordinary window is hidden in the same way while its
+// virtual desktop is not in use, so the class decides as well.
+#[cfg(windows)]
+fn is_empty_shell_window(window: *mut std::ffi::c_void) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
+
+    let mut cloaked = 0_u32;
+    let mut class = [0; 64];
+    // SAFETY: both outputs are valid for the given sizes. A window that is gone only fails the calls.
+    let length = unsafe {
+        DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), size_of::<u32>() as u32);
+        GetClassNameW(window, class.as_mut_ptr(), class.len() as i32)
+    };
+    let class = String::from_utf16_lossy(&class[..length.max(0) as usize]);
+    cloaked != 0 && matches!(class.as_str(), "ApplicationFrameWindow" | "Windows.UI.Core.CoreWindow")
+}
+
 #[cfg(windows)]
 #[tauri::command]
 pub fn list_windows(_app: AppHandle) -> Result<Vec<WindowInfo>, String> {
@@ -1379,6 +1398,7 @@ pub fn list_windows(_app: AppHandle) -> Result<Vec<WindowInfo>, String> {
     Ok(windows
         .into_iter()
         .filter(|window| window.process_id().ok() != Some(own_pid))
+        .filter(|window| !is_empty_shell_window(window.as_raw_hwnd()))
         .filter_map(|window| {
             let title = window.title().ok()?;
             if title.is_empty() {
@@ -5432,6 +5452,39 @@ pub(crate) mod tests {
             let control = CaptureControl::new(capture, halt, Arc::new(handler.into()));
             assert_eq!(stop_lossless_session(control, None, None, tail), Err(expected.to_string()));
             fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    // None of these windows is ever shown.
+    #[cfg(windows)]
+    #[test]
+    fn only_hidden_shell_windows_are_left_out_of_the_window_list() {
+        use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WNDCLASSW, WS_CAPTION,
+        };
+
+        for (name, shell) in [
+            ("ApplicationFrameWindow", true), ("Windows.UI.Core.CoreWindow", true), ("PxlspoolTestWindow", false),
+        ] {
+            let class: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            // SAFETY: the names outlive the calls, and this thread owns the window.
+            unsafe {
+                let details = WNDCLASSW {
+                    lpfnWndProc: Some(DefWindowProcW), lpszClassName: class.as_ptr(), ..std::mem::zeroed()
+                };
+                assert_ne!(RegisterClassW(&details), 0);
+                let window = CreateWindowExW(
+                    0, class.as_ptr(), class.as_ptr(), WS_CAPTION, 0, 0, 240, 160,
+                    std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(),
+                );
+                assert!(!window.is_null());
+                assert!(!is_empty_shell_window(window), "{name} is not hidden yet");
+                let cloak = 1_i32;
+                assert_eq!(DwmSetWindowAttribute(window, DWMWA_CLOAK as u32, (&raw const cloak).cast(), 4), 0);
+                assert_eq!(is_empty_shell_window(window), shell, "{name}");
+                DestroyWindow(window);
+            }
         }
     }
 
