@@ -75,7 +75,6 @@ impl RegionState {
     }
 
     // True from the start of a selection until the main window has been queued to come back.
-    #[cfg(windows)]
     pub(crate) fn is_selecting(&self) -> bool {
         self.session().is_some()
     }

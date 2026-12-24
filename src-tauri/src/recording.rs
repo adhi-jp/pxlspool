@@ -22,6 +22,7 @@ use crate::lossless::{
     self, KeptTemps, LosslessFlags, LosslessHandler, LosslessShared, LosslessTail, SavedOutput,
     UnmuxedAudio,
 };
+use crate::region::RegionState;
 use crate::settings::{
     Codec, RecordingOverrides, RecordingTargets, Settings as AppSettings, SettingsState,
 };
@@ -1339,6 +1340,18 @@ fn start_recording_internal(
     app: &AppHandle,
 ) -> Result<RecordingTargets, String> {
     let state = app.state::<RecordingState>();
+    // A hotkey press during this start does nothing. A start by the hotkey already holds this.
+    let _busy_guard = state
+        .hotkey_busy
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+        .then(|| HotkeyBusyGuard(&state.hotkey_busy));
+    // The window can be minimized or in the tray. Bring it back to show why the start failed.
+    let show_failure = || {
+        if matches!(origin, StartOrigin::Interactive) {
+            crate::restore_main_window(app);
+        }
+    };
     if let Some(existing) = lifecycle.session.as_ref() {
         // While closing, neither refuse as already recording nor finalize the ended session here.
         state.refuse_start_while_closing()?;
@@ -1352,7 +1365,8 @@ fn start_recording_internal(
             StartOrigin::Interactive => WindowRestore::Allowed,
             StartOrigin::Cli { .. } => WindowRestore::Skipped,
         };
-        stop_recording_internal(lifecycle, app, StopCause::Manual, restore)?;
+        stop_recording_internal(lifecycle, app, StopCause::Manual, restore)
+            .inspect_err(|_| show_failure())?;
     }
     lifecycle.reset_for_start(&state)?;
     #[cfg(target_os = "linux")]
@@ -1449,6 +1463,7 @@ fn start_recording_internal(
     })();
     if let Err(error) = result {
         lifecycle.record_start_error(error.clone());
+        show_failure();
         return Err(error);
     }
     lifecycle.session_serial += 1;
@@ -2165,48 +2180,108 @@ pub fn reveal_in_folder(path: String) -> Result<(), String> {
         .map_err(|error| format!("Could not open the save folder: {error}"))
 }
 
-pub fn toggle_from_hotkey(app: &AppHandle) -> Result<(), String> {
+// What the user could see when pressing the hotkey. The recording can change before the press gets the lock.
+struct HotkeyPress {
+    at: Instant,
+    completions: u64,
+    selecting_region: bool,
+    target: Result<StartTarget, String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HotkeyAction {
+    Start,
+    Stop,
+    Ignore,
+}
+
+impl HotkeyPress {
+    fn now(state: &RecordingState, selecting_region: bool) -> Self {
+        Self {
+            at: Instant::now(),
+            completions: state.completions.load(Ordering::SeqCst),
+            selecting_region,
+            target: state.hotkey_start_target(),
+        }
+    }
+
+    fn action(&self, session_started_at: Option<Instant>, completions: u64) -> HotkeyAction {
+        // The recording ended while or after the key was pressed.
+        if completions != self.completions {
+            return HotkeyAction::Ignore;
+        }
+        match session_started_at {
+            Some(started_at) if started_at > self.at => HotkeyAction::Ignore,
+            // Also a recording that ended by itself and still waits to be finalized.
+            Some(_) => HotkeyAction::Stop,
+            None if self.selecting_region => HotkeyAction::Ignore,
+            None => HotkeyAction::Start,
+        }
+    }
+}
+
+// Returns at once. The caller is on the event thread, and a start or stop can take long.
+pub fn toggle_from_hotkey(app: &AppHandle) {
     let state = app.state::<RecordingState>();
     if state
         .hotkey_busy
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        return Ok(());
+        return;
     }
-    let _busy_guard = HotkeyBusyGuard(&state.hotkey_busy);
+    let press = HotkeyPress::now(&state, app.state::<RegionState>().is_selecting());
+    let handle = app.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("pxlspool-hotkey-toggle".to_string())
+        .spawn(move || {
+            let state = handle.state::<RecordingState>();
+            let _busy_guard = HotkeyBusyGuard(&state.hotkey_busy);
+            if let Err(error) = toggle_after_press(&handle, &state, press) {
+                log_error!("Failed to run the hotkey action: {error}");
+            }
+        })
+    {
+        state.hotkey_busy.store(false, Ordering::Release);
+        log_error!("Could not start the hotkey handling thread: {error}");
+    }
+}
 
-    let target = state.hotkey_start_target();
+fn toggle_after_press(
+    app: &AppHandle,
+    state: &RecordingState,
+    press: HotkeyPress,
+) -> Result<(), String> {
     let settings = app.state::<SettingsState>().get();
     let mut lifecycle = state.lifecycle();
-    if lifecycle
-        .session
-        .as_ref()
-        .is_some_and(|session| !session.capture.is_finished())
-    {
-        stop_recording_internal(
+    let started_at = lifecycle.session.as_ref().map(|session| session.started_at);
+    match press.action(started_at, state.completions.load(Ordering::SeqCst)) {
+        HotkeyAction::Ignore => Ok(()),
+        HotkeyAction::Stop => stop_recording_internal(
             &mut lifecycle,
             app,
             StopCause::Hotkey,
             WindowRestore::Allowed,
         )
-        .map(|_| ())
-    } else {
-        // While closing, do not overwrite the recording result with a failure such as no target selected.
-        state.refuse_start_while_closing()?;
-        match target {
-            Ok(target) => start_recording_internal(
-                target,
-                &settings,
-                None,
-                StartOrigin::Interactive,
-                &mut lifecycle,
-                app,
-            )
-            .map(|_| ()),
-            Err(error) => {
-                lifecycle.record_start_error(error.clone());
-                Err(error)
+        .map(|_| ()),
+        HotkeyAction::Start => {
+            // While closing, do not overwrite the recording result with a failure such as no target selected.
+            state.refuse_start_while_closing()?;
+            match press.target {
+                Ok(target) => start_recording_internal(
+                    target,
+                    &settings,
+                    None,
+                    StartOrigin::Interactive,
+                    &mut lifecycle,
+                    app,
+                )
+                .map(|_| ()),
+                Err(error) => {
+                    lifecycle.record_start_error(error.clone());
+                    crate::restore_main_window(app);
+                    Err(error)
+                }
             }
         }
     }
@@ -4076,6 +4151,34 @@ pub(crate) mod tests {
             state.hotkey_start_target(),
             Ok(StartTarget::Selected(target)) if target == window
         ));
+    }
+
+    #[test]
+    fn a_hotkey_press_acts_on_the_state_at_the_press() {
+        let before = Instant::now();
+        let at = before + Duration::from_secs(1);
+        let after = at + Duration::from_secs(1);
+        for selecting_region in [false, true] {
+            let press = HotkeyPress { at, completions: 3, selecting_region, target: Err(String::new()) };
+            let idle = if selecting_region { HotkeyAction::Ignore } else { HotkeyAction::Start };
+            assert_eq!(press.action(None, 3), idle);
+            // The session is also there when the capture ended by itself.
+            assert_eq!(press.action(Some(before), 3), HotkeyAction::Stop);
+            // A start or a stop finished while the press waited for the lock.
+            assert_eq!(press.action(Some(after), 3), HotkeyAction::Ignore);
+            assert_eq!(press.action(None, 4), HotkeyAction::Ignore);
+            assert_eq!(press.action(Some(after), 4), HotkeyAction::Ignore);
+        }
+    }
+
+    #[test]
+    fn a_selection_after_the_hotkey_press_does_not_count() {
+        let state = RecordingState::default();
+        let window = CaptureTarget::Window { hwnd: 42 };
+        state.set_hotkey_target(Some(window.clone()));
+        let press = HotkeyPress::now(&state, false);
+        state.set_hotkey_target(Some(CaptureTarget::Window { hwnd: 43 }));
+        assert!(matches!(press.target, Ok(StartTarget::Selected(target)) if target == window));
     }
 
     #[cfg(windows)]

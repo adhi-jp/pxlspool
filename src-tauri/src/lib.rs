@@ -304,17 +304,7 @@ fn hotkey_handler(app: &tauri::AppHandle, shortcut: &Shortcut, event: ShortcutEv
         return;
     }
 
-    let app = app.clone();
-    if let Err(error) = std::thread::Builder::new()
-        .name("pxlspool-hotkey-toggle".to_string())
-        .spawn(move || {
-            if let Err(error) = recording::toggle_from_hotkey(&app) {
-                log_error!("Failed to run the hotkey action: {error}");
-            }
-        })
-    {
-        log_error!("Could not start the hotkey handling thread: {error}");
-    }
+    recording::toggle_from_hotkey(app);
 }
 
 // Claims the CLI endpoint before Tauri and settings start. A second launch hands off to the owner.
