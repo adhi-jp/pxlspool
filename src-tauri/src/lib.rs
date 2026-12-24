@@ -365,12 +365,27 @@ fn claim_instance(background: bool, identifier: &str) -> Option<ipc::Listener> {
     }
 }
 
+// At a sign-out or shutdown, Windows ends the processes with the highest level first. If FFmpeg went
+// before the app, a lossless recording would stay behind as temporary files.
+#[cfg(windows)]
+fn end_before_ffmpeg() {
+    use windows_sys::Win32::System::Threading::SetProcessShutdownParameters;
+
+    // Every process starts at 0x280, so FFmpeg stays there.
+    // SAFETY: the function takes no pointers.
+    if unsafe { SetProcessShutdownParameters(0x300, 0) } == 0 {
+        log_error!("Could not set the order of the shutdown: {}", std::io::Error::last_os_error());
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     if let Some(text) = startup_text(std::env::args_os().skip(1)) {
         let _ = writeln!(std::io::stdout(), "{text}");
         return;
     }
+    #[cfg(windows)]
+    end_before_ffmpeg();
     let background = launched_in_background(std::env::args_os());
     // Check before starting Tauri, so that a second launch does not duplicate recordings or settings.
     let context = tauri::generate_context!();
