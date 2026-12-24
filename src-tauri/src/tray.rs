@@ -296,7 +296,7 @@ pub(crate) fn menu_event(app: &AppHandle, event: MenuEvent) {
     if event.id().0 == SHOW_ITEM {
         restore_unless_closing(app);
     } else if event.id().0 == EXIT_ITEM && app.state::<RecordingState>().begin_closing().is_some() {
-        crate::close_app(app);
+        crate::close_app(app, true);
     }
 }
 

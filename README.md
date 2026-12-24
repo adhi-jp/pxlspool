@@ -718,7 +718,9 @@ With an older FFmpeg the unfinished file is unplayable.
 - **Closing the window and signing out**: closing the window while recording
   finalizes the recording, then the app exits. The window disappears immediately, and for a lossless
   recording with audio a recovery mux may continue in the background. If finalization
-  fails, a message box reports it. A Windows sign-out, restart, or
+  fails, a message box reports it. On Linux, Ctrl+C, closing the terminal that runs the
+  app, and `kill` (SIGTERM) do the same, but report a failure only on stderr. An app
+  started with `nohup` keeps running when the terminal closes. A Windows sign-out, restart, or
   shutdown also finalizes the recording, but a long finalization (lossless with audio)
   may not finish before Windows ends the process.
 - **Audio device**: system audio recording follows the default output device. If the default

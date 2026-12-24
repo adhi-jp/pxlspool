@@ -150,15 +150,45 @@ fn restore_main_window(app: &tauri::AppHandle) {
 fn close_from_cli(app: &tauri::AppHandle) {
     // Window and tray operations belong on the main thread. Exit even if the event loop is gone.
     let handle = app.clone();
-    if let Err(error) = app.run_on_main_thread(move || close_app(&handle)) {
+    if let Err(error) = app.run_on_main_thread(move || close_app(&handle, true)) {
         log_error!("Could not close pxlspool on the main thread: {error}");
-        finalize_and_exit(app);
+        finalize_and_exit(app, true);
+    }
+}
+
+// Ctrl+C, a closed terminal and a session end save the recording as the close button does.
+#[cfg(target_os = "linux")]
+fn close_on_signals(app: &tauri::AppHandle) {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // nohup starts the app this way so that it outlives the terminal.
+        if is_ignored(signal) {
+            continue;
+        }
+        let app = app.clone();
+        gtk::glib::unix_signal_add(signal, move || {
+            if app.state::<RecordingState>().begin_closing().is_some() {
+                // Nobody may be there to close a dialog.
+                close_app(&app, false);
+            }
+            gtk::glib::ControlFlow::Continue
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_ignored(signal: i32) -> bool {
+    // SAFETY: sigaction is a C struct for which zero is valid. Without a new action the call only
+    // writes the current one to it.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
     }
 }
 
 // Closing the main window finalizes the recording, then exits the app. Finalizing
 // can take minutes, so hide the windows and wait on another thread without blocking the UI thread.
-fn close_app(app: &tauri::AppHandle) {
+fn close_app(app: &tauri::AppHandle, show_errors: bool) {
     for (label, window) in app.webview_windows() {
         if let Err(error) = window.hide() {
             log_error!("Could not hide the window ({label}): {error}");
@@ -170,20 +200,24 @@ fn close_app(app: &tauri::AppHandle) {
     let handle = app.clone();
     if let Err(error) = std::thread::Builder::new()
         .name("pxlspool-exit-finalize".to_string())
-        .spawn(move || finalize_and_exit(&handle))
+        .spawn(move || finalize_and_exit(&handle, show_errors))
     {
         log_error!("Could not start the recording finalization thread: {error}");
         // Even without the thread, wait on the UI thread to finalize the recording, then exit.
-        finalize_and_exit(app);
+        finalize_and_exit(app, show_errors);
     }
 }
 
-fn finalize_and_exit(app: &tauri::AppHandle) {
+fn finalize_and_exit(app: &tauri::AppHandle, show_errors: bool) {
     // finalize_on_exit releases the lock before it returns. Even if the end of the session arrives while the
     // message is shown, the finalization in RunEvent::Exit does not wait for this message.
     let state = app.state::<RecordingState>();
     if let Err(error) = recording::finalize_on_exit(state.inner()) {
         log_error!("Failed to finalize the recording: {error}");
+        if !show_errors {
+            app.exit(0);
+            return;
+        }
         let language = app.state::<settings::SettingsState>().lock().language;
         let locale = language.resolve(i18n::os_locale());
         show_finalization_error(app, locale.finalize_failed(&error));
@@ -371,6 +405,8 @@ pub fn run() {
                     .with_handler(hotkey_handler)
                     .build(),
             )?;
+            #[cfg(target_os = "linux")]
+            close_on_signals(app.handle());
             if !background {
                 create_main_window(app.handle())?;
             }
@@ -408,7 +444,7 @@ pub fn run() {
                 api.prevent_close();
                 // Only the first close starts the exit. A close during finalization does nothing.
                 if window.state::<RecordingState>().begin_closing().is_some() {
-                    close_app(window.app_handle());
+                    close_app(window.app_handle(), true);
                 }
             }
             #[cfg(windows)]

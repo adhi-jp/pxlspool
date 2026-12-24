@@ -383,7 +383,9 @@ fn spawn_ffmpeg(command: &mut Command, output: &OutputClaim) -> Result<Child, St
     command
         .stdout(stdout)
         .stdin(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // Ctrl+C in a terminal must reach only the app, which then ends FFmpeg in order.
+        .process_group(0);
     let parent = process::getpid();
     // PR_SET_PDEATHSIG tracks the spawning thread. Keep this worker alive through wait().
     // Nobody is left to end an FFmpeg that cannot act on SIGTERM, such as one waiting for a
@@ -1278,6 +1280,18 @@ mod tests {
             failure(&fixture, capture),
             format!("Recording failed: {CLOCK_JUMPED} / Video saved: {}", fixture.0.path.display())
         );
+    }
+
+    #[test]
+    fn ctrl_c_in_a_terminal_does_not_reach_ffmpeg() {
+        let fixture = Fixture::new();
+        let mut command = Command::new("/bin/sh");
+        let mut child = spawn_ffmpeg(command.args(["-c", "read -r _"]), &fixture.0).unwrap();
+        let pid = process::Pid::from_child(&child);
+        let group = process::getpgid(Some(pid));
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_eq!(group.unwrap(), pid);
     }
 
     #[test]
