@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use tauri::{AppHandle, State};
 
 use crate::hotkey::{self, HotkeyState, PluginRegistrar};
@@ -230,10 +231,9 @@ impl SettingsState {
 }
 
 pub fn load(path: &Path) -> Settings {
-    fs::read(path)
-        .ok()
-        .and_then(|contents| serde_json::from_slice(&contents).ok())
-        .map(|mut settings: Settings| {
+    read_object(path)
+        .map(|fields| {
+            let mut settings = settings_from(fields);
             if !matches!(settings.fps, 30 | 60) {
                 settings.fps = default_fps();
             }
@@ -248,6 +248,26 @@ pub fn load(path: &Path) -> Settings {
         .unwrap_or_default()
 }
 
+fn read_object(path: &Path) -> Option<Map<String, Value>> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+// A value of a wrong type loses only its own field.
+fn settings_from(fields: Map<String, Value>) -> Settings {
+    let mut settings = Settings::default();
+    let mut accepted = Map::new();
+    for (name, value) in fields {
+        accepted.insert(name.clone(), value);
+        match Settings::deserialize(&accepted) {
+            Ok(read) => settings = read,
+            Err(_) => {
+                accepted.remove(&name);
+            }
+        }
+    }
+    settings
+}
+
 pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -260,8 +280,19 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
     let temporary_path = PathBuf::from(temporary_path);
     fs::write(&temporary_path, contents)
         .map_err(|error| format!("Could not save the settings: {error}"))?;
+    // The unreadable settings may have been written by hand, so do not overwrite them.
+    if path.exists() && read_object(path).is_none() {
+        fs::rename(path, broken_path(path))
+            .map_err(|error| format!("Could not save the settings: {error}"))?;
+    }
     fs::rename(&temporary_path, path)
         .map_err(|error| format!("Could not save the settings: {error}"))
+}
+
+fn broken_path(path: &Path) -> PathBuf {
+    let mut broken = path.as_os_str().to_os_string();
+    broken.push(".broken");
+    PathBuf::from(broken)
 }
 
 #[tauri::command(async)]
@@ -329,10 +360,13 @@ fn default_fps() -> u32 {
 
 #[cfg(windows)]
 fn default_save_dir() -> String {
-    env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join("Videos")
+    dirs::video_dir()
+        .unwrap_or_else(|| {
+            env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join("Videos")
+        })
         .join("pxlspool")
         .to_string_lossy()
         .into_owned()
@@ -509,6 +543,68 @@ mod tests {
             assert_eq!(load(&path), expected, "language = {}", json["language"]);
         }
         fs::remove_file(path).expect("test settings should be removed");
+    }
+
+    #[test]
+    fn a_value_of_a_wrong_type_resets_only_its_own_field() {
+        let path = temporary_settings_path("wrong-type");
+        let saved = Settings {
+            codec: Codec::Hevc,
+            preset: Preset::High,
+            fps: 30,
+            save_dir: r"C:\Recordings".to_string(),
+            with_audio: false,
+            with_cursor: false,
+            with_input_log: true,
+            minimize_on_start: false,
+            start_countdown: true,
+            minimize_to_tray: true,
+            hotkey_enabled: false,
+            hotkey: "Ctrl+Alt+R".to_string(),
+            language: LanguagePreference::Ja,
+            video_bitrate_kbps: Some(12_000),
+            audio_bitrate_kbps: None,
+        };
+        let json = serde_json::to_value(&saved).unwrap();
+        let defaults = serde_json::to_value(Settings::default()).unwrap();
+        for name in json.as_object().unwrap().keys() {
+            let mut broken = json.clone();
+            broken[name] = serde_json::json!({ "unexpected": [] });
+            fs::write(&path, serde_json::to_vec(&broken).unwrap()).unwrap();
+            let mut expected = json.clone();
+            match defaults.get(name) {
+                Some(value) => expected[name] = value.clone(),
+                None => drop(expected.as_object_mut().unwrap().remove(name)),
+            }
+            assert_eq!(serde_json::to_value(load(&path)).unwrap(), expected, "{name}");
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_first_save_keeps_one_copy_of_an_unreadable_file() {
+        let path = temporary_settings_path("unreadable");
+        for contents in ["{\"fps\":30,", "first line"] {
+            fs::write(&path, contents).unwrap();
+            assert_eq!(load(&path), Settings::default());
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+
+            for fps in [30, 60] {
+                let settings = Settings { fps, ..Settings::default() };
+                save(&path, &settings).unwrap();
+                assert_eq!(load(&path), settings);
+                assert_eq!(fs::read_to_string(broken_path(&path)).unwrap(), contents);
+            }
+        }
+        fs::remove_file(broken_path(&path)).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_save_directory_follows_the_videos_folder() {
+        let videos = dirs::video_dir().expect("Windows should know the Videos folder");
+        assert_eq!(Path::new(&default_save_dir()), videos.join("pxlspool"));
     }
 
     #[test]
@@ -854,7 +950,7 @@ mod tests {
         for value in ["-1", "12.5", r#""12000""#, "4294967296"] {
             let json = format!(r#"{{"fps":30,"video_bitrate_kbps":{value}}}"#);
             fs::write(&path, json).unwrap();
-            assert_eq!(load(&path), Settings::default(), "{value}");
+            assert_eq!(load(&path), Settings { fps: 30, ..Settings::default() }, "{value}");
         }
         fs::remove_file(path).unwrap();
     }
@@ -957,7 +1053,7 @@ mod tests {
     #[test]
     fn save_atomically_replaces_existing_settings() {
         let path = temporary_settings_path("atomic-save");
-        fs::write(&path, b"old contents").expect("old settings should be written");
+        save(&path, &Settings::default()).expect("old settings should be written");
         let settings = Settings {
             codec: Codec::Lossless,
             save_dir: env::temp_dir().to_string_lossy().into_owned(),
@@ -971,6 +1067,7 @@ mod tests {
         let mut temporary_path = path.as_os_str().to_os_string();
         temporary_path.push(".tmp");
         assert!(!PathBuf::from(temporary_path).exists());
+        assert!(!broken_path(&path).exists());
         fs::remove_file(path).expect("test settings should be removed");
     }
 }

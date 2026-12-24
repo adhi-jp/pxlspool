@@ -100,6 +100,8 @@ save folder, which are saved with "Apply" or Enter. The Linux edition keeps its 
 `$XDG_CONFIG_HOME/jp.adhi.pxlspool/settings.json` (normally
 `~/.config/jp.adhi.pxlspool/settings.json`). Its default output directory
 is `pxlspool` under the configured videos folder or `~/Videos`.
+If the app cannot read `settings.json`, it starts with the default settings and
+renames the file to `settings.json.broken` when it next saves the settings.
 
 Recordings can also be started and stopped from the command line (for AI agents and scripts;
 see "CLI" below). Open the app during a CLI recording to stop it with
