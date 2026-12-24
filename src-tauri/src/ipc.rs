@@ -1,6 +1,7 @@
 // The GUI owns recording and handles local CLI operations and second-launch handoffs in order.
 
 use std::future::Future;
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -51,6 +52,7 @@ enum Action {
 // time out between exchanges, never during start, finalization or a reply.
 const CLI_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+// Returns None if the app is to exit because no client came.
 async fn wait_for_client<T>(app: &AppHandle, accept: impl Future<Output = T>) -> Option<T> {
     if app.get_webview_window(crate::MAIN_WINDOW_LABEL).is_some()
         || app.state::<recording::RecordingState>().is_closing()
@@ -82,34 +84,73 @@ async fn wait_for_client<T>(app: &AppHandle, accept: impl Future<Output = T>) ->
             return Some(client);
         }
         if !recording {
-            let state = app.state::<recording::RecordingState>();
-            if let Ok(first) = state.begin_closing_if_idle() {
-                if first {
-                    crate::close_from_cli(app);
-                }
-                return None;
+            let closing = app.state::<recording::RecordingState>().begin_closing_if_idle();
+            match closing {
+                Ok(true) => return None,
+                // The app is already exiting for another reason.
+                Ok(false) => return Some(accept.await),
+                Err(_) => {}
             }
         }
     }
 }
 
+// Returns whether the app is to exit.
 async fn serve_connection(
     app: &AppHandle,
     stream: impl AsyncRead + AsyncWrite + Unpin,
-) -> std::io::Result<()> {
+) -> bool {
     let deadlines = Deadlines {
         read_request: READ_REQUEST_TIMEOUT,
         write_response: WRITE_RESPONSE_TIMEOUT,
         drain: DRAIN_TIMEOUT,
     };
     let handle = app.clone();
-    exchange_with_exit(
+    let mut should_exit = false;
+    if let Err(error) = exchange_with_exit(
         stream,
         &deadlines,
         move |request| handle_request(&handle, request),
-        || crate::close_from_cli(app),
+        || should_exit = true,
     )
     .await
+    {
+        log_error!("Failed to communicate with the CLI: {error}");
+    }
+    should_exit
+}
+
+// Exiting must not lose clients that connected during the last request, but must not wait long either.
+const EXIT_TOTAL_TIMEOUT: Duration = Duration::from_millis(500);
+const EXIT_STEP_TIMEOUT: Duration = Duration::from_millis(200);
+const EXIT_ACCEPT_TIMEOUT: Duration = Duration::from_millis(50);
+
+trait Accept {
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send;
+
+    // Returns None if the listener failed. Canceling it loses no client.
+    fn accept(&mut self) -> impl Future<Output = Option<Self::Stream>> + Send;
+}
+
+// Call this after the app has begun closing, so that no request can start a recording.
+async fn answer_connected(
+    listener: &mut impl Accept,
+    handle: impl Fn(Request) -> Result<Action, String> + Clone + Send + 'static,
+) {
+    let deadlines = Deadlines {
+        read_request: EXIT_STEP_TIMEOUT,
+        write_response: EXIT_STEP_TIMEOUT,
+        drain: EXIT_STEP_TIMEOUT,
+    };
+    let _ = tokio::time::timeout(EXIT_TOTAL_TIMEOUT, async {
+        while let Ok(Some(stream)) = tokio::time::timeout(EXIT_ACCEPT_TIMEOUT, listener.accept()).await {
+            if let Err(error) = exchange_with_exit(stream, &deadlines, handle.clone(), || {}).await
+            {
+                log_error!("Failed to communicate with the CLI: {error}");
+            }
+        }
+    })
+    .await;
 }
 
 async fn exchange_with_exit(
@@ -232,14 +273,14 @@ fn handle_request(app: &AppHandle, request: Request) -> Result<Action, String> {
                 with_cursor,
                 with_input_log,
             };
-            let (settings, warning) = recording::start_for_cli(
+            let (output, settings, warning) = recording::start_for_cli(
                 app,
                 target,
                 max_duration_secs,
                 &overrides,
                 output.as_deref(),
             )?;
-            Ok(start_body(settings, warning))
+            Ok(start_body(&output, settings, warning))
         }
         Request::Stop => {
             let result = recording::stop_for_cli(app);
@@ -269,8 +310,8 @@ fn handle_request(app: &AppHandle, request: Request) -> Result<Action, String> {
     .map(Action::Reply)
 }
 
-fn start_body(settings: RecordingTargets, warning: Option<String>) -> Value {
-    let mut body = json!({ "settings": settings });
+fn start_body(output: &Path, settings: RecordingTargets, warning: Option<String>) -> Value {
+    let mut body = json!({ "output": output.to_string_lossy(), "settings": settings });
     if let Some(warning) = warning {
         body["warning"] = Value::String(warning);
     }
@@ -601,6 +642,48 @@ mod tests {
         });
     }
 
+    struct Waiting(std::vec::IntoIter<tokio::io::DuplexStream>);
+
+    impl Accept for Waiting {
+        type Stream = tokio::io::DuplexStream;
+
+        async fn accept(&mut self) -> Option<Self::Stream> {
+            match self.0.next() {
+                Some(stream) => Some(stream),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    #[test]
+    fn an_exit_answers_the_connected_clients_and_does_not_wait_for_a_silent_one() {
+        tauri::async_runtime::block_on(async {
+            let (silent, _silent_client) = duplex(1024);
+            let mut waiting = vec![silent];
+            let mut clients = Vec::new();
+            for _ in 0..2 {
+                let (server, mut client) = duplex(1024);
+                client.write_all(b"{\"cmd\":\"status\"}\n").await.unwrap();
+                waiting.push(server);
+                clients.push(tauri::async_runtime::spawn(async move {
+                    let mut line = String::new();
+                    BufReader::new(client).read_line(&mut line).await.unwrap();
+                    line
+                }));
+            }
+            let handle = |request| {
+                assert_eq!(request, Request::Status);
+                Ok(Action::Reply(json!({ "recording": false })))
+            };
+            let started = std::time::Instant::now();
+            answer_connected(&mut Waiting(waiting.into_iter()), handle).await;
+            assert!(started.elapsed() < Duration::from_secs(1));
+            for client in clients {
+                assert_eq!(client.await.unwrap(), "{\"ok\":true,\"recording\":false}\n");
+            }
+        });
+    }
+
     #[test]
     fn ordinary_requests_refusals_and_repeated_quits_do_not_start_an_exit() {
         tauri::async_runtime::block_on(async {
@@ -655,22 +738,29 @@ mod tests {
     }
 
     #[test]
-    fn start_reply_includes_settings_and_only_includes_a_warning_when_present() {
+    fn start_reply_includes_the_output_and_settings_and_only_includes_a_warning_when_present() {
         let settings = crate::settings::Settings {
             with_audio: false,
             ..Default::default()
         }
         .recording_targets();
-        let body = start_body(settings, None);
-        assert_eq!(body, json!({ "settings": settings }));
-        assert_eq!(response_json(Ok(body)), json!({ "ok": true, "settings": settings }));
-
-        let warning = "The recording is expected to exceed 4 GiB";
-        let body = start_body(settings, Some(warning.to_string()));
-        assert_eq!(body, json!({ "settings": settings, "warning": warning }));
+        let output = Path::new("/Videos/demo.mp4");
+        let body = start_body(output, settings, None);
+        assert_eq!(body, json!({ "output": "/Videos/demo.mp4", "settings": settings }));
         assert_eq!(
             response_json(Ok(body)),
-            json!({ "ok": true, "settings": settings, "warning": warning })
+            json!({ "ok": true, "output": "/Videos/demo.mp4", "settings": settings })
+        );
+
+        let warning = "The recording is expected to exceed 4 GiB";
+        let body = start_body(output, settings, Some(warning.to_string()));
+        assert_eq!(
+            body,
+            json!({ "output": "/Videos/demo.mp4", "settings": settings, "warning": warning })
+        );
+        assert_eq!(
+            response_json(Ok(body)),
+            json!({ "ok": true, "output": "/Videos/demo.mp4", "settings": settings, "warning": warning })
         );
     }
 

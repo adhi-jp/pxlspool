@@ -7,7 +7,10 @@ use tauri::AppHandle;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
-use super::{serve_connection, show_reply, Handoff, ListenError, HANDOFF_RETRY_INTERVAL};
+use super::{
+    answer_connected, handle_request, serve_connection, show_reply, Accept, Handoff, ListenError,
+    HANDOFF_RETRY_INTERVAL,
+};
 use crate::ipc_protocol::{
     linux::{display_independent, encode_request, Endpoint, RequestWithDisplay},
     Request,
@@ -43,9 +46,21 @@ pub fn spawn_server(app: AppHandle, listener: Listener) {
     });
 }
 
-async fn serve(app: &AppHandle, listener: Listener) {
-    let Listener { endpoint, socket } = listener;
-    while let Some(connection) = super::wait_for_client(app, socket.accept()).await {
+impl Accept for Listener {
+    type Stream = UnixStream;
+
+    async fn accept(&mut self) -> Option<UnixStream> {
+        loop {
+            let (stream, _) = self.socket.accept().await.ok()?;
+            if is_from_owner(&self.endpoint, &stream) {
+                return Some(stream);
+            }
+        }
+    }
+}
+
+async fn serve(app: &AppHandle, mut listener: Listener) {
+    while let Some(connection) = super::wait_for_client(app, listener.socket.accept()).await {
         let (stream, _) = match connection {
             Ok(connection) => connection,
             Err(error) => {
@@ -54,20 +69,28 @@ async fn serve(app: &AppHandle, listener: Listener) {
                 continue;
             }
         };
-        match endpoint.peer_is_owner(&stream) {
-            Ok(true) => {}
-            Ok(false) => {
-                log_error!("Refused a CLI socket connection from another user");
-                continue;
-            }
-            Err(error) => {
-                log_error!("Could not verify the CLI socket peer: {error}");
-                continue;
-            }
-        }
         // Serve one request at a time, including the response and drain.
-        if let Err(error) = serve_connection(app, stream).await {
-            log_error!("Failed to communicate with the CLI: {error}");
+        if is_from_owner(&listener.endpoint, &stream) && serve_connection(app, stream).await {
+            break;
+        }
+    }
+    let handle = app.clone();
+    answer_connected(&mut listener, move |request| handle_request(&handle, request)).await;
+    // From here on a client finds no server, rather than one that exits without an answer.
+    drop(listener);
+    crate::close_from_cli(app);
+}
+
+fn is_from_owner(endpoint: &Endpoint, stream: &UnixStream) -> bool {
+    match endpoint.peer_is_owner(stream) {
+        Ok(true) => true,
+        Ok(false) => {
+            log_error!("Refused a CLI socket connection from another user");
+            false
+        }
+        Err(error) => {
+            log_error!("Could not verify the CLI socket peer: {error}");
+            false
         }
     }
 }

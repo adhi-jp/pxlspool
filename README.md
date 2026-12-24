@@ -222,12 +222,14 @@ pxlspool-cli --help
   must be even and at least 2. The entire rectangle must fit on the monitor.
   For example, `pxlspool-cli start --max-duration 15 --monitor 1 --region 100,200,1280,720`
   records a 1280 × 720 area starting at (100, 200) on monitor 1.
-  On success, `settings` gives the targets the app requested after applying
-  overrides. These values neither measure the result nor confirm that the
-  encoder accepted the targets. Both bitrates are `null` for lossless.
+  On success, `output` is the full path of the file the recording is written to.
+  It does not mean that the recording succeeds. `settings` gives the targets
+  the app requested after applying overrides. These values neither measure the
+  result nor confirm that the encoder accepted the targets. Both bitrates are
+  `null` for lossless.
   `audio_bitrate_kbps` is also `null` when audio is off.
   ```
-  {"ok":true,"settings":{"audio_bitrate_kbps":192,"codec":"h264","fps":60,"video_bitrate_kbps":15000,"with_audio":true,"with_cursor":true,"with_input_log":false}}
+  {"ok":true,"output":"C:\\Users\\me\\Videos\\pxlspool\\pxlspool_20261017_103000.mp4","settings":{"audio_bitrate_kbps":192,"codec":"h264","fps":60,"video_bitrate_kbps":15000,"with_audio":true,"with_cursor":true,"with_input_log":false}}
   ```
   - **Choosing a window by name**: `--window-title <TEXT>` matches any title that
     contains the text. `--window-title-exact <TEXT>` matches the whole title.
@@ -444,7 +446,8 @@ $r.saved_path
 ### Things to know
 
 - `start` and `list` launch the adjacent `pxlspool` or `pxlspool.exe` if needed
-  and wait up to about 10 seconds to connect. Opening the app normally at
+  and wait up to about 10 seconds to connect. If the app ends with an error
+  meanwhile, they fail at once with its exit status. Opening the app normally at
   any point shows the window, enables the configured hotkey and keeps the
   app open after `stop`. An already open app also stays open.
 - A CLI-only instance exits on `stop`. The CLI waits up to 10 seconds for
@@ -452,7 +455,8 @@ $r.saved_path
   stderr and still prints the recording result on stdout.
 - Without `stop`, a CLI-only instance exits after 60 seconds with no recording
   and no requests. This gives you time to use Linux window handles after
-  `list windows` or collect a result after an automatic stop. Each request
+  `list windows` or collect a result after an automatic stop. A later `stop`
+  cannot return the result, so keep the `output` path from `start`. Each request
   resets the idle timer. After exit, list windows again for fresh handles.
   `stop`, `status`, and `quit` require a running app.
 - On **Linux**, use the same `DISPLAY` as the running app. A different
@@ -473,6 +477,8 @@ $r.saved_path
   directly (when the window was closed and when it was stopped with the record button in the app,
   both are `false`). After a successful recording, `status` and a later
   `stop` return the same saved path and `stopped_by_time_limit` value.
+  A CLI-only instance forgets them when it exits after 60 idle seconds, but the file
+  remains at the `output` path that `start` returned.
   On Linux, losing the capture target is an error, and so is a recording that
   gets no new video frames for about 30 seconds. Check `status.error`
   before using the file.

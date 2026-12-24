@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
+use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::{env, fs, process};
 
@@ -413,6 +414,12 @@ impl X11 {
     }
 }
 
+fn process_name(executable: &Path) -> Option<String> {
+    let name = executable.file_name()?.to_string_lossy();
+    // The kernel adds this to the link when the file was removed, as an update of a running program does.
+    Some(name.strip_suffix(" (deleted)").unwrap_or(&name).to_string())
+}
+
 fn checked_window_id(root: Window, hwnd: usize) -> Option<Window> {
     u32::try_from(hwnd).ok().filter(|&id| id != 0 && id != root)
 }
@@ -484,7 +491,7 @@ impl WindowRegistry {
                 title: client.title,
                 process: client.pid.and_then(|pid| {
                     let executable = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-                    Some(executable.file_name()?.to_string_lossy().into_owned())
+                    process_name(&executable)
                 }),
             });
         }
@@ -655,6 +662,15 @@ mod tests {
         assert_eq!(replacement.window_id, Some(id));
         assert_eq!(replacement.watch.unwrap().check(), Ok(()));
         assert_eq!(listed(), second);
+    }
+
+    #[test]
+    fn a_program_updated_while_running_keeps_its_name() {
+        let name = |path: &str| process_name(Path::new(path));
+        assert_eq!(name("/usr/lib/firefox/firefox").as_deref(), Some("firefox"));
+        assert_eq!(name("/usr/lib/firefox/firefox (deleted)").as_deref(), Some("firefox"));
+        assert_eq!(name("/opt/a b/my (deleted) app").as_deref(), Some("my (deleted) app"));
+        assert_eq!(name("/"), None);
     }
 
     #[test]

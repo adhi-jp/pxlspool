@@ -17,12 +17,16 @@ use std::mem;
 use std::os::fd::OwnedFd as ProcessHandle;
 #[cfg(target_os = "linux")]
 use std::os::unix::{net::UnixStream, process::CommandExt};
+#[cfg(target_os = "linux")]
+use std::process::Child as LaunchedApp;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle as ProcessHandle};
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle as LaunchedApp;
 #[cfg(windows)]
 use std::path::Component;
 use std::path::{Path, PathBuf};
@@ -72,7 +76,8 @@ Open pxlspool normally to keep it running and enable the configured hotkey.
   start   Starts recording. --max-duration is required: the recording stops by
           itself after that many seconds. Options that are not given use the
           settings saved in the app; the saved settings are never changed.
-          On success, prints settings for this recording and any size warning.
+          On success, prints output (the file it writes), settings for this
+          recording, and any size warning.
 ";
 
 #[cfg(windows)]
@@ -154,6 +159,8 @@ Exit codes: 0 ok, 1 failed or app not reachable, 2 usage error.
 const EXIT_USAGE: i32 = 2;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+// The system closes the connection shortly before it reports the exit of the app.
+const LAUNCH_FAILURE_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg(windows)]
 const ERROR_PIPE_BUSY: i32 = 231;
 // Keep a server that took the pipe name first from acting with the caller's privileges.
@@ -601,7 +608,14 @@ fn may_launch(request: &Request) -> bool {
 }
 
 fn send_request(request: &Request) -> Result<Value, String> {
-    let mut stream = connect(may_launch(request))?;
+    let (mut stream, mut launched) = connect(may_launch(request))?;
+    // An app that cannot start can accept the connection before it fails.
+    let mut lost = |detail: &dyn Display| {
+        launched
+            .as_mut()
+            .and_then(|app| wait_for_launch_failure(app, LAUNCH_FAILURE_TIMEOUT))
+            .unwrap_or_else(|| connection_lost(detail))
+    };
     // Take a handle on this instance before asking it to exit. Its PID can be reused later.
     let process = if matches!(request, Request::Quit) {
         Some(server_process(&stream).map_err(|error| {
@@ -616,13 +630,13 @@ fn send_request(request: &Request) -> Result<Value, String> {
     #[cfg(target_os = "linux")]
     let mut line = encode_request(request)?;
     line.push('\n');
-    stream.write_all(line.as_bytes()).map_err(connection_lost)?;
+    stream.write_all(line.as_bytes()).map_err(|error| lost(&error))?;
     let mut response = String::new();
     // Dropping the reader closes the connection so the server can finish draining it.
     let mut reader = BufReader::new(stream);
-    reader.read_line(&mut response).map_err(connection_lost)?;
+    reader.read_line(&mut response).map_err(|error| lost(&error))?;
     if !response.ends_with('\n') {
-        return Err(connection_lost("Could not receive the complete response"));
+        return Err(lost(&"Could not receive the complete response"));
     }
     let mut response: Value = serde_json::from_str(&response)
         .map_err(|error| format!("Received an invalid response from pxlspool: {error}"))?;
@@ -735,11 +749,11 @@ enum ConnectError {
 }
 
 #[cfg(windows)]
-fn connect(may_launch: bool) -> Result<File, String> {
+fn connect(may_launch: bool) -> Result<(File, Option<LaunchedApp>), String> {
     let user = UserSid::current()
         .map_err(|error| format!("Could not identify the current Windows user: {error}"))?;
     let name = pipe_name(&user);
-    connect_before_request(may_launch, || {
+    connect_before_request(may_launch, launch_app, || {
         match OpenOptions::new()
             .read(true)
             .write(true)
@@ -755,10 +769,10 @@ fn connect(may_launch: bool) -> Result<File, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn connect(may_launch: bool) -> Result<UnixStream, String> {
+fn connect(may_launch: bool) -> Result<(UnixStream, Option<LaunchedApp>), String> {
     let endpoint = Endpoint::current()
         .map_err(|error| format!("Could not identify the pxlspool socket: {error}"))?;
-    connect_before_request(may_launch, || {
+    connect_before_request(may_launch, launch_app, || {
         let stream = match endpoint.connect() {
             Ok(stream) => stream,
             Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
@@ -792,27 +806,33 @@ fn connect(may_launch: bool) -> Result<UnixStream, String> {
 // Retry only before sending a request, so a failure never repeats the operation.
 fn connect_before_request<S>(
     may_launch: bool,
+    launch: impl Fn() -> Result<LaunchedApp, String>,
     open: impl Fn() -> Result<S, ConnectError>,
-) -> Result<S, String> {
+) -> Result<(S, Option<LaunchedApp>), String> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let mut launched = false;
+    let mut launched = None;
     loop {
         match open() {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => return Ok((stream, launched)),
             Err(ConnectError::Unavailable) => {
                 if !may_launch {
                     return Err("pxlspool is not running".to_string());
                 }
-                if !launched {
-                    launch_app()?;
-                    launched = true;
+                match &mut launched {
+                    None => launched = Some(launch()?),
+                    // An app that ends without a failure has found another instance to connect to.
+                    Some(app) => {
+                        if let Some(error) = launch_failure(app) {
+                            return Err(error);
+                        }
+                    }
                 }
             }
             Err(ConnectError::Busy) => {}
             Err(ConnectError::Failed(error)) => return Err(error),
         }
         if Instant::now() >= deadline {
-            return Err(if launched {
+            return Err(if launched.is_some() {
                 "Launched pxlspool, but it did not respond within 10 seconds".to_string()
             } else {
                 "Could not connect because pxlspool is handling another request. Try again later"
@@ -821,6 +841,47 @@ fn connect_before_request<S>(
         }
         thread::sleep(CONNECT_RETRY_INTERVAL);
     }
+}
+
+fn wait_for_launch_failure(app: &mut LaunchedApp, timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let failure = launch_failure(app);
+        if failure.is_some() || Instant::now() >= deadline {
+            return failure;
+        }
+        thread::sleep(CONNECT_RETRY_INTERVAL);
+    }
+}
+
+// Returns None while the app runs and when it ended with success.
+fn launch_failure(app: &mut LaunchedApp) -> Option<String> {
+    let status = exit_status(app).ok()?.filter(|status| !status.success())?;
+    let hint = if cfg!(target_os = "linux") { ", and check DISPLAY" } else { "" };
+    Some(format!(
+        "pxlspool could not start ({status}). Run pxlspool in a terminal to see why{hint}"
+    ))
+}
+
+#[cfg(windows)]
+fn exit_status(app: &mut LaunchedApp) -> io::Result<Option<process::ExitStatus>> {
+    use std::os::windows::process::ExitStatusExt;
+    use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+
+    if !exited_within(app, Duration::ZERO)? {
+        return Ok(None);
+    }
+    let mut code = 0;
+    // SAFETY: The process handle stays open for the call and code receives the exit code.
+    if unsafe { GetExitCodeProcess(app.as_raw_handle(), &mut code) } == FALSE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(process::ExitStatus::from_raw(code)))
+}
+
+#[cfg(target_os = "linux")]
+fn exit_status(app: &mut LaunchedApp) -> io::Result<Option<process::ExitStatus>> {
+    app.try_wait()
 }
 
 // Requests are never sent to a pipe of another user who created the name first.
@@ -838,7 +899,7 @@ fn check_owner(pipe: File, user: &UserSid) -> Result<File, String> {
 }
 
 #[cfg(windows)]
-fn launch_app() -> Result<(), String> {
+fn launch_app() -> Result<LaunchedApp, String> {
     let executable = env::current_exe()
         .map_err(|error| format!("Could not determine the location of pxlspool.exe: {error}"))?;
     let Some(directory) = executable.parent() else {
@@ -858,8 +919,8 @@ fn launch_app() -> Result<(), String> {
     // Besides the standard handles of the CLI, pipes and other handles inherited from the caller
     // remain inheritable, so the app is launched with handle inheritance itself disabled.
     // SAFETY: All strings are NUL-terminated UTF-16 and stay alive during the call.
-    // command_line is a mutable buffer that CreateProcessW may modify. The process and thread
-    // handles returned on success are closed exactly once here.
+    // command_line is a mutable buffer that CreateProcessW may modify. The thread handle returned on
+    // success is closed exactly once here, and the process handle gets its sole owner.
     unsafe {
         if CreateProcessW(
             application_name.as_ptr(),
@@ -878,9 +939,8 @@ fn launch_app() -> Result<(), String> {
             return Err(format!("Could not launch {}: {error}", app.display()));
         }
         CloseHandle(process_info.hThread);
-        CloseHandle(process_info.hProcess);
+        Ok(LaunchedApp::from_raw_handle(process_info.hProcess))
     }
-    Ok(())
 }
 
 // With --background, the app starts without a window.
@@ -898,7 +958,7 @@ fn wide_nul(value: &OsStr) -> Vec<u16> {
 }
 
 #[cfg(target_os = "linux")]
-fn launch_app() -> Result<(), String> {
+fn launch_app() -> Result<LaunchedApp, String> {
     use std::process::{Command, Stdio};
 
     let executable = env::current_exe()
@@ -916,8 +976,7 @@ fn launch_app() -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| format!("Could not launch {}: {error}", app.display()))?;
-    Ok(())
+        .map_err(|error| format!("Could not launch {}: {error}", app.display()))
 }
 
 // So that a shell with any code page gets back the same string, non-ASCII characters become \uXXXX
@@ -1083,6 +1142,55 @@ mod tests {
         ] {
             assert_eq!(may_launch(&request), expected, "{request:?}");
         }
+    }
+
+    fn exiting_app(code: i32) -> LaunchedApp {
+        #[cfg(target_os = "linux")]
+        let command = ("sh", "-c");
+        #[cfg(windows)]
+        let command = ("cmd.exe", "/c");
+        let app = process::Command::new(command.0)
+            .args([command.1, &format!("exit {code}")])
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let app = app.into();
+        app
+    }
+
+    #[test]
+    fn an_app_that_cannot_start_fails_at_once_with_its_exit_status() {
+        let started = Instant::now();
+        let error = connect_before_request(
+            true,
+            || Ok(exiting_app(3)),
+            || Err::<(), _>(ConnectError::Unavailable),
+        )
+        .err()
+        .unwrap();
+        assert!(started.elapsed() < CONNECT_TIMEOUT / 2);
+        #[cfg(windows)]
+        let expected = "pxlspool could not start (exit code: 3). Run pxlspool in a terminal to see why";
+        #[cfg(target_os = "linux")]
+        let expected = "pxlspool could not start (exit status: 3). Run pxlspool in a terminal to see why, and check DISPLAY";
+        assert_eq!(error, expected);
+    }
+
+    #[test]
+    fn an_app_that_leaves_the_request_to_another_instance_is_no_failure() {
+        let started = Instant::now();
+        // The other instance needs longer than the launched app needs to exit.
+        let open = || {
+            if started.elapsed() < Duration::from_secs(1) {
+                Err(ConnectError::Unavailable)
+            } else {
+                Ok("connected")
+            }
+        };
+        let (stream, mut launched) =
+            connect_before_request(true, || Ok(exiting_app(0)), open).unwrap();
+        assert_eq!(stream, "connected");
+        assert_eq!(launch_failure(launched.as_mut().unwrap()), None);
     }
 
     #[test]

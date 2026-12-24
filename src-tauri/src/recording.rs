@@ -1086,6 +1086,7 @@ struct RecordingLifecycle {
     session_serial: u64,
     // Identical hotkey failures can recur between two GUI polls.
     failure_serial: u64,
+    from_cli: bool,
     // Incremented each time a recording result is retained. Identifies recordings that ended after the app began closing.
     // Shared with RecordingState so it can be read at the start of closing without waiting for the lock.
     completions: Arc<AtomicU64>,
@@ -1470,6 +1471,7 @@ fn start_recording_internal(
             }
         };
     }
+    lifecycle.from_cli = matches!(origin, StartOrigin::Cli { .. });
     Ok(lifecycle.mark_started(settings))
 }
 
@@ -1872,6 +1874,8 @@ pub struct StatusSnapshot {
     pub(crate) status: RecordingStatus,
     elapsed_ms: u64,
     failure_serial: u64,
+    // The CLI can record another target than the one selected in the GUI.
+    from_cli: bool,
 }
 
 #[tauri::command(async)]
@@ -1897,6 +1901,7 @@ pub(crate) fn status_snapshot(
         status: lifecycle.status.clone(),
         elapsed_ms: lifecycle.session.as_ref().map_or(0, |s| s.started_at.elapsed().as_millis() as u64),
         failure_serial: lifecycle.failure_serial,
+        from_cli: lifecycle.from_cli,
     }
 }
 
@@ -1914,8 +1919,9 @@ pub(crate) fn stop_for_cli(app: &AppHandle) -> Result<(String, bool), String> {
     Ok((saved_path, lifecycle.status.stopped_by_time_limit))
 }
 
-// Start from the CLI. Stops automatically at the time limit, and if the estimated size exceeds the
-// limit, starts recording and then returns a warning (also shown in the GUI, and the taskbar flashes).
+// Start from the CLI. Also returns the file it writes. Stops automatically at the time limit, and
+// if the estimated size exceeds the limit, starts recording and then returns a warning (also shown
+// in the GUI, and the taskbar flashes).
 // The overrides apply only to this recording; the saved settings are not changed.
 pub(crate) fn start_for_cli(
     app: &AppHandle,
@@ -1923,7 +1929,7 @@ pub(crate) fn start_for_cli(
     max_duration_secs: u64,
     overrides: &RecordingOverrides,
     output: Option<&Path>,
-) -> Result<(RecordingTargets, Option<String>), String> {
+) -> Result<(PathBuf, RecordingTargets, Option<String>), String> {
     let state = app.state::<RecordingState>();
     let settings = app
         .state::<SettingsState>()
@@ -1933,7 +1939,7 @@ pub(crate) fn start_for_cli(
         #[cfg(target_os = "linux")]
         max_duration_secs,
     };
-    let (targets, warning) = {
+    let (output, targets, warning) = {
         let mut lifecycle = state.lifecycle();
         let start_target = target
             .clone()
@@ -1961,12 +1967,16 @@ pub(crate) fn start_for_cli(
         }
         session.time_limit = Some(timer);
         #[cfg(windows)]
+        let output = session.output_path.clone();
+        #[cfg(target_os = "linux")]
+        let output = session.capture.output.path.clone();
+        #[cfg(windows)]
         let dimensions = || target_dimensions(target.as_ref());
         #[cfg(target_os = "linux")]
         let dimensions = || Some(session.capture.dimensions);
         let warning = size_warning(&settings, dimensions, max_duration_secs);
         lifecycle.status.warning = warning.clone();
-        (targets, warning)
+        (output, targets, warning)
     };
     // Window operations may wait for the main thread, so do them after the lock is released.
     if warning.is_some() && app.get_webview_window(crate::MAIN_WINDOW_LABEL).is_some() {
@@ -1975,7 +1985,7 @@ pub(crate) fn start_for_cli(
         #[cfg(target_os = "linux")]
         request_attention(app);
     }
-    Ok((targets, warning))
+    Ok((output, targets, warning))
 }
 
 fn wait_for_time_limit(

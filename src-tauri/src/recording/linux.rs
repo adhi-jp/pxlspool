@@ -27,7 +27,7 @@ pub(super) struct ActiveCapture {
     pub(super) dimensions: (u32, u32),
     stop: mpsc::Sender<()>,
     worker: JoinHandle<Result<(), Failure>>,
-    output: Arc<OutputClaim>,
+    pub(super) output: Arc<OutputClaim>,
 }
 
 #[derive(Debug)]

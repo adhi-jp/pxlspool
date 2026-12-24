@@ -16,7 +16,10 @@ use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
-use super::{serve_connection, show_reply, Handoff, ListenError, HANDOFF_RETRY_INTERVAL};
+use super::{
+    answer_connected, handle_request, serve_connection, show_reply, Accept, Handoff, ListenError,
+    HANDOFF_RETRY_INTERVAL,
+};
 use crate::ipc_protocol::windows::{pipe_name, pipe_owned_by, LocalMemory, UserSid};
 use crate::ipc_protocol::Request;
 
@@ -74,10 +77,26 @@ impl PipeEndpoint {
     }
 }
 
-// The first instance, already created, and the information for creating later instances.
+// The instance for the next client, already created, and the information for creating later instances.
 pub struct Listener {
     endpoint: PipeEndpoint,
-    first: NamedPipeServer,
+    next: NamedPipeServer,
+}
+
+impl Listener {
+    fn take_connected(&mut self) -> std::io::Result<NamedPipeServer> {
+        let next = self.endpoint.create(false)?;
+        Ok(std::mem::replace(&mut self.next, next))
+    }
+}
+
+impl Accept for Listener {
+    type Stream = NamedPipeServer;
+
+    async fn accept(&mut self) -> Option<NamedPipeServer> {
+        self.next.connect().await.ok()?;
+        self.take_connected().ok()
+    }
 }
 
 // Creates the first instance of the CLI pipe. To keep each user to a single pxlspool,
@@ -86,7 +105,7 @@ pub fn listen() -> Result<Listener, ListenError> {
     let endpoint = PipeEndpoint::current().map_err(ListenError::Failed)?;
     // The pipe must be created inside an async runtime that has an IO driver.
     match tauri::async_runtime::block_on(async { endpoint.create(true) }) {
-        Ok(first) => Ok(Listener { endpoint, first }),
+        Ok(next) => Ok(Listener { endpoint, next }),
         Err(error) if is_name_taken(&error) => Err(ListenError::NameTaken(endpoint)),
         Err(error) => Err(ListenError::Failed(error)),
     }
@@ -113,27 +132,25 @@ pub fn spawn_server(app: AppHandle, listener: Listener) {
     });
 }
 
-async fn serve(app: &AppHandle, listener: Listener) -> std::io::Result<()> {
-    let Listener {
-        endpoint,
-        first: mut listener,
-    } = listener;
-    loop {
-        let Some(connected) = super::wait_for_client(app, listener.connect()).await else {
-            return Ok(());
-        };
+async fn serve(app: &AppHandle, mut listener: Listener) -> std::io::Result<()> {
+    while let Some(connected) = super::wait_for_client(app, listener.next.connect()).await {
         // Create the next instance first so the next connection can be awaited while this one is handled.
-        let next = endpoint.create(false)?;
-        let pipe = std::mem::replace(&mut listener, next);
+        let pipe = listener.take_connected()?;
         if let Err(error) = connected {
             log_error!("Could not accept a connection from the CLI: {error}");
             continue;
         }
         // Requests are handled one at a time, in order.
-        if let Err(error) = serve_connection(app, pipe).await {
-            log_error!("Failed to communicate with the CLI: {error}");
+        if serve_connection(app, pipe).await {
+            break;
         }
     }
+    let handle = app.clone();
+    answer_connected(&mut listener, move |request| handle_request(&handle, request)).await;
+    // From here on a client finds no server, rather than one that exits without an answer.
+    drop(listener);
+    crate::close_from_cli(app);
+    Ok(())
 }
 
 pub(super) async fn request_show(endpoint: &PipeEndpoint) -> Handoff {
@@ -240,7 +257,7 @@ fn allow_server_foreground(pipe: &impl AsHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::{exchange, show_running_instance, Deadlines};
+    use crate::ipc::{exchange, show_running_instance, Action, Deadlines};
     use serde_json::json;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
@@ -279,6 +296,36 @@ mod tests {
             let system = UserSid::parse("S-1-5-18").unwrap();
             assert!(!pipe_owned_by(&client, &system).unwrap());
             drop((client, first, next));
+        });
+    }
+
+    #[test]
+    fn an_exit_answers_the_clients_waiting_on_the_pipe() {
+        tauri::async_runtime::block_on(async {
+            let endpoint = test_endpoint();
+            let name = endpoint.name.clone();
+            let next = endpoint.create(true).unwrap();
+            let mut listener = Listener { endpoint, next };
+            let clients = tauri::async_runtime::spawn(async move {
+                let mut replies = Vec::new();
+                for _ in 0..2 {
+                    let pipe = loop {
+                        match ClientOptions::new().open(&name) {
+                            Ok(pipe) => break pipe,
+                            Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                        }
+                    };
+                    let mut reader = BufReader::new(pipe);
+                    reader.get_mut().write_all(b"{\"cmd\":\"status\"}\n").await.unwrap();
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    replies.push(line);
+                }
+                replies
+            });
+            answer_connected(&mut listener, |_| Ok(Action::Reply(json!({})))).await;
+            let replies = tokio::time::timeout(GUARD, clients).await.unwrap().unwrap();
+            assert_eq!(replies, ["{\"ok\":true}\n"; 2]);
         });
     }
 
