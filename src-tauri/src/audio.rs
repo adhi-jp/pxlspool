@@ -1,7 +1,7 @@
 //! Captures real audio with WASAPI loopback.
 //! The audio clock of the encoder advances by the cumulative sample count, so
 //! the shortfall against the wall clock is filled with silence to keep in sync with the video.
-//! The constants are a 0.2 s capture buffer, a 0.1 s push chunk, a 0.8 s queue limit, and a 10 ms hysteresis.
+//! The constants are a 0.2 s capture buffer, a 0.1 s push chunk, a 0.1 s queue limit, and a 10 ms hysteresis.
 //! Capture follows the default output device. While no device can be captured,
 //! silence is supplied and the recording itself continues.
 
@@ -25,7 +25,8 @@ const SAMPLE_RATE: u64 = SAMPLE_RATE_HZ as u64;
 const BLOCK_ALIGN: usize = CHANNELS * BITS / 8;
 const PUSH_CHUNK_SAMPLES: u64 = 4_800;
 const PUSH_CHUNK_BYTES: usize = PUSH_CHUNK_SAMPLES as usize * BLOCK_ALIGN;
-const MAX_QUEUED_SAMPLES: usize = 38_400;
+// Of sound that is not due yet. A device that runs faster than the clock keeps adding to it.
+const MAX_QUEUED_SAMPLES: usize = 4_800;
 const HYSTERESIS_SAMPLES: u64 = 480;
 const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MIN_REPORTED_OUTAGE: Duration = Duration::from_secs(2);
@@ -516,7 +517,6 @@ impl<S: CaptureSource> Capture<S> {
 
         // Only use PCM accepted before stop. A fresh device drain here
         // could move a later sound into a gap at the end of an idle capture.
-        trim_excess_audio(&mut self.queued_audio);
         // An event timeout, slow capture teardown or a device failure must
         // not add extra samples to the recording after the video has stopped.
         let target_samples = elapsed_samples(t0, *self.stop.get().expect("latched video end"));
@@ -540,7 +540,6 @@ impl<S: CaptureSource> Capture<S> {
             return PushResult::StopRequested;
         }
 
-        trim_excess_audio(&mut self.queued_audio);
         let target_samples = elapsed_samples(t0, now);
         let queued_frames = (self.queued_audio.len() / BLOCK_ALIGN) as u64;
         let silence_target = target_samples.saturating_sub(queued_frames);
@@ -558,7 +557,12 @@ impl<S: CaptureSource> Capture<S> {
             target_samples,
             true,
         );
-        if result != PushResult::Continue || !reopen {
+        if result != PushResult::Continue {
+            return result;
+        }
+        // Not earlier: after a stall of this thread the queue is long, but all of it is due.
+        trim_excess_audio(&mut self.queued_audio);
+        if !reopen {
             return result;
         }
 
@@ -883,6 +887,10 @@ mod tests {
         stop_at_frame: Option<u64>,
         // The PC sleeps for 40 s in the wait or the opening that begins at this time.
         sleep_at: Option<u64>,
+        // The audio thread does not run for 500 ms in the wait that begins at this time.
+        stall_at: Option<u64>,
+        // How much faster than the clock the devices run, in millionths.
+        drift_ppm: i64,
     }
 
     impl Default for Script {
@@ -897,11 +905,14 @@ mod tests {
                 delay_after_opening: Duration::ZERO,
                 stop_at_frame: None,
                 sleep_at: None,
+                stall_at: None,
+                drift_ppm: 0,
             }
         }
     }
 
     const SLEEP: Duration = Duration::from_secs(40);
+    const STALL: Duration = Duration::from_millis(500);
 
     // The fraction checks that the total is rounded down to a whole sample.
     const STOP_FRACTION: Duration = Duration::from_micros(333);
@@ -999,6 +1010,9 @@ mod tests {
 
         fn wait(&self, stream: Option<&FakeStream>, timeout: Duration) -> Result<(), String> {
             let slept = self.0.sleep();
+            if self.0.script.stall_at == Some(self.0.ms()) {
+                self.0.advance(STALL);
+            }
             let event = Duration::from_millis(10);
             let has_events = stream.is_some_and(|stream| stream.device != IDLE);
             self.0.advance(if has_events { event } else { timeout });
@@ -1020,8 +1034,9 @@ mod tests {
             if stream.device == IDLE || previous == self.0.now.get() {
                 return Ok(None);
             }
-            let start = self.0.start;
-            let mut frames = elapsed_samples(start + previous, start + self.0.now.get());
+            let rate = i128::from(SAMPLE_RATE) * i128::from(1_000_000 + self.0.script.drift_ppm);
+            let played = |until: Duration| (until.as_nanos() as i128 * rate / 1_000_000_000_000_000) as u64;
+            let mut frames = played(self.0.now.get()) - played(previous);
             if stream.device == A && previous.as_millis() < 200 && now >= 200 {
                 frames += self.0.script.burst_frames;
             }
@@ -1056,12 +1071,8 @@ mod tests {
     // The part of the last 10 ms event that the stop cuts off.
     const TAIL: (u8, u64) = (0, 15);
 
-    fn record(script: Script) -> Recorded {
-        let expected_frames = match script.sleep_at {
-            Some(sleep) => frames(sleep.saturating_sub(script.first_frame)),
-            None => frames(script.stop - script.first_frame) + TAIL.1,
-        };
-        let state = Rc::new(FakeState {
+    fn fake_state(script: Script) -> Rc<FakeState> {
+        Rc::new(FakeState {
             script,
             start: Instant::now(),
             now: Cell::default(),
@@ -1069,7 +1080,40 @@ mod tests {
             first_frame: FirstFrameSignal::default(),
             stop: EndBoundary::default(),
             log: RefCell::default(),
+        })
+    }
+
+    // Records for an hour. Returns the added silence and the longest delay of the sound, in frames.
+    fn record_an_hour(drift_ppm: i64) -> (u64, u64) {
+        const HOUR: u64 = 3_600_000;
+        let state = fake_state(Script { drift_ppm, stop: 2 * HOUR, ..Script::default() });
+        let mut capture =
+            Capture::new(FakeSource(state.clone()), state.first_frame.clone(), state.stop.clone());
+        capture.open().unwrap();
+        let t0 = capture.wait_for_first_frame().unwrap();
+        let silence = Arc::new(Mutex::new(0));
+        let added = silence.clone();
+        let sink: AudioSink = Arc::new(move |packet| {
+            if packet[0] == 0 {
+                *added.lock().unwrap() += (packet.len() / BLOCK_ALIGN) as u64;
+            }
+            AudioSinkResult::Sent
         });
+        let (mut pushed, mut delay) = (0, 0);
+        while state.ms() < HOUR {
+            assert!(capture.step(&sink, t0, &mut pushed) == PushResult::Continue);
+            delay = delay.max((capture.queued_audio.len() / BLOCK_ALIGN) as u64);
+        }
+        let silence = *silence.lock().unwrap();
+        (silence, delay)
+    }
+
+    fn record(script: Script) -> Recorded {
+        let expected_frames = match script.sleep_at {
+            Some(sleep) => frames(sleep.saturating_sub(script.first_frame)),
+            None => frames(script.stop - script.first_frame) + TAIL.1,
+        };
+        let state = fake_state(script);
         let pcm = Arc::new(Mutex::new(Vec::new()));
         let output = pcm.clone();
         let stop = state.stop.clone();
@@ -1233,6 +1277,29 @@ mod tests {
         assert_eq!(after_opening.runs, [(A, frames(420)), (0, frames(25) + TAIL.1)]);
         assert_eq!(after_opening.openings(), [0, 520]);
         assert!(after_opening.errors.is_empty());
+    }
+
+    #[test]
+    fn a_device_with_a_wrong_clock_stays_close_to_the_video() {
+        // 100 ppm are 360 ms in an hour. Only a slow device leaves gaps, of 10 ms each.
+        assert_eq!(record_an_hour(100), (0, frames(100)));
+        let (silence, delay) = record_an_hour(-100);
+        assert!((frames(350)..=frames(360)).contains(&silence), "{silence}");
+        assert_eq!(delay, 0);
+    }
+
+    #[test]
+    fn a_stall_of_the_audio_thread_loses_no_sound() {
+        let recorded = record(Script { stall_at: Some(600), stop: 1_500, ..Script::default() });
+        assert_eq!(recorded.runs, [(A, frames(1_400)), TAIL]);
+        // The stop comes while the sound of the stall is being sent.
+        let recorded = record(Script {
+            stall_at: Some(600),
+            stop: 1_115,
+            stop_at_frame: Some(frames(550)),
+            ..Script::default()
+        });
+        assert_eq!(recorded.runs, [(A, frames(1_010)), (0, frames(5) + TAIL.1)]);
     }
 
     #[test]
