@@ -618,6 +618,12 @@ struct VideoBuffers {
 
 #[cfg(windows)]
 impl VideoBuffers {
+    // Whether the encoder has given back an image. Every previous one was sent to it.
+    fn any_consumed(&self, current_sent: bool) -> bool {
+        let current = current_sent.then_some(&self.current);
+        self.previous.iter().chain(current).any(|frame| Arc::strong_count(frame) == 1)
+    }
+
     // Allow a burst of encoder requests without growing by a whole BGRA image
     // every frame if the consumer stalls. Allocate lazily, including at 4K.
     const MAX_PREVIOUS: usize = 8;
@@ -677,6 +683,16 @@ impl RecordingHandler {
         if self.audio_error.is_none() {
             self.audio_error = Some(reason);
         }
+    }
+
+    // Whether the encoder has taken an image, or None while that is still open. Sending one
+    // proves nothing: a missing encoder can fail only after that.
+    fn encoder_works(&self) -> Option<bool> {
+        if self.pipeline_error.is_some() {
+            return Some(false);
+        }
+        let timeline = self.timeline.filter(|timeline| timeline.last_submitted.is_some())?;
+        self.send_buffer.any_consumed(timeline.pending.is_none()).then_some(true)
     }
 
     fn repeat_state(&self) -> RepeatState {
@@ -951,6 +967,19 @@ impl ActiveCapture {
                 control.is_finished() || keep_alive.worker.is_finished()
             }
             Self::Lossless { control, tail } => control.is_finished() || tail.writer_finished(),
+        }
+    }
+
+    // Whether the encoder has taken an image, or None while that is still open.
+    fn encoder_works(&self) -> Option<bool> {
+        match self {
+            Self::Lossy { control, .. } => {
+                let handler = control.callback();
+                // The first frame holds this lock while the encoder starts.
+                let handler = handler.try_lock()?;
+                handler.encoder_works()
+            }
+            Self::Lossless { tail, .. } => tail.encoder_works(),
         }
     }
 }
@@ -1385,7 +1414,11 @@ fn start_recording_internal(
         CursorCaptureSettings::WithoutCursor
     };
     #[cfg(windows)]
-    let result = (|| match target {
+    let result = check_mp4_support(
+        settings.codec,
+        GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(true),
+    )
+    .and_then(|()| match target {
         StartTarget::Selected(CaptureTarget::Monitor { monitor_index }) => {
             let monitor = find_monitor(monitor_index)?;
             launch_for_item(
@@ -1460,7 +1493,7 @@ fn start_recording_internal(
                 &mut lifecycle.session,
             )
         }
-    })();
+    });
     if let Err(error) = result {
         lifecycle.record_start_error(error.clone());
         show_failure();
@@ -1486,8 +1519,44 @@ fn start_recording_internal(
             }
         };
     }
+    #[cfg(windows)]
+    if let Some(error) = encoder_start_error(&mut lifecycle.session, ENCODER_START_WAIT) {
+        lifecycle.record_start_error(error.clone());
+        show_failure();
+        return Err(error);
+    }
     lifecycle.from_cli = matches!(origin, StartOrigin::Cli { .. });
     Ok(lifecycle.mark_started(settings))
+}
+
+// MP4 recordings need the capture rate limit. Capture itself reports a failed support check better.
+#[cfg(windows)]
+fn check_mp4_support(codec: Codec, update_interval_supported: bool) -> Result<(), String> {
+    if codec != Codec::Lossless && !update_interval_supported {
+        return Err(
+            "H.264 and HEVC recording needs Windows 11 24H2 or later. Choose Lossless instead"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+const ENCODER_START_WAIT: Duration = Duration::from_secs(2);
+
+// Both formats start the encoder only with the first image. Report its failure as the failed
+// start that it is. A target without images, such as a minimized window, says nothing in time.
+#[cfg(windows)]
+fn encoder_start_error(session: &mut Option<ActiveSession>, limit: Duration) -> Option<String> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match session.as_ref()?.capture.encoder_works() {
+            Some(true) => return None,
+            Some(false) => return stop_session(session.take()?).err(),
+            None if Instant::now() >= deadline => return None,
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -3981,6 +4050,109 @@ pub(crate) mod tests {
         }
     }
 
+    // A session of a handler without a real encoder. Its capture goes on until it is stopped.
+    #[cfg(windows)]
+    fn stand_in_session(handler: RecordingHandler, output: &Path, saved: bool) -> ActiveSession {
+        let halt = Arc::new(AtomicBool::new(false));
+        let stopped = halt.clone();
+        let worker = std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        });
+        let end_boundary = handler.end_boundary.clone();
+        let control = CaptureControl::new(worker, halt, Arc::new(handler.into()));
+        let callback = control.callback();
+        ActiveSession {
+            input_log: None,
+            capture: ActiveCapture::Lossy {
+                control,
+                keep_alive: KeepAlive::spawn(end_boundary, || true).unwrap(),
+                callback_finalizer: Box::new(move || HandlerOutcome {
+                    mp4_id: None,
+                    pipeline_error: callback.lock().pipeline_error.take(),
+                    audio_error: None,
+                    finish_error: None,
+                    never_started: !saved,
+                    mp4_closed: saved,
+                }),
+            },
+            audio: None,
+            wav: None,
+            output_path: output.to_owned(),
+            started_at: Instant::now(),
+            minimized_on_start: false,
+            awake: None,
+            time_limit: None,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_encoder_fails_the_start_and_a_silent_one_does_not_hold_it_up() {
+        let output = Path::new("demo.mp4");
+        let base = Instant::now();
+        // The encoder fails while the start waits.
+        let handler = idle_handler(EndBoundary::default());
+        let mut session = Some(stand_in_session(handler, output, false));
+        let ActiveCapture::Lossy { control, .. } = &session.as_ref().unwrap().capture else { unreachable!() };
+        let callback = control.callback();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            callback.lock().record_pipeline_error("Failed to initialize the encoder: none".to_string());
+        });
+        assert_eq!(
+            encoder_start_error(&mut session, Duration::from_secs(10)).as_deref(),
+            Some("Recording failed: Failed to initialize the encoder: none")
+        );
+        assert!(session.is_none());
+        assert!(base.elapsed() < Duration::from_secs(5));
+
+        // An encoder that is still starting holds the lock, and a minimized window sends no image.
+        for starting in [true, false] {
+            let mut session = Some(stand_in_session(idle_handler(EndBoundary::default()), output, false));
+            let ActiveCapture::Lossy { control, .. } = &session.as_ref().unwrap().capture else { unreachable!() };
+            let callback = control.callback();
+            let (locked, wait) = mpsc::channel();
+            let encoder = std::thread::spawn(move || {
+                let lock = starting.then(|| callback.lock());
+                locked.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(2));
+                drop(lock);
+            });
+            wait.recv().unwrap();
+            let asked = Instant::now();
+            assert_eq!(encoder_start_error(&mut session, Duration::from_millis(50)), None);
+            assert!(asked.elapsed() < Duration::from_secs(1), "the start waited for the encoder");
+            encoder.join().unwrap();
+            assert!(stop_session(session.expect("the recording goes on")).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_encoder_works_once_it_has_given_back_an_image() {
+        let mut handler = idle_handler(EndBoundary::default());
+        assert_eq!(handler.encoder_works(), None);
+        let mut timeline = timeline_from(Instant::now(), 0);
+        handler.send_buffer.writable().push(1);
+        handler.timeline = Some(timeline);
+        assert_eq!(handler.encoder_works(), None, "nothing was sent");
+        let sent = handler.send_buffer.current.clone();
+        timeline.record_submission(0, Instant::now());
+        handler.timeline = Some(timeline);
+        assert_eq!(handler.encoder_works(), None, "the encoder has not read the image");
+        // A newer image waits in its own buffer.
+        handler.send_buffer.writable().push(2);
+        handler.timeline.as_mut().unwrap().pending = Some(1);
+        assert_eq!(handler.encoder_works(), None, "only an unsent image is free");
+        drop(sent);
+        assert_eq!(handler.encoder_works(), Some(true));
+        handler.record_pipeline_error("lost".to_string());
+        assert_eq!(handler.encoder_works(), Some(false));
+    }
+
     #[test]
     fn time_limit_stops_only_the_session_it_was_armed_for() {
         assert!(time_limit_applies(true, 3, 3));
@@ -4179,6 +4351,19 @@ pub(crate) mod tests {
         let press = HotkeyPress::now(&state, false);
         state.set_hotkey_target(Some(CaptureTarget::Window { hwnd: 43 }));
         assert!(matches!(press.target, Ok(StartTarget::Selected(target)) if target == window));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mp4_is_refused_before_a_launch_without_the_update_interval() {
+        for codec in [Codec::H264, Codec::Hevc] {
+            assert_eq!(check_mp4_support(codec, true), Ok(()));
+            assert_eq!(
+                check_mp4_support(codec, false).unwrap_err(),
+                "H.264 and HEVC recording needs Windows 11 24H2 or later. Choose Lossless instead"
+            );
+        }
+        assert_eq!(check_mp4_support(Codec::Lossless, false), Ok(()));
     }
 
     #[cfg(windows)]
@@ -4820,6 +5005,7 @@ pub(crate) mod tests {
                 assert!(Instant::now() < deadline, "first sample was not consumed");
                 std::thread::sleep(Duration::from_millis(10));
             }
+            assert_eq!(handler.encoder_works(), Some(true));
 
             std::thread::sleep(KEEP_ALIVE_AFTER);
             handler.send_keep_alive();

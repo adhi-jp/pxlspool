@@ -56,6 +56,8 @@ struct LosslessSharedInner {
     // Set after first publication or when capture can no longer publish one.
     writer_ready: OnceLock<()>,
     frame_received: AtomicBool,
+    // FFmpeg has taken the first image.
+    frame_written: AtomicBool,
     mailbox: Mutex<FrameMailbox>,
     // Held by a capture callback from its stop check until it has published.
     // Lock order: capture handler, then this, then the short leaf locks below and
@@ -401,6 +403,7 @@ impl LosslessShared {
                 first_frame,
                 writer_ready: OnceLock::new(),
                 frame_received: AtomicBool::new(false),
+                frame_written: AtomicBool::new(false),
                 mailbox: Mutex::new(FrameMailbox::default()),
                 publishing: Mutex::new(()),
                 pipeline_error: Mutex::new(None),
@@ -720,6 +723,14 @@ impl LosslessTail {
 
     pub fn signal_writer_stop(&self) {
         self.shared.signal_downstream_stop();
+    }
+
+    // Whether FFmpeg has taken an image, or None while that is still open.
+    pub fn encoder_works(&self) -> Option<bool> {
+        if self.shared.inner.pipeline_error.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return Some(false);
+        }
+        self.shared.inner.frame_written.load(Ordering::Acquire).then_some(true)
     }
 
     pub fn writer_finished(&self) -> bool {
@@ -1112,6 +1123,7 @@ fn run_writer(
             halt_handle.store(true, Ordering::Release);
             break;
         }
+        shared.inner.frame_written.store(true, Ordering::Release);
         frame_index = frame_index.saturating_add(1);
         if stop_at.is_some() {
             stop_catch_up_frames = stop_catch_up_frames.saturating_add(1);
@@ -1453,7 +1465,12 @@ fn move_without_overwrite(source: &Path, destination: &Path) -> Result<(), Strin
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
-    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    // A path of more than 260 characters needs the verbatim form, which canonicalize returns.
+    let wide = |path: &Path| {
+        let folder = path.parent().and_then(|folder| fs::canonicalize(folder).ok());
+        let path = folder.zip(path.file_name()).map_or(path.to_owned(), |(folder, name)| folder.join(name));
+        path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>()
+    };
     let source = wide(source);
     let destination = wide(destination);
     // SAFETY: Both paths were used to create files and are NUL-terminated
@@ -2395,6 +2412,51 @@ pub(crate) mod tests {
         );
         let (_, timestamps) = decode_rgb_and_timestamps(&tail.paths.video_path);
         assert_eq!(timestamps.len(), MAX_STOP_CATCH_UP_FRAMES as usize);
+    }
+
+    #[test]
+    fn a_recording_reaches_an_output_path_of_more_than_260_characters() {
+        let directory = TestDirectory::new();
+        let mut folder = directory.0.clone();
+        while folder.as_os_str().len() < 260 {
+            let missing = 270 - folder.as_os_str().len();
+            folder.push("d".repeat(missing.min(100)));
+        }
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("demo.mkv");
+        assert!(path.as_os_str().len() > 260);
+        let claim = crate::recording::tests::claim_output_file(crate::settings::Codec::Lossless, &path).unwrap();
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let rgb = publish_test_frame(&shared, Instant::now());
+        let mut tail =
+            LosslessTail::start(shared, Arc::new(AtomicBool::new(false)), claim, false, 30).unwrap();
+        while tail.encoder_works().is_none() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        tail.stop_writer();
+        assert_eq!(tail.take_error(), None);
+        assert!(tail.finalize_output().is_ok(), "the recording did not reach its output path");
+        assert_eq!(decode_rgb_and_timestamps(&path).0[..rgb.len()], rgb);
+    }
+
+    #[test]
+    fn the_encoder_works_once_ffmpeg_has_taken_an_image() {
+        for (size, works) in [(16, true), (0, false)] {
+            let directory = TestDirectory::new();
+            let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+            let tail = LosslessTail::start(
+                shared.clone(), Arc::new(AtomicBool::new(false)), directory.output(), false, 30,
+            ).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(tail.encoder_works(), None);
+            shared.mailbox().publish(0, (size, size), &mut vec![0; (size * size * 4) as usize]);
+            shared.first_published(Instant::now());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while tail.encoder_works().is_none() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(tail.encoder_works(), Some(works));
+        }
     }
 
     #[test]
