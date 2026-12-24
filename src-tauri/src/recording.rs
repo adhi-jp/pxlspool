@@ -828,7 +828,9 @@ impl RecordingHandler {
             ContainerSettingsBuilder::new(),
             &output.path,
         )
-        .map_err(|error| format!("Failed to initialize the encoder: {error}"))?;
+        .map_err(|error| format!(
+            "Failed to initialize the encoder. If this PC does not support the codec, choose another one: {error}"
+        ))?;
         let timeline = LossyTimeline::start(
             first_capture_ts, first_callback_at, Instant::now(), self.fps,
         );
@@ -1022,12 +1024,19 @@ impl ActiveCapture {
         end.reason().is_some()
     }
 
+    // The first MP4 frame holds the lock while the encoder is set up.
+    fn encoder_in_setup(&self) -> bool {
+        match self {
+            Self::Lossy { control, .. } => control.callback().try_lock().is_none(),
+            Self::Lossless { .. } => false,
+        }
+    }
+
     // Whether the encoder has taken an image, or None while that is still open.
     fn encoder_works(&self) -> Option<bool> {
         match self {
             Self::Lossy { control, .. } => {
                 let handler = control.callback();
-                // The first frame holds this lock while the encoder starts.
                 let handler = handler.try_lock()?;
                 handler.encoder_works()
             }
@@ -1610,7 +1619,7 @@ fn start_recording_internal(
         };
     }
     #[cfg(windows)]
-    if let Some(error) = encoder_start_error(&mut lifecycle.session, ENCODER_START_WAIT) {
+    if let Some(error) = encoder_start_error(&mut lifecycle.session, FIRST_IMAGE_WAIT, ENCODER_SETUP_WAIT) {
         lifecycle.record_start_error(error.clone());
         show_failure();
         return Err(error);
@@ -1632,18 +1641,32 @@ fn check_mp4_support(codec: Codec, update_interval_supported: bool) -> Result<()
 }
 
 #[cfg(windows)]
-const ENCODER_START_WAIT: Duration = Duration::from_secs(2);
+const FIRST_IMAGE_WAIT: Duration = Duration::from_secs(2);
+// An encoder that refuses its settings is set up again, up to three times in all. Each time takes
+// more than half a second on a fast PC, and longer under load.
+#[cfg(windows)]
+const ENCODER_SETUP_WAIT: Duration = Duration::from_secs(10);
 
 // Both formats start the encoder only with the first image. Report its failure as the failed
 // start that it is. A target without images, such as a minimized window, says nothing in time.
 #[cfg(windows)]
-fn encoder_start_error(session: &mut Option<ActiveSession>, limit: Duration) -> Option<String> {
-    let deadline = Instant::now() + limit;
+fn encoder_start_error(
+    session: &mut Option<ActiveSession>,
+    image_limit: Duration,
+    setup_limit: Duration,
+) -> Option<String> {
+    let started = Instant::now();
+    let mut limit = image_limit;
     loop {
-        match session.as_ref()?.capture.encoder_works() {
+        let capture = &session.as_ref()?.capture;
+        // Keep the longer limit after the setup: the encoder can still refuse the first image.
+        if capture.encoder_in_setup() {
+            limit = setup_limit;
+        }
+        match capture.encoder_works() {
             Some(true) => return None,
             Some(false) => return stop_session(session.take()?).err(),
-            None if Instant::now() >= deadline => return None,
+            None if started.elapsed() >= limit => return None,
             None => std::thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -4367,40 +4390,51 @@ pub(crate) mod tests {
     #[cfg(windows)]
     #[test]
     fn a_failed_encoder_fails_the_start_and_a_silent_one_does_not_hold_it_up() {
+        const LONG: Duration = Duration::from_secs(10);
+        const SHORT: Duration = Duration::from_millis(50);
         let output = Path::new("demo.mp4");
-        let base = Instant::now();
-        // The encoder fails while the start waits.
-        let handler = idle_handler(EndBoundary::default());
-        let mut session = Some(stand_in_session(handler, output, false));
-        let ActiveCapture::Lossy { control, .. } = &session.as_ref().unwrap().capture else { unreachable!() };
-        let callback = control.callback();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            callback.lock().record_pipeline_error("Failed to initialize the encoder: none".to_string());
-        });
-        assert_eq!(
-            encoder_start_error(&mut session, Duration::from_secs(10)).as_deref(),
-            Some("Recording failed: Failed to initialize the encoder: none")
-        );
-        assert!(session.is_none());
-        assert!(base.elapsed() < Duration::from_secs(5));
+        // The encoder fails while the start waits: before its setup, or shortly after a setup that
+        // takes longer than the wait for an image.
+        for (in_setup, image_limit) in [(false, LONG), (true, SHORT)] {
+            let mut session = Some(stand_in_session(idle_handler(EndBoundary::default()), output, false));
+            let ActiveCapture::Lossy { control, .. } = &session.as_ref().unwrap().capture else { unreachable!() };
+            let callback = control.callback();
+            let (locked, wait) = mpsc::channel();
+            std::thread::spawn(move || {
+                let lock = in_setup.then(|| callback.lock());
+                locked.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                drop(lock);
+                std::thread::sleep(Duration::from_millis(100));
+                callback.lock().record_pipeline_error("Failed to initialize the encoder: none".to_string());
+            });
+            wait.recv().unwrap();
+            let asked = Instant::now();
+            assert_eq!(
+                encoder_start_error(&mut session, image_limit, LONG).as_deref(),
+                Some("Recording failed: Failed to initialize the encoder: none"),
+                "in setup: {in_setup}"
+            );
+            assert!(session.is_none());
+            assert!(asked.elapsed() < Duration::from_secs(5));
+        }
 
-        // An encoder that is still starting holds the lock, and a minimized window sends no image.
-        for starting in [true, false] {
+        // An encoder that hangs in its setup holds the lock, and a minimized window sends no image.
+        for (in_setup, setup_limit) in [(true, SHORT), (false, LONG)] {
             let mut session = Some(stand_in_session(idle_handler(EndBoundary::default()), output, false));
             let ActiveCapture::Lossy { control, .. } = &session.as_ref().unwrap().capture else { unreachable!() };
             let callback = control.callback();
             let (locked, wait) = mpsc::channel();
             let encoder = std::thread::spawn(move || {
-                let lock = starting.then(|| callback.lock());
+                let lock = in_setup.then(|| callback.lock());
                 locked.send(()).unwrap();
                 std::thread::sleep(Duration::from_secs(2));
                 drop(lock);
             });
             wait.recv().unwrap();
             let asked = Instant::now();
-            assert_eq!(encoder_start_error(&mut session, Duration::from_millis(50)), None);
-            assert!(asked.elapsed() < Duration::from_secs(1), "the start waited for the encoder");
+            assert_eq!(encoder_start_error(&mut session, SHORT, setup_limit), None);
+            assert!(asked.elapsed() < Duration::from_secs(1), "the start waited, in setup: {in_setup}");
             encoder.join().unwrap();
             assert!(stop_session(session.expect("the recording goes on")).is_err());
         }
@@ -5452,6 +5486,44 @@ pub(crate) mod tests {
             let control = CaptureControl::new(capture, halt, Arc::new(handler.into()));
             assert_eq!(stop_lossless_session(control, None, None, tail), Err(expected.to_string()));
             fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Windows H.264/HEVC encoders and the FFmpeg sidecar"]
+    fn an_encoder_that_refuses_the_preferred_rate_control_still_records() {
+        use windows_capture::encoder::FAILING_PREPARATIONS;
+        wasapi::initialize_mta().ok().unwrap();
+        for (codec, refused) in
+            [(VideoSettingsSubType::H264, 1), (VideoSettingsSubType::H264, 2), (VideoSettingsSubType::HEVC, 1)]
+        {
+            let output = temporary_directory("rate-control").with_extension("mp4");
+            drop(claim_output_file(Codec::H264, &output).unwrap().file);
+            FAILING_PREPARATIONS.set(refused);
+            let mut encoder = VideoEncoder::new(
+                VideoSettingsBuilder::new(320, 240).sub_type(codec).frame_rate(60),
+                AudioSettingsBuilder::new(), ContainerSettingsBuilder::new(), &output,
+            )
+            .unwrap();
+            assert_eq!(FAILING_PREPARATIONS.get(), 0);
+            for frame in 0..60 {
+                encoder.send_frame_buffer(&vec![0; 320 * 240 * 4], frame * 10_000_000 / 60).unwrap();
+                encoder.send_audio_buffer(&[0; 3_200], 0).unwrap();
+            }
+            encoder.finish().unwrap();
+            let ffmpeg = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("binaries/ffmpeg-x86_64-pc-windows-msvc.exe");
+            // The sidecar cannot decode AAC, so only look for the stream.
+            let decoded = std::process::Command::new(ffmpeg)
+                .args(["-nostdin", "-hide_banner", "-xerror", "-i"])
+                .arg(&output)
+                .args(["-map", "0:v:0", "-f", "null", "-"])
+                .output()
+                .unwrap();
+            fs::remove_file(output).unwrap();
+            let log = String::from_utf8_lossy(&decoded.stderr);
+            assert!(decoded.status.success() && log.contains("Audio: aac"), "{log}");
         }
     }
 

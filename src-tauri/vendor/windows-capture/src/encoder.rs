@@ -112,6 +112,31 @@ fn reject_failing_sample(bytes: &[u8]) -> windows::core::Result<()> {
     Ok(())
 }
 
+thread_local! {
+    // pxlspool patch: how many of the next preparations on this thread get a picture size that no
+    // encoder takes, for tests of the app. Release builds ignore it.
+    #[doc(hidden)]
+    pub static FAILING_PREPARATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn break_failing_preparation(profile: &MediaEncodingProfile) -> windows::core::Result<()> {
+    let left = FAILING_PREPARATIONS.get();
+    if cfg!(debug_assertions) && left > 0 {
+        FAILING_PREPARATIONS.set(left - 1);
+        let video = profile.Video()?.Copy()?;
+        video.SetWidth(32_768)?;
+        profile.SetVideo(&video)?;
+    }
+    Ok(())
+}
+
+// pxlspool patch: how the encoder is asked to spend the bitrate.
+#[derive(Clone, Copy)]
+enum RateControl {
+    Variable { set_gop: bool },
+    EncoderDefault,
+}
+
 type VideoFrameReceiver = Arc<Mutex<mpsc::Receiver<Option<(VideoEncoderSource, TimeSpan)>>>>;
 type AudioFrameReceiver = Arc<Mutex<mpsc::Receiver<Option<(AudioEncoderSource, TimeSpan)>>>>;
 
@@ -326,6 +351,7 @@ struct CachedSurface {
 }
 
 /// Builder for configuring video encoder settings.
+#[derive(Clone)]
 pub struct VideoSettingsBuilder {
     sub_type: VideoSettingsSubType,
     bitrate: u32,
@@ -435,6 +461,7 @@ impl VideoSettingsBuilder {
 }
 
 /// Builder for configuring audio encoder settings.
+#[derive(Clone)]
 pub struct AudioSettingsBuilder {
     bitrate: u32,
     channel_count: u32,
@@ -513,6 +540,7 @@ impl Default for AudioSettingsBuilder {
 }
 
 /// Builder for configuring container settings.
+#[derive(Clone)]
 pub struct ContainerSettingsBuilder {
     sub_type: ContainerSettingsSubType,
 }
@@ -973,6 +1001,9 @@ impl VideoEncoder {
     }
 
     /// Constructs a new `VideoEncoder` that writes to a file path.
+    // pxlspool patch: only change rate control for file recordings using our MP4 codecs. If the
+    // encoder refuses it, retry without the GOP hint, then with the original profile. A failed
+    // preparation shuts its stream source down, so each attempt starts from the beginning.
     #[inline]
     pub fn new<P: AsRef<Path>>(
         video_settings: VideoSettingsBuilder,
@@ -981,12 +1012,33 @@ impl VideoEncoder {
         path: P,
     ) -> Result<Self, VideoEncoderError> {
         let path = path.as_ref();
+        let preferred: &[RateControl] = match video_settings.sub_type {
+            _ if video_settings.disabled => &[],
+            VideoSettingsSubType::H264 => {
+                &[RateControl::Variable { set_gop: true }, RateControl::Variable { set_gop: false }]
+            }
+            VideoSettingsSubType::HEVC => &[RateControl::Variable { set_gop: false }],
+            _ => &[],
+        };
+        for &rate_control in preferred {
+            let (video, audio, container) =
+                (video_settings.clone(), audio_settings.clone(), container_settings.clone());
+            if let Ok(encoder) = Self::open(video, audio, container, path, rate_control) {
+                return Ok(encoder);
+            }
+        }
+        Self::open(video_settings, audio_settings, container_settings, path, RateControl::EncoderDefault)
+    }
+
+    fn open(
+        video_settings: VideoSettingsBuilder,
+        audio_settings: AudioSettingsBuilder,
+        container_settings: ContainerSettingsBuilder,
+        path: &Path,
+        rate_control: RateControl,
+    ) -> Result<Self, VideoEncoderError> {
         let media_encoding_profile = MediaEncodingProfile::new()?;
 
-        // pxlspool patch: only change rate control for file recordings using our MP4 codecs.
-        let prefer_vbr = !video_settings.disabled
-            && matches!(video_settings.sub_type, VideoSettingsSubType::H264 | VideoSettingsSubType::HEVC);
-        let set_gop = video_settings.sub_type == VideoSettingsSubType::H264;
         let (video_encoding_properties_cfg, is_video_disabled) = video_settings.build()?;
         media_encoding_profile.SetVideo(&video_encoding_properties_cfg)?;
         let (audio_encoding_properties_cfg, is_audio_disabled) = audio_settings.build()?;
@@ -1076,35 +1128,22 @@ impl VideoEncoder {
         let file = StorageFile::GetFileFromPathAsync(path)?.join()?;
         let media_stream_output = file.OpenAsync(FileAccessMode::ReadWrite)?.join()?;
 
-        // pxlspool patch: retry without the GOP hint, then with the original profile, only during preparation.
-        // Never reopen or truncate the file, or retry after starting the stream.
-        let prepare = || {
-            media_transcoder
-                .PrepareMediaStreamSourceTranscodeAsync(
-                    &media_stream_source,
-                    &media_stream_output,
-                    &media_encoding_profile,
-                )?
-                .join()
-        };
-        let transcode = if prefer_vbr {
-            let try_vbr = |gop| {
-                let video = variable_bitrate(&video_encoding_properties_cfg, gop).ok()?;
-                media_encoding_profile.SetVideo(&video).ok()?;
-                let result = prepare().ok()?;
-                result.CanTranscode().ok()?.then_some(result)
-            };
-            let prepared = if set_gop { try_vbr(true).or_else(|| try_vbr(false)) } else { try_vbr(false) };
-            match prepared {
-                Some(result) => result,
-                None => {
-                    media_encoding_profile.SetVideo(&video_encoding_properties_cfg)?;
-                    prepare()?
-                }
-            }
-        } else {
-            prepare()?
-        };
+        if let RateControl::Variable { set_gop } = rate_control {
+            media_encoding_profile.SetVideo(&variable_bitrate(&video_encoding_properties_cfg, set_gop)?)?;
+        }
+        break_failing_preparation(&media_encoding_profile)?;
+        let transcode = media_transcoder
+            .PrepareMediaStreamSourceTranscodeAsync(
+                &media_stream_source,
+                &media_stream_output,
+                &media_encoding_profile,
+            )?
+            .join()?;
+        // pxlspool patch: a missing encoder is no error here, and would only show once frames are sent.
+        if !transcode.CanTranscode()? {
+            let reason = transcode.FailureReason()?.0;
+            return Err(std::io::Error::other(format!("Media Foundation cannot encode this (reason {reason})")).into());
+        }
 
         let transcode_thread = thread::spawn(move || {
             transcode.TranscodeAsync()?.join()?;

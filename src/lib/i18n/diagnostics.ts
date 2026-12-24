@@ -89,7 +89,7 @@ const detailLabels = new Map([
   ["The recording output is empty or has been replaced", "録画の出力ファイルが空か、置き換えられています"],
   ["Output reserved. Check the file and retry with another name", "出力ファイルを確保しました。ファイルを確認し、別のファイル名でやり直してください"],
   ["Could not start the video keep-alive thread", "映像の維持処理スレッドを開始できませんでした"],
-  ["Failed to initialize the encoder", "エンコーダーを初期化できませんでした"],
+  ["Failed to initialize the encoder. If this PC does not support the codec, choose another one", "エンコーダーを初期化できませんでした。この PC が対応していないコーデックの場合は、別のコーデックを選んでください"],
   ["Failed to encode the frame", "フレームをエンコードできませんでした"],
   ["Failed to encode the video", "動画をエンコードできませんでした"],
   ["Failed to encode system audio", "システム音声をエンコードできませんでした"],
