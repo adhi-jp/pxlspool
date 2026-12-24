@@ -296,9 +296,10 @@ pxlspool-cli --help
     - A relative path is resolved against the folder where you ran the CLI.
     - **Linux** accepts UTF-8 paths such as `./demo.mp4` and `/home/me/Videos/demo.mp4`.
       FFmpeg writes directly to the file reserved by the app. Keep its name and location
-      unchanged until `stop` finishes. If startup or finalization fails, check the output
-      before retrying. Even an empty reservation is kept to protect any replacement
-      file. Choose another filename for the retry.
+      unchanged until `stop` finishes. If startup fails and the file is still empty, the app
+      removes it, and you can use the name again. On some file systems, such as a Windows
+      drive under WSL, the empty file stays. If `error` names a file, check it and choose
+      another filename for the retry.
     - **Windows** requires a Windows path. A path with no drive letter and no UNC
       prefix that starts with `/` or `\` (such as `/home/u/x.mp4`) is a usage error
       (exit code 2). From WSL, convert absolute paths with `wslpath -w`,
@@ -660,10 +661,11 @@ or microphone recording.
 Keep the target window visible, unobscured and at its original size.
 X11 window capture depends on the display server and compositor. Covering,
 minimizing, resizing or closing the window can affect the image or end
-capture. A region must fit within one monitor. To see the desktop through
-the selection overlay, enable compositing in your X11 session. H.264 and HEVC pad odd
-window dimensions to the next even size. Check `status` or `stop` for
-errors before using the output.
+capture. Moving any part of the window past the edge of the screen or making
+the window smaller ends the recording with an error. A region must fit within
+one monitor. To see the desktop through the selection overlay, enable
+compositing in your X11 session. H.264 and HEVC pad odd window dimensions to
+the next even size. Check `status` or `stop` for errors before using the output.
 
 Stop recording before closing the target. pxlspool watches for the window's
 destruction and reports an error if it disappears during capture. If another
@@ -682,7 +684,7 @@ the frames. If the file is readable afterwards, the error ends with
 `Video saved: <path>`. The same applies when FFmpeg itself fails.
 
 Closing the GUI waits for FFmpeg to finish. A failed recording can also leave
-a partial or empty file. With FFmpeg 7.1 or later, an MP4 that FFmpeg could not
+a partial file. With FFmpeg 7.1 or later, an MP4 that FFmpeg could not
 finish, for example because the app crashed or was killed, normally stays playable
 except for about the last second. Some players show only its first second.
 `ffmpeg -i <file> -c copy <new file>.mp4` turns it into a regular MP4.

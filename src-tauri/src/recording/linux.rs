@@ -1,5 +1,7 @@
+use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -23,6 +25,7 @@ const STALL: Duration = Duration::from_secs(30);
 // threshold in ffmpeg_command(), where FFmpeg starts to invent timestamps.
 const JUMP: Duration = Duration::from_secs(30);
 const CLOCK_JUMPED: &str = "The system or the app was suspended, or the clock was changed";
+const WINDOW_MOVED: &str = "The window was moved off the screen or made smaller";
 const ERROR_LIMIT: usize = 4096;
 
 pub(super) struct ActiveCapture {
@@ -113,7 +116,7 @@ pub(super) fn launch(
             low_space: Arc::clone(&low_space),
         },
     )
-        .map_err(|error| recording_error(&output, error))?;
+        .map_err(|error| start_error(&output, error))?;
     if let Some(log) = &mut input_log {
         log.activate(&output.path);
     }
@@ -133,8 +136,41 @@ pub(super) fn launch(
     })
 }
 
-// Even an empty failed reservation stays in place. Identify partial files
-// after startup too, but never suggest a replacement is the recording.
+fn start_error(output: &OutputClaim, error: String) -> String {
+    if matches!(output_ready(output), Ok(false)) {
+        if let Err(error) = remove_empty(output) {
+            log_error!("Could not remove the empty output file: {error}");
+        }
+    }
+    recording_error(output, error)
+}
+
+// Release only our own still-empty reservation, so a retry can use the name again. Another program
+// can put its own file there at any time, so check the file under a name that nobody else uses.
+fn remove_empty(output: &OutputClaim) -> io::Result<()> {
+    let private = OutputClaim {
+        path: output.path.with_file_name(format!(".pxlspool-{}.tmp", std::process::id())),
+        file: output.file.try_clone()?,
+    };
+    rename_to_free_name(&output.path, &private.path)?;
+    if matches!(output_ready(&private), Ok(false)) {
+        return fs::remove_file(&private.path);
+    }
+    rename_to_free_name(&private.path, &output.path)
+        .map_err(|error| io::Error::other(format!("{error}. Another file is now {}", private.path.display())))
+}
+
+fn rename_to_free_name(from: &Path, to: &Path) -> io::Result<()> {
+    let [from, to] = [from, to].map(|path| CString::new(path.as_os_str().as_bytes()));
+    let (from, to, here) = (from?, to?, libc::AT_FDCWD);
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    match unsafe { libc::renameat2(here, from.as_ptr(), here, to.as_ptr(), libc::RENAME_NOREPLACE) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+// Identify partial files after startup too, but never suggest a replacement is the recording.
 fn recording_error(output: &OutputClaim, error: impl Into<Failure>) -> String {
     let Failure { detail, saved } = error.into();
     let path = output.path.display();
@@ -331,6 +367,7 @@ fn start(
     let (started, ready) = mpsc::channel();
     let (stop, stopping) = mpsc::channel();
     let claim = Arc::clone(output);
+    let window = command.get_args().any(|arg| arg == "-window_id");
     let worker = thread::Builder::new()
         .name("pxlspool-ffmpeg".into())
         .spawn(move || {
@@ -372,7 +409,13 @@ fn start(
                 } else {
                     has_moov(&claim.file).unwrap_or(false)
                 };
-                let detail = if external { detail } else { ffmpeg_error(&detail, with_audio) };
+                let detail = if external {
+                    detail
+                } else if window && progress.lost_area() {
+                    WINDOW_MOVED.into()
+                } else {
+                    ffmpeg_error(&detail, with_audio)
+                };
                 return Err(Failure { detail, saved });
             }
             Ok(())
@@ -716,6 +759,13 @@ impl Progress {
             }
             self.pending.clear();
         }
+    }
+
+    // X11 refuses an image (BadMatch) unless the whole area lies in the window and on the screen.
+    fn lost_area(&self) -> bool {
+        String::from_utf8_lossy(&self.errors)
+            .lines()
+            .any(|line| line.contains("Cannot get the image data") && line.contains(" error_code:8 "))
     }
 
     fn failure(&mut self, reason: &str) -> String {
@@ -1333,6 +1383,80 @@ mod tests {
                 fixture.0.path.display()
             )
         );
+    }
+
+    #[test]
+    fn a_window_off_the_screen_is_named_without_the_x11_error() {
+        const REPLY: &str = "Cannot get the image data event_error: response_type:0 error_code:";
+        for (option, code, named) in [("-window_id", 8, true), ("-window_id", 9, false), ("-grab_x", 8, false)] {
+            let fixture = Fixture::new();
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", &format!(
+                r"printf video; printf 'frame=1\n' >&2; sleep 0.2
+                printf '[x11grab @ 0x5f] {REPLY}{code} sequence:355 resource_id:1 minor_code:4 major_code:130.\n' >&2
+                exit 243"
+            ), option]);
+            let capture = start(command, &fixture.0, (320, 240), None, Codec::Lossless, false, Timing {
+                start_deadline: None, timeout: Duration::from_millis(500), stall: STALL, jump: JUMP, clock: None,
+                low_space: Arc::default(),
+            }).unwrap();
+            let error = failure(&fixture, capture);
+            let saved = format!(" / Video saved: {}", fixture.0.path.display());
+            if named {
+                assert_eq!(error, format!("Recording failed: The window was moved off the screen or made smaller{saved}"));
+            } else {
+                assert!(error.contains(&format!("{REPLY}{code}")) && error.ends_with(&saved), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_start_releases_only_its_own_empty_file() {
+        let fail = |fixture: &Fixture, script: &str| {
+            start_error(&fixture.0, fixture.run(script).err().unwrap())
+        };
+        let fixture = Fixture::new();
+        let path = &fixture.0.path;
+        let error = fail(&fixture, "printf 'missing codec' >&2; exit 1");
+        assert!(error.starts_with("Recording failed: ") && error.ends_with("missing codec"), "{error}");
+        assert!(!path.exists());
+
+        let fixture = Fixture::new();
+        let path = &fixture.0.path;
+        let error = fail(&fixture, "printf partial; exit 1");
+        assert!(error.ends_with(&format!("Output reserved. Check the file and retry with another name: {}", path.display())), "{error}");
+        assert_eq!(fs::read(path).unwrap(), b"partial");
+
+        let fixture = Fixture::new();
+        let path = &fixture.0.path;
+        fs::rename(path, path.with_extension("original")).unwrap();
+        fs::write(path, b"").unwrap();
+        fail(&fixture, "exit 1");
+        assert!(path.exists(), "an empty file of someone else was deleted");
+    }
+
+    #[test]
+    fn a_file_put_in_place_of_the_empty_output_at_the_last_moment_is_kept() {
+        for content in ["", "video of someone else"] {
+            let fixture = Fixture::new();
+            let path = &fixture.0.path;
+            fs::remove_file(path).unwrap();
+            fs::write(path, content).unwrap();
+            let other = fs::metadata(path).unwrap().ino();
+            remove_empty(&fixture.0).unwrap();
+            assert_eq!(fs::metadata(path).unwrap().ino(), other);
+            assert_eq!(fs::read_to_string(path).unwrap(), content);
+            assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        }
+
+        // The file system refuses the first move, here because the private name is taken.
+        let fixture = Fixture::new();
+        let path = &fixture.0.path;
+        let private = path.with_file_name(format!(".pxlspool-{}.tmp", std::process::id()));
+        fs::write(&private, "taken").unwrap();
+        assert!(remove_empty(&fixture.0).is_err());
+        assert!(path.exists());
+        assert_eq!(fs::read_to_string(&private).unwrap(), "taken");
     }
 
     #[test]
