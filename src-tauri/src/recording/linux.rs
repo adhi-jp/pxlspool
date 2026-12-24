@@ -131,7 +131,7 @@ pub(super) fn launch(
         input_log,
         capture,
         started_at,
-        minimized_on_start: false,
+        minimized_on_start: Arc::default(),
         time_limit: None,
     })
 }

@@ -253,8 +253,8 @@ enum StartOrigin {
     },
 }
 
-// Whether the main window may be restored and brought to the front after recording stops.
-// Even for a recording that started minimized, a stop caused by the CLI leaves the window as it is.
+// Whether the end of a recording may bring the main window to the front. An end that the CLI causes
+// or notices leaves the window as it is.
 #[derive(Clone, Copy)]
 pub(crate) enum WindowRestore {
     Allowed,
@@ -262,8 +262,10 @@ pub(crate) enum WindowRestore {
 }
 
 impl WindowRestore {
-    fn should_restore(self, minimized_on_start: bool) -> bool {
-        matches!(self, Self::Allowed) && minimized_on_start
+    // A stop brings back only a window that the start minimized. A recording that ended by itself
+    // also brings back one that was minimized before, because nothing else would show the end.
+    fn should_restore(self, minimized_on_start: bool, ended_unseen: bool) -> bool {
+        matches!(self, Self::Allowed) && (minimized_on_start || ended_unseen)
     }
 }
 
@@ -1055,7 +1057,8 @@ struct ActiveSession {
     #[cfg(windows)]
     output_path: PathBuf,
     started_at: Instant,
-    minimized_on_start: bool,
+    // Set on the main thread once the start has minimized a window that was open.
+    minimized_on_start: Arc<AtomicBool>,
     // Held only while the session exists; released when stop_session consumes it.
     #[cfg(windows)]
     awake: Option<SystemAwake>,
@@ -1602,19 +1605,19 @@ fn start_recording_internal(
         }
         session.minimized_on_start = match origin {
             StartOrigin::Interactive => minimize_after_start(app, settings.minimize_on_start),
-            StartOrigin::Cli { .. } if app.get_webview_window(crate::MAIN_WINDOW_LABEL).is_none() => false,
+            StartOrigin::Cli { .. } if app.get_webview_window(crate::MAIN_WINDOW_LABEL).is_none() => Arc::default(),
             // Whether or not it was minimized, no stop restores it.
             #[cfg(windows)]
             StartOrigin::Cli { .. } => {
                 if settings.minimize_on_start {
                     crate::tray::minimize_quietly(app);
                 }
-                false
+                Arc::default()
             }
             #[cfg(target_os = "linux")]
             StartOrigin::Cli { .. } => {
                 minimize_after_start(app, settings.minimize_on_start);
-                false
+                Arc::default()
             }
         };
     }
@@ -1916,7 +1919,7 @@ where
                     wav: None,
                     output_path,
                     started_at: Instant::now(),
-                    minimized_on_start: false,
+                    minimized_on_start: Arc::default(),
                     awake: None,
                     time_limit: None,
                 };
@@ -1941,7 +1944,7 @@ where
         wav: None,
         output_path,
         started_at: Instant::now(),
-        minimized_on_start: false,
+        minimized_on_start: Arc::default(),
         awake: SystemAwake::acquire(),
         time_limit: None,
     });
@@ -2015,7 +2018,7 @@ where
         wav,
         output_path,
         started_at: Instant::now(),
-        minimized_on_start: false,
+        minimized_on_start: Arc::default(),
         awake: SystemAwake::acquire(),
         time_limit: None,
     });
@@ -2066,12 +2069,27 @@ fn stop_recording_internal(
         // Keep the result of the same stop so that a later stop does not lose the original error.
         return lifecycle.completed_result();
     };
-    let restore = window_restore.should_restore(session.minimized_on_start);
+    let minimized_on_start = session.minimized_on_start.clone();
+    // A CLI recording never moves the window.
+    let ended_by_itself = !lifecycle.from_cli && (session.capture.is_finished() || session.capture.ended_early());
     let result = stop_session(session);
     lifecycle.retain_completion(&result, cause);
-    // Restore inside the lock as well, so it does not run after the minimize of the next recording.
-    if restore {
-        crate::restore_main_window(app);
+    // Queue this inside the lock as well: behind the minimize of this recording, which decides
+    // whether there is anything to restore, and before the minimize of the next one.
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        let minimized = || {
+            handle
+                .get_webview_window(crate::MAIN_WINDOW_LABEL)
+                .is_some_and(|window| window.is_minimized().unwrap_or(false))
+        };
+        if window_restore
+            .should_restore(minimized_on_start.load(Ordering::Acquire), ended_by_itself && minimized())
+        {
+            crate::restore_main_window(&handle);
+        }
+    }) {
+        log_error!("Could not restore the main window: {error}");
     }
     result
 }
@@ -2837,19 +2855,28 @@ fn claim_explicit_output(
     }
 }
 
-fn minimize_after_start(app: &AppHandle, enabled: bool) -> bool {
+// The caller holds the recording lock, so this only queues the work and never waits for the main thread.
+fn minimize_after_start(app: &AppHandle, enabled: bool) -> Arc<AtomicBool> {
+    let minimized = Arc::new(AtomicBool::new(false));
     if !enabled {
-        return false;
+        return minimized;
     }
-    let Some(window) = app.get_webview_window("main") else {
-        log_error!("Could not find the main window to minimize after recording started");
-        return false;
-    };
-    if let Err(error) = window.minimize() {
+    let (handle, done) = (app.clone(), minimized.clone());
+    if let Err(error) = app.run_on_main_thread(move || {
+        let Some(window) = handle.get_webview_window(crate::MAIN_WINDOW_LABEL) else {
+            log_error!("Could not find the main window to minimize after recording started");
+            return;
+        };
+        // A window in the tray is minimized too.
+        let was_open = !window.is_minimized().unwrap_or(false);
+        match window.minimize() {
+            Ok(()) => done.store(was_open, Ordering::Release),
+            Err(error) => log_error!("Could not minimize the window after recording started: {error}"),
+        }
+    }) {
         log_error!("Could not minimize the window after recording started: {error}");
-        return false;
     }
-    true
+    minimized
 }
 
 #[cfg(windows)]
@@ -3369,7 +3396,7 @@ pub(crate) mod tests {
             wav: None,
             output_path: PathBuf::new(),
             started_at: Instant::now(),
-            minimized_on_start: false,
+            minimized_on_start: Arc::default(),
             awake: None,
             time_limit: None,
         });
@@ -3449,11 +3476,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn window_is_restored_only_when_minimized_and_allowed() {
-        assert!(WindowRestore::Allowed.should_restore(true));
-        assert!(!WindowRestore::Allowed.should_restore(false));
-        assert!(!WindowRestore::Skipped.should_restore(true));
-        assert!(!WindowRestore::Skipped.should_restore(false));
+    fn window_is_restored_after_its_own_minimize_or_an_unseen_end() {
+        for (minimized_on_start, ended_unseen) in [(true, false), (false, true), (true, true)] {
+            assert!(WindowRestore::Allowed.should_restore(minimized_on_start, ended_unseen));
+            assert!(!WindowRestore::Skipped.should_restore(minimized_on_start, ended_unseen));
+        }
+        assert!(!WindowRestore::Allowed.should_restore(false, false));
     }
 
     #[test]
@@ -4246,7 +4274,7 @@ pub(crate) mod tests {
             wav: None,
             output_path: output.to_owned(),
             started_at: Instant::now(),
-            minimized_on_start: false,
+            minimized_on_start: Arc::default(),
             awake: None,
             time_limit: None,
         }
@@ -4269,7 +4297,7 @@ pub(crate) mod tests {
             assert_eq!(wait_for_time_limit(receiver, Duration::from_secs(20), ended_early), Some(7));
             let (stop_cause, restore) = time_limit_stop(&session.capture);
             assert_eq!(stop_cause, cause);
-            assert_eq!(restore.should_restore(true), cause == StopCause::Manual);
+            assert_eq!(restore.should_restore(true, false), cause == StopCause::Manual);
             // Nothing was recorded before the gap, so no path is named.
             assert_eq!(stop_session(session), reported);
         }

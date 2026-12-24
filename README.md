@@ -60,7 +60,13 @@ capture native Wayland windows or desktops.
    - **3-second countdown on record button** (off by default) gives you time to
      switch to the app you want to record. Click Cancel, press Esc in pxlspool,
      or open Settings to cancel. The hotkey and CLI still start immediately.
-   - **Minimize when recording starts** / **Enable hotkey**
+   - **Minimize when recording starts** (on by default): the window comes back to the front when
+     you stop the recording with the button or the hotkey. A window that was already minimized or
+     in the tray before the start stays there.
+     If a recording that you started with the button or the hotkey ends by itself, for example
+     because the drive is almost full, a window that is minimized or in the tray always comes to
+     the front, also with this setting off.
+   - **Enable hotkey**
    - **Minimize to the system tray** (Windows only, off by default): a minimized window
      leaves the taskbar and waits behind a pxlspool icon in the notification area.
      Click the icon, or choose "Show pxlspool" from its right-click menu, to bring the
@@ -486,7 +492,8 @@ $r.saved_path
   window, and however the recording stops, the window is not restored or brought to the front.
   Even when a recording started with the record button in the app or the hotkey is ended by the CLI `stop`,
   `status`, or `start`, the window is neither restored nor brought to the front.
-  A recording both started and stopped with the record button in the app or the hotkey behaves as before.
+  A recording both started and stopped with the record button in the app or the hotkey brings back
+  the window that it minimized.
 - **Telling why a recording ended early**: if, before you run `stop` yourself, `status`
   returns `recording:false`, the recording has ended early (`--max-duration`
   elapsed, the target window was closed, or a person stopped it with the record button in the app or
