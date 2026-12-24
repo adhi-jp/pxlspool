@@ -91,6 +91,10 @@ On Linux, a clock change of 30 seconds or more also ends the recording. A smalle
 forward shows as a still picture. A smaller step back loses as much footage as the clock
 was set back.
 
+A recording also ends with an error shortly before its drive is full. The app keeps
+64 MB plus about 5 seconds of recording free, so that it can finish the file. While
+other programs fill the drive quickly, it keeps up to about 1 GB free.
+
 Audio is 48 kHz stereo, recorded as AAC in MP4 and as FLAC (lossless) in MKV.
 On Windows, lossless recording normally writes both tracks into the MKV as
 it records. It also keeps a temporary WAV for recovery. If the live audio
@@ -484,7 +488,7 @@ $r.saved_path
   `stop` return the same saved path and `stopped_by_time_limit` value.
   A CLI-only instance forgets them when it exits after 60 idle seconds, but the file
   remains at the `output` path that `start` returned.
-  A suspend of 30 seconds or more also ends a recording,
+  A suspend of 30 seconds or more and an almost full drive also end a recording,
   with an error. On Linux, losing the capture target is an error too, and so is a
   recording that gets no new video frames for about 30 seconds. Check `status.error`
   before using the file.

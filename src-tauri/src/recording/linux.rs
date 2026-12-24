@@ -4,6 +4,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,7 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rustix::process;
 
 use crate::input_log::{Clock, EndGuard, InputLog, Target};
-use super::{finish_recording, claim_output, ActiveSession, AppSettings, Codec, OutputClaim, StartTarget};
+use super::{finish_recording, claim_output, write_rate, ActiveSession, AppSettings, Codec, OutputClaim, StartTarget};
+use crate::disk;
 use crate::x11::{self, Source, TargetWatch};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -93,6 +95,7 @@ pub(super) fn launch(
         None
     };
     let output = Arc::new(claim_output(settings, output)?);
+    let low_space = Arc::new(AtomicBool::new(false));
     let started_at = Instant::now();
     let capture = start(
         command,
@@ -107,12 +110,20 @@ pub(super) fn launch(
             stall: STALL,
             jump: JUMP,
             clock: input_log.as_ref().map(|log| log.clock.clone()),
+            low_space: Arc::clone(&low_space),
         },
     )
         .map_err(|error| recording_error(&output, error))?;
     if let Some(log) = &mut input_log {
         log.activate(&output.path);
     }
+    let rate = write_rate(settings, Some((source.width, source.height)));
+    let claim = Arc::downgrade(&output);
+    disk::watch(
+        move || claim.upgrade().map(|claim| disk::available(&claim.file)),
+        move || rate,
+        move || low_space.store(true, Ordering::Release),
+    );
     Ok(ActiveSession {
         input_log,
         capture,
@@ -305,6 +316,7 @@ struct Timing {
     stall: Duration,
     jump: Duration,
     clock: Option<Clock>,
+    low_space: Arc<AtomicBool>,
 }
 
 fn start(
@@ -346,7 +358,7 @@ fn start(
                 drop(end);
                 let external = matches!(
                     detail.as_str(),
-                    x11::WINDOW_UNAVAILABLE | x11::MONITOR_UNAVAILABLE | CLOCK_JUMPED
+                    x11::WINDOW_UNAVAILABLE | x11::MONITOR_UNAVAILABLE | CLOCK_JUMPED | disk::ALMOST_FULL
                 );
                 if progress.active {
                     conclude(&mut child, &mut progress, timeout);
@@ -529,7 +541,7 @@ fn supervise(
 ) -> Result<(), String> {
     let stderr = child.stderr.as_ref().ok_or("Could not open ffmpeg stderr")?;
     rustix::io::ioctl_fionbio(stderr, true).map_err(|error| error.to_string())?;
-    let Timing { start_deadline, timeout, stall, jump, clock } = timing;
+    let Timing { start_deadline, timeout, stall, jump, clock, low_space } = timing;
     progress.clock = clock;
     let mut advance = Advance::new(0);
     let mut polled = SystemTime::now();
@@ -574,6 +586,8 @@ fn supervise(
             thread::sleep(POLL);
         } else if progress.active && jumped {
             return Err(CLOCK_JUMPED.into());
+        } else if progress.active && low_space.load(Ordering::Acquire) {
+            return Err(disk::ALMOST_FULL.into());
         } else if progress.active && advance.stalled(progress.frames, stall) {
             return Err(progress.failure("FFmpeg stopped adding video frames. The system clock may have been set back or the audio source may have stalled"));
         } else if !matches!(
@@ -1006,6 +1020,7 @@ mod tests {
         )]);
         let capture = start(command, &fixture.0, (320, 240), None, Codec::H264, false, Timing {
             start_deadline: None, timeout: Duration::from_secs(1), stall: STALL, jump: JUMP, clock: Some(clock.clone()),
+            low_space: Arc::default(),
         }).unwrap();
         assert_eq!(clock.failure.get().unwrap(), "FFmpeg did not report the X11 start time");
         assert!(clock.origin.get().is_none());
@@ -1041,7 +1056,7 @@ mod tests {
                 None,
                 codec,
                 true,
-                Timing { start_deadline: None, timeout: Duration::from_millis(500), stall, jump, clock: None },
+                Timing { start_deadline: None, timeout: Duration::from_millis(500), stall, jump, clock: None, low_space: Arc::default() },
             )
         }
     }
@@ -1069,7 +1084,7 @@ mod tests {
             None,
             Codec::H264,
             false,
-            Timing { start_deadline: Some(Instant::now()), timeout: Duration::from_secs(1), stall: STALL, jump: JUMP, clock: None },
+            Timing { start_deadline: Some(Instant::now()), timeout: Duration::from_secs(1), stall: STALL, jump: JUMP, clock: None, low_space: Arc::default() },
         );
         assert!(result
             .err()
@@ -1103,7 +1118,7 @@ mod tests {
             started,
             stopping,
             None,
-            Timing { start_deadline: Some(deadline), timeout: Duration::from_secs(1), stall: STALL, jump: JUMP, clock: None },
+            Timing { start_deadline: Some(deadline), timeout: Duration::from_secs(1), stall: STALL, jump: JUMP, clock: None, low_space: Arc::default() },
         );
         let _ = child.kill();
         child.wait().unwrap();
@@ -1297,6 +1312,27 @@ mod tests {
         drop(child.stdin.take());
         child.wait().unwrap();
         assert_eq!(group.unwrap(), pid);
+    }
+
+    #[test]
+    fn a_nearly_full_drive_ends_a_recording_but_refuses_no_start() {
+        let fixture = Fixture::new();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", r"
+            trap 'printf \\000\\000\\000\\010moov; exit 255' TERM
+            printf '\000\000\000\010ftyp'; printf 'frame=1\n' >&2
+            while :; do sleep 0.05 & wait; done"]);
+        let capture = start(command, &fixture.0, (320, 240), None, Codec::H264, true, Timing {
+            start_deadline: None, timeout: Duration::from_millis(500), stall: STALL, jump: JUMP, clock: None,
+            low_space: Arc::new(AtomicBool::new(true)),
+        }).unwrap();
+        assert_eq!(
+            failure(&fixture, capture),
+            format!(
+                "Recording failed: The drive for the recording is almost full / Video saved: {}",
+                fixture.0.path.display()
+            )
+        );
     }
 
     #[test]

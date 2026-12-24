@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use crate::audio::{
     AudioCapture, AudioErrorSink, AudioSink, AudioSinkResult, EndBoundary, FirstFrameSignal, PcmWavFile,
 };
+#[cfg(windows)]
+use crate::disk;
 use crate::input_log::{self, InputLog};
 use crate::ipc_protocol::CaptureTarget;
 #[cfg(windows)]
@@ -1634,6 +1636,7 @@ where
     let claim = claim_output(recording_settings, output)?;
     let first_frame = clock.as_ref().map(|c| c.origin.clone()).unwrap_or_default();
     let end_boundary = clock.as_ref().map(|c| c.end.clone()).unwrap_or_default();
+    let mut dimensions: Box<dyn Fn() -> Option<(u32, u32)> + Send> = Box::new(|| None);
     match recording_settings.codec {
         Codec::H264 | Codec::Hevc => {
             let output_path = claim.path.clone();
@@ -1664,15 +1667,16 @@ where
                 output_path,
                 mp4_id,
                 first_frame,
-                end_boundary,
+                end_boundary.clone(),
                 recording_settings.with_audio,
                 session_slot,
             )
         }
         Codec::Lossless => {
             let mut shared = LosslessShared::new(first_frame.clone());
-            shared.end = end_boundary;
+            shared.end = end_boundary.clone();
             shared.input_clock = clock;
+            dimensions = Box::new(shared.dimensions());
             // Keep lossless capture available on builds without MinUpdateInterval.
             let interval = match GraphicsCaptureApi::is_minimum_update_interval_supported() {
                 Ok(true) => capture_update_interval(recording_settings.fps),
@@ -1699,11 +1703,21 @@ where
             )
         }
     }?;
+    let session = session_slot.as_mut().expect("successful start installed a session");
     if let Some(mut log) = input_log {
-        let session = session_slot.as_mut().expect("successful start installed a session");
         log.activate(&session.output_path);
         session.input_log = Some(log);
     }
+    let folder = session.output_path.parent().unwrap_or(Path::new("")).to_owned();
+    let settings = recording_settings.clone();
+    let end = end_boundary.clone();
+    disk::watch(
+        move || end.get().is_none().then(|| disk::available(&folder)),
+        move || write_rate(&settings, dimensions()),
+        move || {
+            end_boundary.end(Instant::now(), Some(disk::ALMOST_FULL));
+        },
+    );
     Ok(())
 }
 
@@ -2234,6 +2248,11 @@ fn size_warning(
     Some(format!(
         "The recording is expected to exceed 4 GiB (about {gibibytes:.1} GiB at the limit of {max_duration_secs} seconds). Review --max-duration"
     ))
+}
+
+// The bytes per second to expect. Without an estimate, the drive itself shows the real rate.
+fn write_rate(settings: &AppSettings, dimensions: Option<(u32, u32)>) -> u64 {
+    estimated_size_bytes(settings, dimensions, 1).map_or(0, |bytes| bytes as u64)
 }
 
 // For the lossless format, no estimate is made when the dimensions cannot be got (and no warning is given).
@@ -4084,6 +4103,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_drive_reserve_uses_the_target_rates_of_the_size_estimate() {
+        let settings = AppSettings { codec: Codec::H264, with_audio: true, ..AppSettings::default() };
+        assert_eq!(write_rate(&settings, None), (15_000_000 + 192_000) / 8);
+        let lossless = AppSettings { codec: Codec::Lossless, with_audio: false, ..settings };
+        assert_eq!(write_rate(&lossless, Some((1920, 1080))), 57_231_360);
+        assert_eq!(write_rate(&lossless, None), 0);
+    }
+
+    #[test]
     fn size_warning_starts_one_byte_above_four_gibibytes() {
         assert_eq!(SIZE_WARNING_BYTES, 4 * 1024 * 1024 * 1024);
         assert!(!exceeds_size_warning(SIZE_WARNING_BYTES));
@@ -4224,14 +4252,19 @@ pub(crate) mod tests {
         fs::create_dir_all(&directory).unwrap();
         let output = directory.join("demo.mp4");
         fs::write(&output, b"MP4").unwrap();
-        let reason = "The system or the app was suspended";
-        let end = EndBoundary::default();
-        end.observe(Instant::now() - Duration::from_secs(40));
-        let session = stand_in_session(idle_handler(end), &output, true);
-        assert_eq!(
-            stop_session(session),
-            Err(format!("Recording failed: {reason} / Video saved: {}", output.display()))
-        );
+        for reason in ["The system or the app was suspended", "The drive for the recording is almost full"] {
+            let end = EndBoundary::default();
+            if reason == disk::ALMOST_FULL {
+                end.end(Instant::now(), Some(disk::ALMOST_FULL));
+            } else {
+                end.observe(Instant::now() - Duration::from_secs(40));
+            }
+            let session = stand_in_session(idle_handler(end), &output, true);
+            assert_eq!(
+                stop_session(session),
+                Err(format!("Recording failed: {reason} / Video saved: {}", output.display()))
+            );
+        }
         fs::remove_dir_all(directory).unwrap();
     }
 

@@ -8,6 +8,7 @@ macro_rules! log_error {
 
 #[cfg(windows)]
 mod audio;
+mod disk;
 mod hotkey;
 mod i18n;
 mod input_log;

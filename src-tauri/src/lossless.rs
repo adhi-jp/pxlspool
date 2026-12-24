@@ -505,6 +505,12 @@ impl LosslessShared {
         self.end.get().copied()
     }
 
+    // For a caller that must not keep the images of an ended recording in memory.
+    pub(crate) fn dimensions(&self) -> impl Fn() -> Option<(u32, u32)> + Send + 'static {
+        let inner = Arc::downgrade(&self.inner);
+        move || inner.upgrade().map(|inner| inner.mailbox.lock().unwrap_or_else(|e| e.into_inner()).dimensions)
+    }
+
     fn first_frame(&self) -> &FirstFrameSignal {
         &self.inner.first_frame
     }
