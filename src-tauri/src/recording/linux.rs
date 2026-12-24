@@ -48,6 +48,11 @@ impl ActiveCapture {
         self.worker.is_finished()
     }
 
+    // Only on Windows does the time limit worker look for an early end. Here supervise() does.
+    pub(super) fn ended_early(&self) -> bool {
+        false
+    }
+
     fn finish(self) -> Result<String, Failure> {
         drop(self.stop);
         self.worker

@@ -16,7 +16,6 @@ use windows_capture::frame::{Frame, Readback};
 use windows_capture::graphics_capture_api::InternalCaptureControl;
 
 const FFMPEG_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-const WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_STOP_CATCH_UP_FRAMES: u32 = 300;
 // If the writer lag at stop, or the lead of an image over its own time, reaches this,
 // the recording is still completed and the user is told.
@@ -25,6 +24,22 @@ const STDERR_LIMIT: usize = 500;
 // Pin a normal FLAC block size. Inferring it from a recording shorter than
 // 16 samples can fail encoder initialization and lose the video as well.
 const FLAC_OPTIONS: [&str; 4] = ["-c:a", "flac", "-frame_size:a", "4608"];
+
+// How long a stop may take. Tests shorten the limits and slow FFmpeg down.
+#[derive(Clone, Copy)]
+struct Pace {
+    // The writer adds missing frames until then. FFmpeg may need FFMPEG_WAIT_TIMEOUT more.
+    catch_up: Duration,
+    // Must also cover a write that is blocked when the stop arrives.
+    join: Duration,
+    input_options: &'static [&'static str],
+}
+
+const PACE: Pace = Pace {
+    catch_up: Duration::from_secs(10),
+    join: Duration::from_secs(40),
+    input_options: &[],
+};
 
 // Both the FFmpeg process and the video writer signal their handles at
 // exit. Wake then, keeping the old short poll if a handle is unavailable.
@@ -36,7 +51,7 @@ fn wait_for_exit(handle: Option<BorrowedHandle<'_>>, deadline: Instant) {
     if let Some(handle) = handle {
         let ms = left.as_nanos().div_ceil(1_000_000) as u32;
         // SAFETY: the borrowed thread or process handle stays open for
-        // this wait. Both deadlines are at most 15 seconds away.
+        // this wait. Both deadlines are at most 40 seconds away.
         let result = unsafe { WaitForSingleObject(handle.as_raw_handle(), ms) };
         if result != WAIT_FAILED {
             return;
@@ -48,6 +63,8 @@ fn wait_for_exit(handle: Option<BorrowedHandle<'_>>, deadline: Instant) {
 #[derive(Clone)]
 pub struct LosslessShared {
     pub(crate) input_clock: Option<crate::input_log::Clock>,
+    pub(crate) end: EndBoundary,
+    pace: Pace,
     inner: Arc<LosslessSharedInner>,
 }
 
@@ -67,7 +84,6 @@ struct LosslessSharedInner {
     audio_error: Mutex<Option<String>>,
     // A writer problem that does not stop the recording. Unlike pipeline_error, the video is saved.
     writer_note: Mutex<Option<String>>,
-    end: EndBoundary,
 }
 
 #[derive(Default)]
@@ -399,6 +415,8 @@ impl LosslessShared {
     pub fn new(first_frame: FirstFrameSignal) -> Self {
         Self {
             input_clock: None,
+            end: EndBoundary::default(),
+            pace: PACE,
             inner: Arc::new(LosslessSharedInner {
                 first_frame,
                 writer_ready: OnceLock::new(),
@@ -409,7 +427,6 @@ impl LosslessShared {
                 pipeline_error: Mutex::new(None),
                 audio_error: Mutex::new(None),
                 writer_note: Mutex::new(None),
-                end: EndBoundary::default(),
             }),
         }
     }
@@ -481,18 +498,11 @@ impl LosslessShared {
     }
 
     fn signal_downstream_stop(&self) {
-        let at = *self.inner.end.get_or_init(Instant::now);
-        if let Some(clock) = &self.input_clock {
-            let _ = clock.end.set(at);
-        }
+        self.end.end(Instant::now(), None);
     }
 
     fn writer_stop_instant(&self) -> Option<Instant> {
-        self.inner.end.get().copied()
-    }
-
-    pub fn end_boundary(&self) -> EndBoundary {
-        self.inner.end.clone()
+        self.end.get().copied()
     }
 
     fn first_frame(&self) -> &FirstFrameSignal {
@@ -532,6 +542,10 @@ fn capture_slot(timestamp: i64, first_capture_ts: i64, fps: u32) -> u128 {
 }
 
 impl LosslessHandler {
+    fn ended(&self, callback_at: Instant) -> bool {
+        self.shared.end.observe(callback_at).is_some()
+    }
+
     fn stop_for_geometry_change(&self, width: u32, height: u32) -> bool {
         if self.geometry.is_some_and(|geometry| geometry != (width, height)) {
             // The ffmpeg rawvideo pipe is fixed to the dimensions of the first frame.
@@ -567,10 +581,11 @@ impl GraphicsCaptureApiHandler for LosslessHandler {
         frame: &mut Frame,
         capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
-        let first_frame_at = self.geometry.is_none().then(Instant::now);
+        let callback_at = Instant::now();
+        let first_frame_at = self.geometry.is_none().then_some(callback_at);
         let shared = self.shared.clone();
         let _publishing = shared.publishing();
-        if self.shared.writer_stop_instant().is_some() {
+        if self.ended(callback_at) {
             capture_control.stop();
             return Ok(());
         }
@@ -725,6 +740,10 @@ impl LosslessTail {
         self.shared.signal_downstream_stop();
     }
 
+    pub fn end_boundary(&self) -> &EndBoundary {
+        &self.shared.end
+    }
+
     // Whether FFmpeg has taken an image, or None while that is still open.
     pub fn encoder_works(&self) -> Option<bool> {
         if self.shared.inner.pipeline_error.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
@@ -752,7 +771,7 @@ impl LosslessTail {
         if let Some(sender) = self.audio_pipe.as_ref().and_then(|pipe| pipe.sender.upgrade()) {
             sender.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
-        let deadline = Instant::now() + WRITER_JOIN_TIMEOUT;
+        let deadline = Instant::now() + self.shared.pace.join;
         while !self.writer_finished.load(Ordering::Acquire) && Instant::now() < deadline {
             wait_for_exit(Some(writer.as_handle()), deadline);
         }
@@ -1035,7 +1054,8 @@ fn run_writer(
         return;
     }
 
-    let mut child = match spawn_video_encoder(width, height, &video_path, audio_reader, fps) {
+    let input_options = shared.pace.input_options;
+    let mut child = match spawn_video_encoder(width, height, &video_path, audio_reader, fps, input_options) {
         Ok(child) => child,
         Err(error) => {
             report_writer_error(&shared, &halt_handle, error);
@@ -1062,6 +1082,7 @@ fn run_writer(
     let mut frame_index = 0_u64;
     let mut stop_at = shared.writer_stop_instant();
     let mut stop_catch_up_frames = 0_u32;
+    let mut catch_up_until = None;
     // How far the next frame to write was behind the stop time when the stop was first seen.
     // Lag that was made up along the way, such as the lag from waiting for ffmpeg to start, is not included.
     let mut backlog_at_stop = None;
@@ -1083,13 +1104,16 @@ fn run_writer(
             if let Some(remaining) = read_at.checked_duration_since(Instant::now()) {
                 thread::sleep(remaining);
             }
-            stop_at = shared.writer_stop_instant();
+            stop_at = shared.end.observe(Instant::now()).copied();
         }
         if let Some(stop_at) = stop_at {
             if deadline > stop_at {
                 break;
             }
-            if stop_catch_up_frames >= MAX_STOP_CATCH_UP_FRAMES {
+            // A slow encoder must leave time to close the file before the stop gives up on it.
+            let now = Instant::now();
+            let catch_up_until = *catch_up_until.get_or_insert(now + shared.pace.catch_up);
+            if stop_catch_up_frames >= MAX_STOP_CATCH_UP_FRAMES || now >= catch_up_until {
                 uncovered_tail = Some(stop_at.saturating_duration_since(deadline));
                 break;
             }
@@ -1243,14 +1267,14 @@ fn spawn_video_encoder(
     output: &Path,
     audio_reader: Option<PipeReader>,
     fps: u32,
+    input_options: &[&str],
 ) -> Result<FfmpegChild, String> {
     let ffmpeg = ffmpeg_path()?;
     let mut command = Command::new(ffmpeg);
     command
+        .args(["-hide_banner", "-loglevel", "error"])
+        .args(input_options)
         .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -1704,7 +1728,7 @@ pub(crate) mod tests {
         assert_eq!(frame, [2]);
     }
 
-    fn publish_test_frame(shared: &LosslessShared, started_at: Instant) -> Vec<u8> {
+    pub(crate) fn publish_test_frame(shared: &LosslessShared, started_at: Instant) -> Vec<u8> {
         let colors = [
             [0_u8, 0, 255, 255],
             [0, 255, 0, 255],
@@ -1924,7 +1948,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let (reader, mut audio) = io::pipe().unwrap();
         let output = directory.0.join("live.mkv");
-        let mut child = spawn_video_encoder(256, 256, &output, Some(reader), 60).unwrap();
+        let mut child = spawn_video_encoder(256, 256, &output, Some(reader), 60, &[]).unwrap();
         let mut video = child.take_stdin().unwrap();
         let (sender, accepted) = mpsc::channel();
         let writer = thread::spawn(move || {
@@ -2176,7 +2200,7 @@ pub(crate) mod tests {
         let first = publish_test_frame(&shared, stop_at - Duration::from_millis(50));
         shared.mailbox().publish(2, (16, 16), &mut vec![255; 16 * 16 * 4]);
         shared.mailbox().publish(4, (16, 16), &mut vec![0; 16 * 16 * 4]);
-        shared.end_boundary().set(stop_at).unwrap();
+        shared.end.end(stop_at, None);
         handler(shared.clone()).on_closed().unwrap();
         let mut tail = LosslessTail::start(
             shared, Arc::new(AtomicBool::new(false)), directory.output(), false, 60,
@@ -2333,7 +2357,7 @@ pub(crate) mod tests {
     #[test]
     fn natural_stop_preserves_the_first_boundary_and_reaches_audio() {
         let shared = LosslessShared::new(Arc::new(OnceLock::new()));
-        let audio_stop = shared.end_boundary();
+        let audio_stop = shared.end.clone();
         assert!(audio_stop.get().is_none());
         assert!(shared.writer_stop_instant().is_none());
 
@@ -2457,6 +2481,65 @@ pub(crate) mod tests {
             }
             assert_eq!(tail.encoder_works(), Some(works));
         }
+    }
+
+    #[test]
+    fn a_slow_encoder_at_stop_costs_only_the_tail() {
+        let directory = TestDirectory::new();
+        let mut shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        // FFmpeg takes 30 images per second and has 180 to go at stop: too many for either limit.
+        shared.pace = Pace {
+            catch_up: Duration::from_secs(1),
+            join: Duration::from_secs(4),
+            input_options: &["-re"],
+        };
+        let started_at = Instant::now() - Duration::from_secs(6);
+        // Larger than the pipe, so that a write waits for FFmpeg.
+        shared.mailbox().publish(0, (256, 256), &mut vec![37; 256 * 256 * 4]);
+        shared.inner.frame_received.store(true, Ordering::Release);
+        shared.first_published(started_at);
+        let mut tail = LosslessTail::start(
+            shared, Arc::new(AtomicBool::new(false)), directory.output(), false, 30,
+        ).unwrap();
+        while tail.encoder_works().is_none() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        tail.stop_writer();
+        assert_eq!(tail.take_error(), None);
+        let note = tail.take_writer_note().expect("the lag was not reported");
+        assert!(note.starts_with("Lossless encoding could not keep up with the recording ("), "{note}");
+        assert!(note.contains(" seconds were not saved)"), "{note}");
+        assert!(tail.finalize_output().is_ok());
+        let (_, timestamps) = decode_rgb_and_timestamps(&tail.paths.final_path);
+        assert!((20..150).contains(&timestamps.len()), "{} frames", timestamps.len());
+    }
+
+    #[test]
+    fn a_writer_or_callback_that_wakes_first_ends_the_video_before_the_gap() {
+        let asleep = Instant::now() - Duration::from_secs(40);
+        let directory = TestDirectory::new();
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let rgb = publish_test_frame(&shared, asleep - Duration::from_secs(1));
+        shared.end.observe(asleep);
+        let mut tail = LosslessTail::start(
+            shared.clone(), Arc::new(AtomicBool::new(false)), directory.output(), false, 30,
+        ).unwrap();
+        let finished = wait_for_writer(&tail);
+        assert_eq!(shared.writer_stop_instant(), Some(asleep));
+        tail.stop_writer();
+        assert!(finished, "the writer filled the gap");
+        assert_eq!((tail.take_error(), tail.take_writer_note()), (None, None));
+        let (pixels, timestamps) = decode_rgb_and_timestamps(&tail.paths.video_path);
+        assert_eq!(timestamps.len(), 31);
+        assert_eq!(pixels, rgb.repeat(31));
+
+        // Before the first image, only the stop may release the writer.
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        shared.end.observe(asleep);
+        assert!(handler(shared.clone()).ended(Instant::now()));
+        assert_eq!(shared.writer_stop_instant(), Some(asleep));
+        assert!(shared.inner.writer_ready.get().is_none());
+        assert!(!handler(LosslessShared::new(Arc::new(OnceLock::new()))).ended(Instant::now()));
     }
 
     #[test]

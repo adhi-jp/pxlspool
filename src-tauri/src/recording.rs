@@ -587,7 +587,7 @@ impl KeepAlive {
 
     // Call first in the stop, before waiting on anything. If the target closed earlier, keep that time.
     fn begin_stop(&self) {
-        let _ = self.end_boundary.set(Instant::now());
+        self.end_boundary.end(Instant::now(), None);
         let _ = self.stop.send(());
     }
 
@@ -673,7 +673,7 @@ struct RecordingHandler {
 #[cfg(windows)]
 impl RecordingHandler {
     fn record_pipeline_error(&mut self, reason: String) {
-        self.end_boundary.get_or_init(Instant::now);
+        self.end_boundary.end(Instant::now(), None);
         if self.pipeline_error.is_none() {
             self.pipeline_error = Some(reason);
         }
@@ -693,6 +693,12 @@ impl RecordingHandler {
         }
         let timeline = self.timeline.filter(|timeline| timeline.last_submitted.is_some())?;
         self.send_buffer.any_consumed(timeline.pending.is_none()).then_some(true)
+    }
+
+    fn ended(&self, callback_at: Instant) -> bool {
+        self.end_boundary.observe(callback_at).is_some()
+            || self.encoder_failed
+            || matches!(&self.encoder, EncoderSlot::Done)
     }
 
     fn repeat_state(&self) -> RepeatState {
@@ -723,13 +729,15 @@ impl RecordingHandler {
 
     // If the encoder ends while the screen is still, detect the failure without awaiting the next real frame.
     fn send_keep_alive(&mut self) {
+        // Read the wall clock before checking for a concurrent stop.
+        let now = Instant::now();
+        if self.encoder_failed || self.end_boundary.observe(now).is_some() {
+            return;
+        }
         let repeat = self.repeat_state();
         let EncoderSlot::Active(encoder) = &mut self.encoder else {
             return;
         };
-        if self.encoder_failed || self.end_boundary.get().is_some() {
-            return;
-        }
         if let Err(error) = encoder.check_transcode() {
             self.encoder_failed = true;
             self.record_pipeline_error(format!("Failed to encode the video: {error}"));
@@ -739,8 +747,6 @@ impl RecordingHandler {
         if !self.send_buffer.has_spare() {
             return;
         }
-        // Read the wall clock before checking for a concurrent stop.
-        let now = Instant::now();
         let Some(slot) = repeat.keep_alive_slot(self.end_boundary.get().copied(), now, || {
             encoder.take_video_progress()
         }) else {
@@ -754,7 +760,7 @@ impl RecordingHandler {
 
     // Flush before taking the encoder out, including when the handler is dropped without a stop.
     fn send_final_frame(&mut self) {
-        let end = *self.end_boundary.get_or_init(Instant::now);
+        let end = self.end_boundary.end(Instant::now(), None);
         for slot in self.repeat_state().final_slots(end).into_iter().flatten() {
             if let Err(error) = self.submit_buffer(slot) {
                 self.encoder_failed = true;
@@ -910,7 +916,7 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
         capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
         let callback_at = Instant::now();
-        if self.end_boundary.get().is_some() || self.encoder_failed || matches!(&self.encoder, EncoderSlot::Done) {
+        if self.ended(callback_at) {
             capture_control.stop();
             return Ok(());
         }
@@ -927,7 +933,7 @@ impl GraphicsCaptureApiHandler for RecordingHandler {
 
     fn on_closed(&mut self) -> Result<(), Self::Error> {
         // The video runs up to the time of the close. The time of a later stop does not overwrite it.
-        let _ = self.end_boundary.set(Instant::now());
+        self.end_boundary.end(Instant::now(), None);
         Ok(())
     }
 }
@@ -970,6 +976,20 @@ impl ActiveCapture {
         }
     }
 
+    fn end_boundary(&self) -> &EndBoundary {
+        match self {
+            Self::Lossy { keep_alive, .. } => &keep_alive.end_boundary,
+            Self::Lossless { tail, .. } => tail.end_boundary(),
+        }
+    }
+
+    // Whether the recording ended before anyone asked it to. Looks at the clock first.
+    fn ended_early(&self) -> bool {
+        let end = self.end_boundary();
+        end.observe(Instant::now());
+        end.reason().is_some()
+    }
+
     // Whether the encoder has taken an image, or None while that is still open.
     fn encoder_works(&self) -> Option<bool> {
         match self {
@@ -998,7 +1018,7 @@ struct ActiveSession {
     // Held only while the session exists; released when stop_session consumes it.
     #[cfg(windows)]
     awake: Option<SystemAwake>,
-    // Dropping the sender wakes the CLI timer on early stop.
+    // Dropping the sender ends the time limit worker on early stop.
     time_limit: Option<mpsc::Sender<(u64, Instant)>>,
 }
 
@@ -1398,6 +1418,17 @@ fn start_recording_internal(
             .inspect_err(|_| show_failure())?;
     }
     lifecycle.reset_for_start(&state)?;
+    // A CLI start brings its own worker, which also has a time limit.
+    #[cfg(windows)]
+    let watch = match origin {
+        StartOrigin::Interactive => Some(
+            prepare_time_limit(app, u64::MAX).inspect_err(|error| {
+                lifecycle.record_start_error(error.clone());
+                show_failure();
+            })?,
+        ),
+        StartOrigin::Cli { .. } => None,
+    };
     #[cfg(target_os = "linux")]
     let result = {
         let limit = match origin {
@@ -1501,6 +1532,11 @@ fn start_recording_internal(
     }
     lifecycle.session_serial += 1;
     if let Some(session) = lifecycle.session.as_mut() {
+        #[cfg(windows)]
+        if let Some(watch) = watch {
+            let _ = watch.send((lifecycle.session_serial, session.started_at));
+            session.time_limit = Some(watch);
+        }
         session.minimized_on_start = match origin {
             StartOrigin::Interactive => minimize_after_start(app, settings.minimize_on_start),
             StartOrigin::Cli { .. } if app.get_webview_window(crate::MAIN_WINDOW_LABEL).is_none() => false,
@@ -1597,11 +1633,11 @@ where
     let clock = input_log.as_ref().map(|log| log.clock.clone());
     let claim = claim_output(recording_settings, output)?;
     let first_frame = clock.as_ref().map(|c| c.origin.clone()).unwrap_or_default();
+    let end_boundary = clock.as_ref().map(|c| c.end.clone()).unwrap_or_default();
     match recording_settings.codec {
         Codec::H264 | Codec::Hevc => {
             let output_path = claim.path.clone();
             let mp4_id = FileIdentity::read(&claim.file);
-            let end_boundary = clock.as_ref().map(|c| c.end.clone()).unwrap_or_default();
             let settings = CaptureSettings::new(
                 item,
                 cursor_capture,
@@ -1635,6 +1671,7 @@ where
         }
         Codec::Lossless => {
             let mut shared = LosslessShared::new(first_frame.clone());
+            shared.end = end_boundary;
             shared.input_clock = clock;
             // Keep lossless capture available on builds without MinUpdateInterval.
             let interval = match GraphicsCaptureApi::is_minimum_update_interval_supported() {
@@ -1871,7 +1908,7 @@ where
             }
         };
         let sink = tail.audio_sink(sink);
-        match AudioCapture::start(sink, error_sink, first_frame, shared.end_boundary()) {
+        match AudioCapture::start(sink, error_sink, first_frame, shared.end.clone()) {
             Ok(audio) => (Some(audio), Some(wav)),
             Err(error) => {
                 cleanup_failed_lossless_start(control, Some(wav), &mut tail);
@@ -2072,18 +2109,27 @@ pub(crate) fn start_for_cli(
     Ok((output, targets, warning))
 }
 
+// On Windows this worker also looks at the clock of the recording, whatever the other
+// threads wait for. Timed waits are inexact there, so this leaves room below 100 ms.
+#[cfg(windows)]
+const TIME_LIMIT_POLL: Duration = Duration::from_millis(50);
+// Even u64::MAX seconds must fit the platform's timed wait.
+#[cfg(target_os = "linux")]
+const TIME_LIMIT_POLL: Duration = Duration::from_secs(3600);
+
+// Returns the serial of a recording to stop: its limit is over, or it `ended_early`.
 fn wait_for_time_limit(
     receiver: mpsc::Receiver<(u64, Instant)>,
     limit: Duration,
+    mut ended_early: impl FnMut(u64) -> bool,
 ) -> Option<u64> {
     let (serial, started_at) = receiver.recv().ok()?;
     loop {
         let remaining = limit.saturating_sub(started_at.elapsed());
-        if remaining.is_zero() {
+        if ended_early(serial) || remaining.is_zero() {
             return Some(serial);
         }
-        // Even u64::MAX seconds must fit the platform's timed wait.
-        match receiver.recv_timeout(remaining.min(Duration::from_secs(3600))) {
+        match receiver.recv_timeout(remaining.min(TIME_LIMIT_POLL)) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) | Ok(_) => return None,
         }
@@ -2099,22 +2145,23 @@ fn prepare_time_limit(
     std::thread::Builder::new()
         .name("pxlspool-time-limit".to_string())
         .spawn(move || {
-            let Some(serial) = wait_for_time_limit(receiver, Duration::from_secs(max_duration_secs)) else {
+            let state = app.state::<RecordingState>();
+            let ended_early = |serial| {
+                let lifecycle = state.lifecycle();
+                lifecycle.time_limit_applies(serial)
+                    && lifecycle.session.as_ref().is_some_and(|session| session.capture.ended_early())
+            };
+            let limit = Duration::from_secs(max_duration_secs);
+            let Some(serial) = wait_for_time_limit(receiver, limit, ended_early) else {
                 return;
             };
-            let state = app.state::<RecordingState>();
             let mut lifecycle = state.lifecycle();
             if !lifecycle.time_limit_applies(serial) {
                 return;
             }
-            let capture_finished = lifecycle
-                .session
-                .as_ref()
-                .is_some_and(|session| session.capture.is_finished());
-            let cause = time_limit_stop_cause(capture_finished);
-            if let Err(error) =
-                stop_recording_internal(&mut lifecycle, &app, cause, WindowRestore::Skipped)
-            {
+            let Some(session) = &lifecycle.session else { return };
+            let (cause, restore) = time_limit_stop(&session.capture);
+            if let Err(error) = stop_recording_internal(&mut lifecycle, &app, cause, restore) {
                 log_error!("Failed to stop at the recording time limit: {error}");
             }
         })
@@ -2145,6 +2192,16 @@ fn time_limit_stop_cause(capture_finished: bool) -> StopCause {
         StopCause::Manual
     } else {
         StopCause::TimeLimit
+    }
+}
+
+// A gap can also end a recording before a limit that expired inside it. The window then
+// comes back as it does when the GUI notices the end.
+fn time_limit_stop(capture: &ActiveCapture) -> (StopCause, WindowRestore) {
+    if capture.ended_early() {
+        (StopCause::Manual, WindowRestore::Allowed)
+    } else {
+        (time_limit_stop_cause(capture.is_finished()), WindowRestore::Skipped)
     }
 }
 
@@ -2756,6 +2813,7 @@ fn stop_lossy_session(
             .err()
             .map(|error| format!("Failed to stop the capture: {error}"))
     };
+    let early_end = keep_alive.end_boundary.reason().map(str::to_string);
     // Wait for the keep-alive thread after the real frames have stopped; from then on neither sends.
     let keep_alive_error = keep_alive.join();
     let audio_stop_error = audio.and_then(|audio| {
@@ -2769,7 +2827,7 @@ fn stop_lossy_session(
     lossy_output_result(
         &output_path,
         outcome,
-        [stop_error, keep_alive_error],
+        [early_end, stop_error, keep_alive_error],
         audio_stop_error,
     )
 }
@@ -2787,7 +2845,7 @@ fn new_finish_error(pipeline_error: Option<&str>, cause: &str) -> Option<String>
 fn lossy_output_result(
     output_path: &Path,
     outcome: HandlerOutcome,
-    worker_errors: [Option<String>; 2],
+    worker_errors: impl IntoIterator<Item = Option<String>>,
     audio_stop_error: Option<String>,
 ) -> Result<String, String> {
     let errors: Vec<_> = outcome
@@ -2906,6 +2964,8 @@ fn stop_lossless_session(
     });
     tail.stop_writer();
 
+    // An early end is no failure of the pipeline, which would keep the video from its output path.
+    let early_end = tail.end_boundary().reason().map(str::to_string);
     let never_received = tail.never_received();
     let mut pipeline_errors = Vec::new();
     if let Some(error) = tail.take_error() {
@@ -2928,18 +2988,19 @@ fn stop_lossless_session(
 
     if never_received {
         tail.cleanup_failed_start(wav_created);
-        return Err(if pipeline_errors.is_empty() {
+        let errors: Vec<_> = early_end.into_iter().chain(pipeline_errors).collect();
+        return Err(if errors.is_empty() {
             "Failed to record: Could not receive any frames".to_string()
         } else {
-            format!("Recording failed: {}", pipeline_errors.join(" / "))
+            format!("Recording failed: {}", errors.join(" / "))
         });
     }
     if !pipeline_errors.is_empty() {
-        pipeline_errors.extend(audio_errors);
+        let errors: Vec<_> = early_end.into_iter().chain(pipeline_errors).chain(audio_errors).collect();
         // The first frame can fail before FFmpeg creates the video.
         return Err(format!(
             "Recording failed: {} / Check for temporary files: {}",
-            pipeline_errors.join(" / "),
+            errors.join(" / "),
             tail.temp_paths(false)
         ));
     }
@@ -2948,7 +3009,7 @@ fn stop_lossless_session(
     } else {
         tail.finalize_after_audio_error()
     };
-    let notes = tail.take_writer_note().into_iter().chain(audio_errors).collect();
+    let notes = early_end.into_iter().chain(tail.take_writer_note()).chain(audio_errors).collect();
     lossless_output_result(notes, finalized)
 }
 
@@ -3191,7 +3252,7 @@ pub(crate) mod tests {
     #[test]
     fn quit_leaves_a_running_or_unfinalized_session_for_stop() {
         let state = RecordingState::default();
-        let boundary = Arc::new(OnceLock::new());
+        let boundary = EndBoundary::default();
         // Stand in for the capture thread until the test ends the capture.
         let (finish, wait) = mpsc::channel::<()>();
         let worker = std::thread::spawn(move || {
@@ -4033,13 +4094,13 @@ pub(crate) mod tests {
     fn time_limit_expires_from_session_start_and_cancels_on_drop() {
         let (sender, receiver) = mpsc::channel();
         sender.send((7, Instant::now() - Duration::from_secs(2))).unwrap();
-        assert_eq!(wait_for_time_limit(receiver, Duration::from_secs(1)), Some(7));
+        assert_eq!(wait_for_time_limit(receiver, Duration::from_secs(1), |_| false), Some(7));
 
         for started in [false, true] {
             let (sender, receiver) = mpsc::channel();
             let (done, result) = mpsc::channel();
             let worker = std::thread::spawn(move || {
-                done.send(wait_for_time_limit(receiver, Duration::from_secs(u64::MAX))).unwrap();
+                done.send(wait_for_time_limit(receiver, Duration::from_secs(u64::MAX), |_| false)).unwrap();
             });
             if started {
                 sender.send((8, Instant::now())).unwrap();
@@ -4085,6 +4146,136 @@ pub(crate) mod tests {
             minimized_on_start: false,
             awake: None,
             time_limit: None,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_gap_wins_over_a_time_limit_that_expired_inside_it() {
+        let asleep = Instant::now() - Duration::from_secs(40);
+        for (last_look, reported, cause) in [
+            (asleep, Err("Recording failed: The system or the app was suspended".to_string()), StopCause::Manual),
+            (Instant::now(), Err("Failed to record: Could not receive any frames".to_string()), StopCause::TimeLimit),
+        ] {
+            let end = EndBoundary::default();
+            end.observe(last_look);
+            let session = stand_in_session(idle_handler(end), Path::new("demo.mp4"), false);
+            let (sender, receiver) = mpsc::channel();
+            sender.send((7, asleep - Duration::from_secs(5))).unwrap();
+            let ended_early = |_| session.capture.ended_early();
+            assert_eq!(wait_for_time_limit(receiver, Duration::from_secs(20), ended_early), Some(7));
+            let (stop_cause, restore) = time_limit_stop(&session.capture);
+            assert_eq!(stop_cause, cause);
+            assert_eq!(restore.should_restore(true), cause == StopCause::Manual);
+            // Nothing was recorded before the gap, so no path is named.
+            assert_eq!(stop_session(session), reported);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_early_end_stops_a_recording_long_before_its_limit() {
+        let (sender, receiver) = mpsc::channel();
+        sender.send((7, Instant::now())).unwrap();
+        let mut looks = Vec::new();
+        let ended_early = |serial| {
+            assert_eq!(serial, 7);
+            looks.push(Instant::now());
+            looks.len() == 11
+        };
+        assert_eq!(wait_for_time_limit(receiver, Duration::from_secs(20), ended_early), Some(7));
+        assert_eq!(looks.len(), 11);
+        // On average, so that a busy test machine does not matter.
+        let looked = looks[10] - looks[0];
+        assert!(looked < Duration::from_secs(1), "{looked:?} for 10 looks at the clock");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn whoever_runs_first_after_a_gap_ends_the_video_before_it() {
+        let asleep = Instant::now() - Duration::from_secs(40);
+        type First = fn(&mut RecordingHandler);
+        let first: [(&str, First); 6] = [
+            ("stop", |handler| {
+                let keep_alive = KeepAlive::spawn(handler.end_boundary.clone(), || true).unwrap();
+                keep_alive.begin_stop();
+                keep_alive.join();
+            }),
+            ("callback", |handler| assert!(handler.ended(Instant::now()))),
+            ("keep-alive", |handler| handler.send_keep_alive()),
+            ("closed target", |handler| handler.on_closed().unwrap()),
+            ("encoder error", |handler| handler.record_pipeline_error("lost".into())),
+            ("last frame", |handler| handler.send_final_frame()),
+        ];
+        for (name, first) in first {
+            let mut handler = idle_handler(EndBoundary::default());
+            handler.end_boundary.observe(asleep);
+            first(&mut handler);
+            assert_eq!(handler.end_boundary.get(), Some(&asleep), "{name}");
+            assert_eq!(handler.end_boundary.reason(), Some("The system or the app was suspended"), "{name}");
+        }
+        assert!(!idle_handler(EndBoundary::default()).ended(Instant::now()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_early_end_keeps_the_mp4_and_says_why() {
+        let directory = temporary_directory("early-end");
+        fs::create_dir_all(&directory).unwrap();
+        let output = directory.join("demo.mp4");
+        fs::write(&output, b"MP4").unwrap();
+        let reason = "The system or the app was suspended";
+        let end = EndBoundary::default();
+        end.observe(Instant::now() - Duration::from_secs(40));
+        let session = stand_in_session(idle_handler(end), &output, true);
+        assert_eq!(
+            stop_session(session),
+            Err(format!("Recording failed: {reason} / Video saved: {}", output.display()))
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_early_end_publishes_the_lossless_video_and_says_why() {
+        let suspended = "The system or the app was suspended";
+        let asleep = Instant::now() - Duration::from_secs(40);
+        // With and without a frame before the gap, and with a failed encoder after it.
+        for (name, frame, encoder_error) in [("saved", true, None), ("empty", false, None), ("failed", true, Some("lost"))] {
+            let directory = temporary_directory("lossless-early-end");
+            let output = directory.join("demo.mkv");
+            let claim = claim_output_file(Codec::Lossless, &output).unwrap();
+            let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+            shared.end.observe(asleep);
+            if frame {
+                crate::lossless::tests::publish_test_frame(&shared, asleep - Duration::from_secs(1));
+            }
+            let halt = Arc::new(AtomicBool::new(false));
+            let tail = LosslessTail::start(shared.clone(), halt.clone(), claim, false, 30).unwrap();
+            if let Some(error) = encoder_error {
+                shared.record_error(error.to_string());
+            }
+            shared.record_audio_error("no sound".to_string());
+            let capture = std::thread::spawn(|| Ok(()));
+            let handler = crate::lossless::tests::handler(shared);
+            let control = CaptureControl::new(capture, halt, Arc::new(handler.into()));
+            let expected = match name {
+                "saved" => format!(
+                    "Recording failed: {suspended} / no sound / Video saved: {0} / Check for a WAV file: {0}.audio.tmp.wav",
+                    output.display()
+                ),
+                "empty" => format!("Recording failed: {suspended}"),
+                _ => format!(
+                    "Recording failed: {suspended} / lost / no sound / Check for temporary files: {}",
+                    tail.temp_paths(false)
+                ),
+            };
+            while !control.is_finished() {
+                std::thread::yield_now();
+            }
+            assert_eq!(stop_lossless_session(control, None, None, tail), Err(expected));
+            assert_eq!(output.exists(), name == "saved");
+            fs::remove_dir_all(directory).unwrap();
         }
     }
 
@@ -4936,7 +5127,7 @@ pub(crate) mod tests {
     #[cfg(windows)]
     #[test]
     fn saturated_encoder_keeps_the_latest_change_for_stop() {
-        let mut handler = idle_handler(Arc::new(OnceLock::new()));
+        let mut handler = idle_handler(EndBoundary::default());
         let base = Instant::now();
         let mut timeline = timeline_from(base, 0);
         let mut consumer = Vec::new();
@@ -4985,7 +5176,7 @@ pub(crate) mod tests {
             assert!(!encoder.take_video_progress());
             encoder.check_transcode().unwrap();
 
-            let boundary = Arc::new(OnceLock::new());
+            let boundary = EndBoundary::default();
             let mut handler = idle_handler(boundary.clone());
             handler.encoder = EncoderSlot::Active(encoder);
             handler.send_buffer.writable().resize(320 * 240 * 4, 0);
@@ -5022,7 +5213,7 @@ pub(crate) mod tests {
                 assert!(!handler.encoder_failed && Instant::now() < deadline, "repeat did not resume");
                 std::thread::sleep(Duration::from_millis(10));
             }
-            boundary.set(Instant::now()).unwrap();
+            boundary.end(Instant::now(), None);
             handler.send_final_frame();
             assert!(handler.pipeline_error.is_none());
             let EncoderSlot::Active(encoder) = std::mem::replace(&mut handler.encoder, EncoderSlot::Done) else {
@@ -5340,7 +5531,7 @@ pub(crate) mod tests {
     #[test]
     fn the_first_end_wins_and_stopping_ends_the_keep_alive_worker() {
         // A stop after the target closed does not overwrite the closing time.
-        let end_boundary: EndBoundary = Arc::new(OnceLock::new());
+        let end_boundary = EndBoundary::default();
         let mut handler = idle_handler(end_boundary.clone());
         let keep_alive = KeepAlive::spawn(end_boundary.clone(), || true).unwrap();
         handler.on_closed().unwrap();
@@ -5359,7 +5550,7 @@ pub(crate) mod tests {
         assert!(handler.pipeline_error.is_none() && !handler.encoder_failed);
 
         // If the stop comes first, its time becomes the end.
-        let end_boundary: EndBoundary = Arc::new(OnceLock::new());
+        let end_boundary = EndBoundary::default();
         let keep_alive = KeepAlive::spawn(end_boundary.clone(), || true).unwrap();
         let before_stop = Instant::now();
         keep_alive.begin_stop();

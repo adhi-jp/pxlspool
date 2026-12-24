@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -30,9 +30,70 @@ const HYSTERESIS_SAMPLES: u64 = 480;
 const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MIN_REPORTED_OUTAGE: Duration = Duration::from_secs(2);
 
+// The threads of a recording look at the clock many times a second. If none of them did
+// for this long, none of them ran.
+const SUSPEND_GAP: Duration = Duration::from_secs(30);
+const SUSPENDED: &str = "The system or the app was suspended";
+
 pub type FirstFrameSignal = Arc<OnceLock<Instant>>;
-// The first video end wins, including a target closing before a manual stop.
-pub type EndBoundary = Arc<OnceLock<Instant>>;
+pub type EndBoundary = Arc<VideoEnd>;
+
+// The video end that all threads of a recording share. `Instant` goes on during sleep, and
+// any thread can be the first to run afterwards. So each one reports the time that it is
+// about to use, and a long gap ends the recording at the last time reported before it.
+#[derive(Default)]
+pub struct VideoEnd {
+    at: OnceLock<Instant>,
+    observed: Mutex<Observed>,
+}
+
+#[derive(Default)]
+struct Observed {
+    last: Option<Instant>,
+    // Why the recording ended before anyone asked it to.
+    reason: Option<&'static str>,
+}
+
+impl VideoEnd {
+    pub fn get(&self) -> Option<&Instant> {
+        self.at.get()
+    }
+
+    // Use `now` for the recording only if this returns no end.
+    pub fn observe(&self, now: Instant) -> Option<&Instant> {
+        drop(self.advance(now));
+        self.at.get()
+    }
+
+    // The first end wins, including a target closing before a manual stop.
+    pub fn end(&self, now: Instant, reason: Option<&'static str>) -> Instant {
+        let mut observed = self.advance(now);
+        *self.at.get_or_init(|| {
+            observed.reason = reason;
+            now
+        })
+    }
+
+    pub fn reason(&self) -> Option<&'static str> {
+        self.lock().reason
+    }
+
+    fn advance(&self, now: Instant) -> MutexGuard<'_, Observed> {
+        let mut observed = self.lock();
+        let last = observed.last.unwrap_or(now);
+        if self.at.get().is_none() && now.saturating_duration_since(last) >= SUSPEND_GAP {
+            let _ = self.at.set(last);
+            observed.reason = Some(SUSPENDED);
+        }
+        observed.last = Some(last.max(now));
+        observed
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Observed> {
+        self.observed.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 pub type AudioSink = Arc<dyn Fn(&[u8]) -> AudioSinkResult + Send + Sync>;
 pub type AudioErrorSink = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -220,7 +281,7 @@ impl AudioCapture {
     }
 
     pub fn stop(self) -> Result<(), String> {
-        self.stop.get_or_init(Instant::now);
+        self.stop.end(Instant::now(), None);
         let Self { thread, .. } = self;
         thread
             .join()
@@ -461,36 +522,37 @@ impl<S: CaptureSource> Capture<S> {
         let target_samples = elapsed_samples(t0, *self.stop.get().expect("latched video end"));
         if push_real_audio(
             sink,
-            &self.stop,
+            &self.stop.at,
             &mut self.queued_audio,
             &mut pushed_samples,
             target_samples,
             false,
         ) != PushResult::SinkGone
         {
-            let _ = push_silence(sink, &self.stop, &mut pushed_samples, target_samples, false);
+            let _ = push_silence(sink, &self.stop.at, &mut pushed_samples, target_samples, false);
         }
     }
 
     fn step(&mut self, sink: &AudioSink, t0: Instant, pushed_samples: &mut u64) -> PushResult {
         let reopen = self.receive(Duration::from_millis(100));
-        if self.stop.get().is_some() {
+        let now = self.source.now();
+        if self.stop.observe(now).is_some() {
             return PushResult::StopRequested;
         }
 
         trim_excess_audio(&mut self.queued_audio);
-        let target_samples = elapsed_samples(t0, self.source.now());
+        let target_samples = elapsed_samples(t0, now);
         let queued_frames = (self.queued_audio.len() / BLOCK_ALIGN) as u64;
         let silence_target = target_samples.saturating_sub(queued_frames);
         if pushed_samples.saturating_add(HYSTERESIS_SAMPLES) < silence_target {
-            match push_silence(sink, &self.stop, pushed_samples, silence_target, true) {
+            match push_silence(sink, &self.stop.at, pushed_samples, silence_target, true) {
                 PushResult::Continue => {}
                 result => return result,
             }
         }
         let result = push_real_audio(
             sink,
-            &self.stop,
+            &self.stop.at,
             &mut self.queued_audio,
             pushed_samples,
             target_samples,
@@ -507,8 +569,11 @@ impl<S: CaptureSource> Capture<S> {
             Some(open) => open.opened_at,
             None => self.source.now(),
         };
+        if self.stop.observe(filled_until).is_some() {
+            return PushResult::StopRequested;
+        }
         let target_samples = elapsed_samples(t0, filled_until);
-        push_silence(sink, &self.stop, pushed_samples, target_samples, true)
+        push_silence(sink, &self.stop.at, pushed_samples, target_samples, true)
     }
 
     // Queues the available packets. Returns true when the stream must be (re)opened.
@@ -518,7 +583,10 @@ impl<S: CaptureSource> Capture<S> {
             let _ = self.source.wait(None, timeout.min(until_retry));
             return self.source.now() >= self.next_poll;
         };
-        if let Err(error) = self.source.wait(Some(&open.stream), timeout) {
+        let waited = self.source.wait(Some(&open.stream), timeout);
+        // Sound from after a long gap must not fill the end before it.
+        self.stop.observe(self.source.now());
+        if let Err(error) = waited {
             self.lose_stream(error);
             return true;
         }
@@ -538,7 +606,7 @@ impl<S: CaptureSource> Capture<S> {
             match self.source.read_packet(&open.stream, &mut self.scratch) {
                 Ok(None) => break,
                 Ok(Some((length, silent))) => {
-                    queue_packet(&mut self.queued_audio, &self.scratch[..length], silent, &self.stop);
+                    queue_packet(&mut self.queued_audio, &self.scratch[..length], silent, &self.stop.at);
                 }
                 Err(error) => {
                     self.lose_stream(error);
@@ -573,7 +641,7 @@ impl<S: CaptureSource> Capture<S> {
         match self.open() {
             Ok(opened_at) => {
                 // A device that opened only after the video end stays lost.
-                if self.stop.get().is_none_or(|end| opened_at <= *end) {
+                if self.stop.observe(opened_at).is_none_or(|end| opened_at <= *end) {
                     self.end_outage(opened_at);
                 }
             }
@@ -604,7 +672,9 @@ impl<S: CaptureSource> Capture<S> {
     }
 
     fn outage_error(&mut self) -> Option<String> {
-        if self.lost_since.is_none() && self.lost < MIN_REPORTED_OUTAGE {
+        // A device lost after the end, for example by a sleep, is not missing from the video.
+        let lost_at_end = self.lost_since.is_some_and(|since| self.stop.get().is_none_or(|end| since < *end));
+        if !lost_at_end && self.lost < MIN_REPORTED_OUTAGE {
             return None;
         }
         Some(self.first_error.take().unwrap_or_else(|| {
@@ -811,6 +881,8 @@ mod tests {
         delay_after_opening: Duration,
         // Latches the stop inside the sink call that reaches this position.
         stop_at_frame: Option<u64>,
+        // The PC sleeps for 40 s in the wait or the opening that begins at this time.
+        sleep_at: Option<u64>,
     }
 
     impl Default for Script {
@@ -824,9 +896,12 @@ mod tests {
                 burst_frames: 0,
                 delay_after_opening: Duration::ZERO,
                 stop_at_frame: None,
+                sleep_at: None,
             }
         }
     }
+
+    const SLEEP: Duration = Duration::from_secs(40);
 
     // The fraction checks that the total is rounded down to a whole sample.
     const STOP_FRACTION: Duration = Duration::from_micros(333);
@@ -863,8 +938,16 @@ mod tests {
             }
             let stop = Duration::from_millis(self.script.stop) + STOP_FRACTION;
             if self.now.get() >= stop {
-                let _ = self.stop.set(self.start + stop);
+                self.stop.end(self.start + stop, None);
             }
+        }
+
+        fn sleep(&self) -> bool {
+            let sleeps = self.script.sleep_at == Some(self.ms());
+            if sleeps {
+                self.advance(SLEEP);
+            }
+            sleeps
         }
 
         fn default(&self) -> u8 {
@@ -896,6 +979,7 @@ mod tests {
             let device = self.0.default();
             let at = self.0.ms();
             self.0.log(format!("open {device}"));
+            self.0.sleep();
             self.0.advance(OPENING_TIME);
             if self.0.script.opening_fails.contains(&at) {
                 return Err(format!("opening failed at {at}"));
@@ -914,10 +998,11 @@ mod tests {
         }
 
         fn wait(&self, stream: Option<&FakeStream>, timeout: Duration) -> Result<(), String> {
+            let slept = self.0.sleep();
             let event = Duration::from_millis(10);
             let has_events = stream.is_some_and(|stream| stream.device != IDLE);
             self.0.advance(if has_events { event } else { timeout });
-            Ok(())
+            if slept { Err("the sleep removed the device".to_string()) } else { Ok(()) }
         }
 
         fn read_packet(
@@ -972,7 +1057,10 @@ mod tests {
     const TAIL: (u8, u64) = (0, 15);
 
     fn record(script: Script) -> Recorded {
-        let expected_frames = frames(script.stop - script.first_frame) + TAIL.1;
+        let expected_frames = match script.sleep_at {
+            Some(sleep) => frames(sleep.saturating_sub(script.first_frame)),
+            None => frames(script.stop - script.first_frame) + TAIL.1,
+        };
         let state = Rc::new(FakeState {
             script,
             start: Instant::now(),
@@ -991,7 +1079,7 @@ mod tests {
             let mut output = output.lock().unwrap();
             output.extend_from_slice(packet);
             if stop_at_frame.is_some_and(|frame| output.len() as u64 / BLOCK_ALIGN as u64 >= frame) {
-                let _ = stop.set(end);
+                stop.end(end, None);
             }
             AudioSinkResult::Sent
         });
@@ -1145,6 +1233,61 @@ mod tests {
         assert_eq!(after_opening.runs, [(A, frames(420)), (0, frames(25) + TAIL.1)]);
         assert_eq!(after_opening.openings(), [0, 520]);
         assert!(after_opening.errors.is_empty());
+    }
+
+    #[test]
+    fn a_sleep_ends_the_sound_before_it_even_if_audio_wakes_first() {
+        // In the wait for sound. The device is gone afterwards, which is no outage of this recording.
+        let waiting = record(Script { stop: 60_000, sleep_at: Some(600), ..Script::default() });
+        assert_eq!(waiting.runs, [(A, frames(500))]);
+        assert_eq!(waiting.errors, [""; 0]);
+        // While a device opens, after the step has already looked at the clock.
+        let opening = record(Script {
+            defaults: &[(0, A), (450, B)],
+            stop: 60_000,
+            sleep_at: Some(520),
+            ..Script::default()
+        });
+        assert_eq!(opening.runs, [(A, frames(420))]);
+        assert_eq!(opening.errors, [""; 0]);
+        // Before the first frame.
+        let waiting = record(Script { first_frame: 60_000, stop: 70_000, sleep_at: Some(600), ..Script::default() });
+        assert_eq!(waiting.runs, []);
+        assert_eq!(waiting.errors, [""; 0]);
+    }
+
+    #[test]
+    fn only_a_long_time_without_any_look_at_the_clock_ends_a_recording() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let end = VideoEnd::default();
+        // Ten minutes of a still screen, then the longest pause that is no sleep.
+        for tick in 0..6_000 {
+            assert_eq!(end.observe(at(tick * 100)), None);
+        }
+        assert_eq!(end.observe(at(629_899)), None);
+        // A time read before another thread reported a later one changes nothing.
+        assert_eq!(end.observe(at(600_000)), None);
+        assert_eq!(end.end(at(630_000), None), at(630_000));
+        assert_eq!(end.reason(), None);
+
+        // Whoever comes first after a gap finds the end before it. Later ends and reasons do not count.
+        for stop_first in [false, true] {
+            let end = VideoEnd::default();
+            end.observe(at(1_000));
+            if stop_first {
+                end.end(at(31_000), Some("another reason"));
+            }
+            assert_eq!(end.observe(at(31_000)), Some(&at(1_000)));
+            assert_eq!(end.end(at(31_001), Some("another reason")), at(1_000));
+            assert_eq!(end.reason(), Some(SUSPENDED));
+        }
+
+        // A requested end stays, with its reason, even if a gap follows.
+        let end = VideoEnd::default();
+        end.end(at(1_000), Some("the first reason"));
+        assert_eq!(end.observe(at(60_000)), Some(&at(1_000)));
+        assert_eq!(end.reason(), Some("the first reason"));
     }
 
     #[test]

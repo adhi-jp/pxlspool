@@ -105,6 +105,9 @@ struct Sample {
 #[derive(Clone, Default)]
 pub(crate) struct Clock {
     pub origin: Arc<OnceLock<Instant>>,
+    #[cfg(windows)]
+    pub end: crate::audio::EndBoundary,
+    #[cfg(target_os = "linux")]
     pub end: Arc<OnceLock<Instant>>,
     pub failure: Arc<OnceLock<String>>,
     // The video is finished or was never started, so no origin can follow.
@@ -136,6 +139,9 @@ impl Clock {
     }
 
     pub fn stop(&self) {
+        #[cfg(windows)]
+        self.end.end(Self::now(), None);
+        #[cfg(target_os = "linux")]
         self.end.get_or_init(Self::now);
     }
 
@@ -175,6 +181,8 @@ impl Capture {
     }
 
     fn send(&self, at: Instant, event: Event) -> io::Result<()> {
+        #[cfg(windows)]
+        self.clock.end.observe(at);
         if self.clock.end.get().is_some_and(|end| at >= *end) {
             return Ok(());
         }
@@ -584,6 +592,9 @@ pub(crate) mod tests {
     fn feed(log: &mut Writer<Vec<u8>>, observed: Vec<(Instant, Event)>, end: Instant) {
         let (tx, rx) = mpsc::sync_channel(64);
         let capture = Capture { clock: Clock::default(), tx, tick: Duration::ZERO };
+        #[cfg(windows)]
+        capture.clock.end.end(end, None);
+        #[cfg(target_os = "linux")]
         capture.clock.end.set(end).unwrap();
         for (at, event) in observed {
             capture.send(at, event).unwrap();
@@ -717,6 +728,18 @@ pub(crate) mod tests {
         assert_eq!(Clock::at(wall) - Clock::at(wall - step), step);
         let now = Clock::at(std::time::SystemTime::now());
         assert!(Clock::now().saturating_duration_since(now) < step);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn input_after_a_long_sleep_ends_the_log_before_it() {
+        let (tx, rx) = mpsc::sync_channel(64);
+        let capture = Capture { clock: Clock::default(), tx, tick: Duration::ZERO };
+        let asleep = Instant::now();
+        capture.send(asleep, Event::Focus(true)).unwrap();
+        capture.send(asleep + Duration::from_secs(40), Event::Focus(false)).unwrap();
+        assert_eq!(rx.try_iter().count(), 1);
+        assert_eq!(capture.clock.end.get(), Some(&asleep));
     }
 
     #[test]

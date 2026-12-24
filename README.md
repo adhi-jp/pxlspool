@@ -85,9 +85,11 @@ front, also from the tray. A second `--background` launch from the CLI exits wit
 On Windows, pxlspool requests that the system stay awake during recording.
 The display may still turn off, and manual sleep and closing the lid still work.
 On Linux, check your desktop's sleep settings before a long recording.
-On Linux, a suspend, a pause of the app or a clock change of 30 seconds or more
-ends the recording there. The video up to that point is normally kept.
-A shorter gap shows as a still picture.
+A suspend or a pause of the app of 30 seconds or more ends the recording there.
+The video up to that point is normally kept. A shorter gap shows as a still picture.
+On Linux, a clock change of 30 seconds or more also ends the recording. A smaller step
+forward shows as a still picture. A smaller step back loses as much footage as the clock
+was set back.
 
 Audio is 48 kHz stereo, recorded as AAC in MP4 and as FLAC (lossless) in MKV.
 On Windows, lossless recording normally writes both tracks into the MKV as
@@ -482,8 +484,9 @@ $r.saved_path
   `stop` return the same saved path and `stopped_by_time_limit` value.
   A CLI-only instance forgets them when it exits after 60 idle seconds, but the file
   remains at the `output` path that `start` returned.
-  On Linux, losing the capture target is an error, and so is a recording that
-  gets no new video frames for about 30 seconds. Check `status.error`
+  A suspend of 30 seconds or more also ends a recording,
+  with an error. On Linux, losing the capture target is an error too, and so is a
+  recording that gets no new video frames for about 30 seconds. Check `status.error`
   before using the file.
 - **When ok:false still leaves a file** on Windows, check `error` in the
   `stop` or `status` result. If the app saved the video despite an error,
