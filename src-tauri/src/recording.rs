@@ -433,6 +433,11 @@ impl LossyTimeline {
             / 1_000_000_000
     }
 
+    // Whether the empty slots before `next` last longer than the keep-alive leaves them empty.
+    fn long_gap(&self, last: u128, next: u128) -> bool {
+        next.saturating_sub(last) > u128::from(self.fps) * KEEP_ALIVE_AFTER.as_millis() / 1_000
+    }
+
     // The last slot starting strictly before the end. Always retain the first image.
     fn final_slot(&self, end: Instant) -> u128 {
         let elapsed = end.saturating_duration_since(self.ready_at).as_nanos();
@@ -497,6 +502,8 @@ impl RepeatState {
     // Media Foundation fills a gap with the next image, so a change after a still
     // period would appear early. End the gap with the old image. Leave the short
     // gaps of 24 and 30 fps content alone: repeating there would double the load.
+    // A long gap needs no consumer credit. Repeats before it are rare, and while the encoder
+    // fills an earlier gap there is no credit, but the change would appear seconds early.
     fn repeat_before(self, next: u128, take_progress: impl FnOnce() -> bool) -> Option<u128> {
         let timeline = self.timeline()?;
         let retained = timeline
@@ -510,7 +517,8 @@ impl RepeatState {
             return Some(1);
         }
         let repeat = next.checked_sub(1)?;
-        (repeat.saturating_sub(retained) > 2 && take_progress()).then_some(repeat)
+        (repeat.saturating_sub(retained) > 2 && (take_progress() || timeline.long_gap(retained, next)))
+            .then_some(repeat)
     }
 
     fn keep_alive_slot(
@@ -617,6 +625,9 @@ enum EncoderSlot {
 struct VideoBuffers {
     current: Arc<Vec<u8>>,
     previous: Vec<Arc<Vec<u8>>>,
+    // The last image sent, once a newer one waits in `current`. Nothing changes its pixels
+    // until that one is sent as well.
+    last_sent: Option<usize>,
 }
 
 #[cfg(windows)]
@@ -640,11 +651,13 @@ impl VideoBuffers {
         // Only the handler creates new references. The consumer releases its
         // reference after copying the sample into a WinRT buffer.
         if Arc::get_mut(&mut self.current).is_none() {
-            if let Some(spare) = self.previous.iter_mut().find(|frame| Arc::strong_count(frame) == 1) {
-                std::mem::swap(spare, &mut self.current);
+            if let Some(spare) = self.previous.iter().position(|frame| Arc::strong_count(frame) == 1) {
+                std::mem::swap(&mut self.previous[spare], &mut self.current);
+                self.last_sent = Some(spare);
             } else {
                 debug_assert!(self.previous.len() < Self::MAX_PREVIOUS);
                 self.previous.push(std::mem::take(&mut self.current));
+                self.last_sent = Some(self.previous.len() - 1);
             }
         }
         Arc::get_mut(&mut self.current).expect("exclusive frame for packing")
@@ -712,20 +725,36 @@ impl RecordingHandler {
         }
     }
 
+    // The images to send so that the current one appears at `slot`. While the encoder is saturated,
+    // the pending image moves on, away from the repeat before it. End a long gap there as well.
+    fn images_for(&self, slot: u128) -> impl Iterator<Item = (u128, Arc<Vec<u8>>)> {
+        let moved = self.timeline.is_some_and(|timeline| {
+            timeline.last_submitted.is_some_and(|(last, _)| timeline.long_gap(last, slot))
+        });
+        let old = self.send_buffer.last_sent
+            .filter(|_| moved)
+            .map(|index| (slot - 1, self.send_buffer.previous[index].clone()));
+        old.into_iter().chain([(slot, self.send_buffer.current.clone())])
+    }
+
     // Send send_buffer and record the slot only on success, for real and synthetic frames alike.
     fn submit_buffer(&mut self, slot: u128) -> Result<(), String> {
+        let images = self.images_for(slot);
         let EncoderSlot::Active(encoder) = &mut self.encoder else {
             return Err(
                 "Failed to encode the frame: The encoder is not running".to_string(),
             );
         };
         let timeline = self.timeline.as_mut().expect("an active encoder has a timeline");
-        let timestamp = timeline
-            .timestamp(slot)
-            .ok_or_else(|| "The video timestamp is out of range".to_string())?;
-        encoder
-            .send_shared_frame_buffer(self.send_buffer.current.clone(), timestamp)
-            .map_err(|error| format!("Failed to encode the frame: {error}"))?;
+        for (slot, image) in images {
+            let timestamp = timeline
+                .timestamp(slot)
+                .ok_or_else(|| "The video timestamp is out of range".to_string())?;
+            encoder
+                .send_shared_frame_buffer(image, timestamp)
+                .map_err(|error| format!("Failed to encode the frame: {error}"))?;
+        }
+        self.send_buffer.last_sent = None;
         timeline.record_submission(slot, Instant::now());
         Ok(())
     }
@@ -4814,7 +4843,7 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_gap_before_a_change_repeats_the_retained_image_only_with_credit() {
+    fn a_gap_before_a_change_ends_with_the_retained_image() {
         let base = Instant::now();
         let mut timeline = timeline_from(base, 0);
         let no_repeat = || -> bool { panic!("no gap to fill") };
@@ -4823,7 +4852,9 @@ pub(crate) mod tests {
         assert_eq!(pending.slot, 30);
         timeline.record_submission(pending.submit.unwrap(), base);
         assert_eq!(running(timeline).repeat_before(pending.slot, || true), Some(29));
-        assert_eq!(running(timeline).repeat_before(pending.slot, || false), None);
+        // Without consumer progress, only a gap longer than the keep-alive leaves is ended.
+        assert_eq!(running(timeline).repeat_before(15, || false), None);
+        assert_eq!(running(timeline).repeat_before(16, || false), Some(15));
 
         // A keep-alive may already have submitted the retained image.
         timeline.record_submission(15, base + KEEP_ALIVE_AFTER);
@@ -5189,6 +5220,16 @@ pub(crate) mod tests {
         assert_eq!(handler.send_buffer.current.as_slice(), [59]);
         drop(consumer);
         assert!(handler.send_buffer.has_spare());
+
+        // Media Foundation would show the change early if the old image did not end the gap.
+        let sent = |handler: &RecordingHandler, slot| -> Vec<(u128, Vec<u8>)> {
+            handler.images_for(slot).map(|(slot, image)| (slot, image.to_vec())).collect()
+        };
+        let last = VideoBuffers::MAX_PREVIOUS as u128 - 1;
+        assert_eq!(sent(&handler, 59), [(58, vec![last as u8]), (59, vec![59])]);
+        // Shorter gaps stay as they are, so that a slow encoder gets no more images.
+        assert_eq!(sent(&handler, last + 15), [(last + 15, vec![59])]);
+        assert_eq!(sent(&handler, last + 16).len(), 2);
     }
 
     #[cfg(windows)]
