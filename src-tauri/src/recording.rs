@@ -1057,7 +1057,10 @@ struct ActiveSession {
     wav: Option<PcmWavFile>,
     #[cfg(windows)]
     output_path: PathBuf,
+    // On Windows, hotkey presses compare against session installation.
     started_at: Instant,
+    #[cfg(windows)]
+    early_first_frame_at: Option<Instant>,
     // Set on the main thread once the start has minimized a window that was open.
     minimized_on_start: Arc<AtomicBool>,
     // Held only while the session exists; released when stop_session consumes it.
@@ -1065,6 +1068,28 @@ struct ActiveSession {
     awake: Option<SystemAwake>,
     // Dropping the sender ends the time limit worker on early stop.
     time_limit: Option<mpsc::Sender<(u64, Instant)>>,
+}
+
+impl ActiveSession {
+    fn recording_started_at(&self) -> Instant {
+        #[cfg(windows)]
+        if let Some(first_frame) = self.early_first_frame_at {
+            return first_frame;
+        }
+        self.started_at
+    }
+
+    #[cfg(windows)]
+    fn account_for_first_frame(&mut self, first_frame: &FirstFrameSignal) {
+        self.early_first_frame_at = first_frame.get().copied().filter(|&at| at < self.started_at);
+    }
+
+    fn arm_time_limit(&mut self, serial: u64, timer: mpsc::Sender<(u64, Instant)>) -> Result<(), &'static str> {
+        timer.send((serial, self.recording_started_at()))
+            .map_err(|_| "Could not arm the recording time limit")?;
+        self.time_limit = Some(timer);
+        Ok(())
+    }
 }
 
 // Ask the OS to keep the system from idle sleep while recording. The display turning off is not prevented
@@ -1198,7 +1223,7 @@ impl RecordingLifecycle {
     fn snapshot(&self) -> StatusSnapshot {
         StatusSnapshot {
             status: self.status.clone(),
-            elapsed_ms: self.session.as_ref().map_or(0, |s| s.started_at.elapsed().as_millis() as u64),
+            elapsed_ms: self.session.as_ref().map_or(0, |s| s.recording_started_at().elapsed().as_millis() as u64),
             revision: self.revision(),
             from_cli: self.from_cli,
         }
@@ -1651,8 +1676,9 @@ fn start_recording_internal(
     if let Some(session) = lifecycle.session.as_mut() {
         #[cfg(windows)]
         if let Some(watch) = watch {
-            let _ = watch.send((lifecycle.session_serial, session.started_at));
-            session.time_limit = Some(watch);
+            if let Err(error) = session.arm_time_limit(lifecycle.session_serial, watch) {
+                log_error!("{error}");
+            }
         }
         session.minimized_on_start = match origin {
             StartOrigin::Interactive => minimize_after_start(app, settings.minimize_on_start),
@@ -1719,7 +1745,7 @@ fn accept_encoder_start(
 ) -> Result<(), String> {
     let mut session = session_slot.take().ok_or("Recording ended during startup")?;
     let started = Instant::now();
-    let elapsed = started.saturating_duration_since(session.started_at);
+    let elapsed = started.saturating_duration_since(session.recording_started_at());
     let mut limit = encoder_wait_limit(image_limit, max_duration, elapsed);
     let setup_limit = encoder_wait_limit(setup_limit, max_duration, elapsed);
     loop {
@@ -1818,7 +1844,7 @@ where
                 settings,
                 output_path,
                 mp4_id,
-                first_frame,
+                first_frame.clone(),
                 end_boundary.clone(),
                 recording_settings.with_audio,
                 session_slot,
@@ -1847,7 +1873,7 @@ where
             launch_lossless_session(
                 settings,
                 claim,
-                first_frame,
+                first_frame.clone(),
                 shared,
                 recording_settings.with_audio,
                 recording_settings.fps,
@@ -1867,6 +1893,9 @@ where
             end_boundary.end(Instant::now(), Some(disk::ALMOST_FULL));
         },
     );
+    // Capture can already be active while audio initializes. Read the signal once;
+    // a first frame after installation does not reset the clock.
+    session.account_for_first_frame(&first_frame);
     Ok(())
 }
 
@@ -1990,6 +2019,7 @@ where
                     wav: None,
                     output_path,
                     started_at: Instant::now(),
+                    early_first_frame_at: None,
                     minimized_on_start: Arc::default(),
                     awake: None,
                     time_limit: None,
@@ -2015,6 +2045,7 @@ where
         wav: None,
         output_path,
         started_at: Instant::now(),
+        early_first_frame_at: None,
         minimized_on_start: Arc::default(),
         awake: SystemAwake::acquire(),
         time_limit: None,
@@ -2089,6 +2120,7 @@ where
         wav,
         output_path,
         started_at: Instant::now(),
+        early_first_frame_at: None,
         minimized_on_start: Arc::default(),
         awake: SystemAwake::acquire(),
         time_limit: None,
@@ -2257,8 +2289,7 @@ pub(crate) fn start_for_cli(
         )?;
         let serial = lifecycle.session_serial;
         let session = lifecycle.session.as_mut().expect("successful start installed a session");
-        if timer.send((serial, session.started_at)).is_err() {
-            let error = "Could not arm the recording time limit";
+        if let Err(error) = session.arm_time_limit(serial, timer) {
             return Err(match stop_recording_internal(
                 &mut lifecycle, app, StopCause::Manual, WindowRestore::Skipped,
             ) {
@@ -2266,7 +2297,6 @@ pub(crate) fn start_for_cli(
                 Err(reason) => format!("{error} / {reason}"),
             });
         }
-        session.time_limit = Some(timer);
         #[cfg(windows)]
         let output = session.output_path.clone();
         #[cfg(target_os = "linux")]
@@ -2516,6 +2546,10 @@ impl HotkeyPress {
         }
     }
 
+    fn action_for_session(&self, session: Option<&ActiveSession>, completions: u64) -> HotkeyAction {
+        self.action(session.map(|session| session.started_at), completions)
+    }
+
     fn action(&self, session_started_at: Option<Instant>, completions: u64) -> HotkeyAction {
         // The recording ended while or after the key was pressed.
         if completions != self.completions {
@@ -2565,8 +2599,7 @@ fn toggle_after_press(
 ) -> Result<(), String> {
     let settings = app.state::<SettingsState>().get();
     let mut lifecycle = state.lifecycle();
-    let started_at = lifecycle.session.as_ref().map(|session| session.started_at);
-    match press.action(started_at, state.completions.load(Ordering::SeqCst)) {
+    match press.action_for_session(lifecycle.session.as_ref(), state.completions.load(Ordering::SeqCst)) {
         HotkeyAction::Ignore => Ok(()),
         HotkeyAction::Stop => stop_recording_internal(
             &mut lifecycle,
@@ -2974,13 +3007,11 @@ fn stop_session(session: ActiveSession) -> Result<String, String> {
         audio,
         wav,
         output_path,
-        started_at,
-        minimized_on_start: _,
         awake: _awake,
         time_limit,
+        ..
     } = session;
     drop(time_limit);
-    let _recording_duration = started_at.elapsed();
 
     // The H.264/HEVC video end is latched at this time, before waiting for the capture or audio,
     // and the keep-alive thread is told to stop too (if the target closed first, that time stays).
@@ -3534,6 +3565,7 @@ pub(crate) mod tests {
             wav: None,
             output_path: PathBuf::new(),
             started_at: Instant::now(),
+            early_first_frame_at: None,
             minimized_on_start: Arc::default(),
             awake: None,
             time_limit: None,
@@ -4452,6 +4484,7 @@ pub(crate) mod tests {
             wav: None,
             output_path: output.to_owned(),
             started_at: Instant::now(),
+            early_first_frame_at: None,
             minimized_on_start: Arc::default(),
             awake: None,
             time_limit: None,
@@ -4734,6 +4767,61 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn an_early_frame_sets_elapsed_and_duration_without_changing_the_hotkey_boundary() {
+        let mut session = stand_in_session(idle_handler(EndBoundary::default()), Path::new("demo.mp4"), false);
+        let installed = session.started_at;
+        let first = installed - Duration::from_secs(4);
+        let first_frame = FirstFrameSignal::default();
+        first_frame.set(first).unwrap();
+        session.account_for_first_frame(&first_frame);
+        assert_eq!(session.started_at, installed);
+        assert_eq!(session.recording_started_at(), first);
+
+        let press = HotkeyPress {
+            at: installed - Duration::from_secs(1),
+            completions: 0,
+            selecting_region: false,
+            target: Err(String::new()),
+        };
+        assert_eq!(press.action_for_session(Some(&session), 0), HotkeyAction::Ignore);
+
+        // A limit that elapsed during setup stops immediately, even if the sender has gone away.
+        let (timer, receiver) = mpsc::channel();
+        session.arm_time_limit(7, timer).unwrap();
+        session.time_limit.take();
+        assert_eq!(wait_for_time_limit(receiver, Duration::from_secs(3), |_| false), Some(7));
+
+        let mut lifecycle = RecordingLifecycle { session: Some(session), ..Default::default() };
+        let before = first.elapsed().as_millis() as u64;
+        let elapsed = lifecycle.snapshot().elapsed_ms;
+        assert!((before..=first.elapsed().as_millis() as u64).contains(&elapsed));
+        assert!(stop_session(lifecycle.session.take().unwrap()).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_absent_or_late_first_frame_keeps_the_installation_clock() {
+        for frame_already_published in [false, true] {
+            let mut session = stand_in_session(idle_handler(EndBoundary::default()), Path::new("demo.mp4"), false);
+            let installed = session.started_at;
+            let later = installed + Duration::from_millis(100);
+            let first_frame = FirstFrameSignal::default();
+            if frame_already_published {
+                first_frame.set(later).unwrap();
+            }
+            session.account_for_first_frame(&first_frame);
+            assert_eq!(session.recording_started_at(), installed);
+            if !frame_already_published {
+                // Publication after sampling cannot change the clock, even for an earlier frame.
+                first_frame.set(installed - Duration::from_millis(100)).unwrap();
+                assert_eq!(session.recording_started_at(), installed);
+            }
+            assert!(stop_session(session).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn the_cli_startup_wait_uses_only_the_time_left_since_session_start() {
         let limit = Some(Duration::from_secs(3));
         assert_eq!(encoder_wait_limit(FIRST_IMAGE_WAIT, limit, Duration::ZERO), FIRST_IMAGE_WAIT);
@@ -4743,9 +4831,15 @@ pub(crate) mod tests {
             assert_eq!(encoder_wait_limit(wait, limit, elapsed), Duration::from_millis(500));
             assert_eq!(encoder_wait_limit(wait, limit, Duration::from_secs(4)), Duration::ZERO);
         }
-        for in_setup in [false, true] {
+        for (use_first_frame, in_setup) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut current = stand_in_session(idle_handler(EndBoundary::default()), Path::new("demo.mp4"), false);
-            current.started_at = Instant::now() - Duration::from_secs(4);
+            if use_first_frame {
+                let first_frame = FirstFrameSignal::default();
+                first_frame.set(current.started_at - Duration::from_secs(4)).unwrap();
+                current.account_for_first_frame(&first_frame);
+            } else {
+                current.started_at = Instant::now() - Duration::from_secs(4);
+            }
             let ActiveCapture::Lossy { control, .. } = &current.capture else { unreachable!() };
             let callback = control.callback();
             let mut session = Some(current);
@@ -4753,7 +4847,8 @@ pub(crate) mod tests {
             let asked = Instant::now();
             assert_eq!(accept_encoder_start(&mut session, limit, FIRST_IMAGE_WAIT, ENCODER_SETUP_WAIT), Ok(()));
             drop(setup);
-            assert!(asked.elapsed() < Duration::from_secs(1), "waited past the limit, in setup: {in_setup}");
+            assert!(asked.elapsed() < Duration::from_secs(1),
+                "waited past the limit, used first frame: {use_first_frame}, in setup: {in_setup}");
             assert!(stop_session(session.unwrap()).is_err());
         }
     }

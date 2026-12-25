@@ -1229,6 +1229,19 @@ mod tests {
     }
 
     #[test]
+    fn audio_opening_after_stop_pads_only_the_recorded_interval() {
+        // The video starts and ends before the fake device finishes its 20 ms opening.
+        let recorded = record(Script {
+            defaults: &[(0, IDLE)],
+            first_frame: 5,
+            stop: 15,
+            ..Script::default()
+        });
+        assert_eq!(recorded.runs, [(0, frames(10) + TAIL.1)]);
+        assert!(recorded.errors.is_empty());
+    }
+
+    #[test]
     fn a_stop_during_reopening_adds_no_sound_from_the_new_device() {
         let recorded = record(Script {
             defaults: &[(0, A), (450, B)],

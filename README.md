@@ -419,8 +419,11 @@ pxlspool-cli --help
       image. H.264 and HEVC encoder setup can extend the wait to 10 seconds in
       total. During the wait, `start` fails if capture ends without an image or
       the encoder fails (for example, if HEVC is unavailable). The wait counts
-      toward `--max-duration` and is capped by the time left. If the wait expires
-      without a result, `start` reports success and the encoder can still fail later.
+      toward `--max-duration` and is capped by the time left. If video starts
+      while system audio is still being set up, the elapsed time and the
+      limit include that video. Setup and finalization can still delay the
+      reply. If the wait expires without a result, `start` reports success
+      and the encoder can still fail later.
       Check `status` or `stop` for the recording result. On Windows startup failure the app
       tries to remove the reserved MP4 only if it can verify that the file is still
       the same empty file. A file with content is kept.
