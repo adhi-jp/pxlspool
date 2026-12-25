@@ -11,7 +11,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJCRjFBNTQ3ODM3OTI4N0UKUldSK0tIbURSNlh4Szk0RkxVb1lzTEg1VEhTUVJBNURHbXJDMmpjSjFWUUpRQ3pVNldIQTJ1WDYK",
       "endpoints": ["https://github.com/adhi-jp/pxlspool/releases/latest/download/latest.json"]
     }
   },
