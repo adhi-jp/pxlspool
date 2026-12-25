@@ -25,6 +25,7 @@ const WRITER_LAG_NOTE_THRESHOLD: Duration = Duration::from_secs(2);
 const STDERR_LIMIT: usize = 500;
 // Pin a normal FLAC block size. Inferring it from a recording shorter than
 // 16 samples can fail encoder initialization and lose the video as well.
+// Keep the live WAV packet size in spawn_video_encoder in sync with this.
 const FLAC_OPTIONS: [&str; 4] = ["-c:a", "flac", "-frame_size:a", "4608"];
 
 // How long a stop may take. Tests shorten the limits and slow FFmpeg down.
@@ -92,7 +93,7 @@ struct LosslessSharedInner {
 struct FrameMailbox {
     dimensions: (u32, u32),
     // Newest first. Sequence zero marks an unused buffer.
-    frames: [CapturedFrame; 5],
+    frames: [CapturedFrame; 9],
     extra: usize,
     last_read: Option<u128>,
     // The fallback can consume a future image before last_read reaches its slot.
@@ -109,6 +110,15 @@ struct CapturedFrame {
 }
 
 impl FrameMailbox {
+    // Three images cover the two-frame delay. Keep up to six more until
+    // stop if startup or a stall would otherwise evict an unread image.
+    const BASE_DEPTH: usize = 3;
+
+    fn can_grow(&self, frame_bytes: usize) -> bool {
+        Self::BASE_DEPTH + self.extra < self.frames.len()
+            && frame_bytes.saturating_mul(self.extra + 1) <= 64 * 1024 * 1024
+    }
+
     fn publish(&mut self, slot: u128, dimensions: (u32, u32), staging: &mut Vec<u8>) {
         let newest = &self.frames[0];
         if slot < newest.slot {
@@ -117,19 +127,16 @@ impl FrameMailbox {
         }
         let sequence = newest.sequence.wrapping_add(1).max(1);
         if slot > newest.slot {
-            // Start with the three images needed by the two-frame delay.
-            // Grow only when startup or a stall would evict an unread slot. Keep
-            // at most two extra images and at most 64 MiB of extra pixels.
-            let depth = 3 + self.extra;
+            let depth = Self::BASE_DEPTH + self.extra;
             let oldest = &self.frames[depth - 1];
             if oldest.sequence != 0 && self.last_read.is_none_or(|read| oldest.slot > read) {
-                if depth < self.frames.len() && staging.len() <= (64 * 1024 * 1024) / (self.extra + 1) {
+                if self.can_grow(staging.len()) {
                     self.extra += 1;
                 } else if oldest.sequence != self.taken_early {
                     self.first_evicted.get_or_insert(oldest.slot);
                 }
             }
-            self.frames[..3 + self.extra].rotate_right(1);
+            self.frames[..Self::BASE_DEPTH + self.extra].rotate_right(1);
         }
         let frame = &mut self.frames[0];
         frame.slot = slot;
@@ -1511,11 +1518,13 @@ fn spawn_video_encoder(
         // as a second inherited read handle, without creating a named pipe.
         // The PCM format is known. Probing would stall the first video frames.
         // Without the small probe size, the WAV demuxer still holds back 32 packets
-        // (2.7 seconds) to look for DTS, and FFmpeg stops reading video meanwhile.
+        // (about 3 seconds) to look for DTS, and FFmpeg stops reading video meanwhile.
+        // One packet must fill a FLAC block (4608 stereo PCM16 samples) so
+        // FFmpeg can resume reading video after the first 96 ms of audio.
         command
             .stdout(reader)
             .args(["-f", "wav", "-nofind_stream_info", "-probesize", "32"])
-            .args(["-ignore_length", "1", "-i", "pipe:1"])
+            .args(["-ignore_length", "1", "-max_size", "18432", "-i", "pipe:1"])
             .args(["-map", "0:v:0", "-map", "1:a:0"])
             .args(FLAC_OPTIONS);
     } else {
@@ -1864,14 +1873,37 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn slow_encoder_start_can_still_read_the_first_five_images() {
+    fn slow_encoder_start_can_still_read_the_first_nine_images() {
         let mut mailbox = FrameMailbox::default();
-        for slot in 0..5 {
+        for slot in 0..9 {
             mailbox.publish(slot, (1, 1), &mut vec![slot as u8]);
             assert_eq!(mailbox.extra, (slot as usize).saturating_sub(2));
         }
-        for slot in 0..5 {
+        for slot in 0..9 {
             assert_eq!(mailbox.select(slot, false).pixels, [slot as u8]);
+        }
+        assert_eq!(mailbox.extra, 6);
+    }
+
+    #[test]
+    fn mailbox_limits_extra_images_to_64_mib() {
+        const MIB: usize = 1024 * 1024;
+        for (frame_bytes, depth) in [
+            (1920 * 1080 * 4, 9),
+            (2560 * 1440 * 4, 7),
+            (3840 * 2160 * 4, 5),
+            (16 * MIB, 7),
+            (16 * MIB + 1, 6),
+            (64 * MIB, 4),
+            (64 * MIB + 1, 3),
+        ] {
+            for extra in 0..=6 {
+                let mailbox = FrameMailbox { extra, ..FrameMailbox::default() };
+                assert_eq!(
+                    mailbox.can_grow(frame_bytes), 3 + extra < depth,
+                    "{frame_bytes} bytes, {extra} extra"
+                );
+            }
         }
     }
 
@@ -1883,20 +1915,20 @@ pub(crate) mod tests {
             mailbox.select(slot, false);
         }
         assert_eq!(mailbox.extra, 0);
-        // The pipe stalls for five more captures. Keep all five, then
+        // The pipe stalls for nine more captures. Keep all nine, then
         // discard the oldest unread image on any further overrun.
-        for slot in 60..65 {
+        for slot in 60..69 {
             mailbox.publish(slot, (1, 1), &mut vec![slot as u8]);
         }
-        assert_eq!(mailbox.extra, 2);
+        assert_eq!(mailbox.extra, 6);
         assert_eq!(mailbox.first_evicted, None, "growing the mailbox discarded nothing");
         assert_eq!(mailbox.select(60, false).pixels, [60]);
-        for slot in 65..100 {
+        for slot in 69..100 {
             mailbox.publish(slot, (1, 1), &mut vec![slot as u8]);
         }
-        assert_eq!(mailbox.extra, 2);
+        assert_eq!(mailbox.extra, 6);
         assert_eq!(mailbox.first_evicted, Some(61));
-        assert_eq!(mailbox.select(61, false).pixels, [95]);
+        assert_eq!(mailbox.select(61, false).pixels, [91]);
         assert_eq!(mailbox.select(96, false).pixels, [96]);
         assert_eq!(mailbox.select(97, true).pixels, [99]);
     }
@@ -1906,14 +1938,14 @@ pub(crate) mod tests {
         let shared = LosslessShared::new(Arc::new(OnceLock::new()));
         let t0 = Instant::now();
         let mut writer = WriterFrame::new(t0, 30);
-        for slot in 10..=14 {
+        for slot in 10..=18 {
             shared.mailbox().publish(slot, (1, 1), &mut vec![slot as u8]);
         }
         writer.read(&shared, 1, frame_deadline(t0, 1, 30), false);
         assert_eq!(writer.pixels, [10]);
-        shared.mailbox().publish(15, (1, 1), &mut vec![15]);
+        shared.mailbox().publish(19, (1, 1), &mut vec![19]);
         assert_eq!(shared.mailbox().first_evicted, None);
-        shared.mailbox().publish(16, (1, 1), &mut vec![16]);
+        shared.mailbox().publish(20, (1, 1), &mut vec![20]);
         assert_eq!(shared.mailbox().first_evicted, Some(11));
         writer.read(&shared, 2, frame_deadline(t0, 2, 30), false);
         assert_eq!(writer.pixels, [12]);
@@ -1946,7 +1978,7 @@ pub(crate) mod tests {
         // A second pause lasts from 6 to 8 seconds. Only the earlier
         // evictions predate this pause by at least two seconds.
         shared.end.observe(at(240));
-        for slot in 240..=245 {
+        for slot in 240..=249 {
             publish(slot);
         }
         writer.read(&shared, 60, at(60), false);
@@ -2366,7 +2398,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_first_half_second_of_audio_is_enough_for_video_to_keep_flowing() {
+    fn the_first_100_ms_of_audio_are_enough_for_video_to_keep_flowing() {
         const FRAME_BYTES: usize = 256 * 256 * 4;
         let directory = TestDirectory::new();
         let (reader, mut audio) = io::pipe().unwrap();
@@ -2375,19 +2407,21 @@ pub(crate) mod tests {
         let mut video = child.take_stdin().unwrap();
         let (sender, accepted) = mpsc::channel();
         let writer = thread::spawn(move || {
-            for _ in 0..20 {
+            for _ in 0..15 {
                 video.write_all(&[0; FRAME_BYTES]).unwrap();
             }
             sender.send(()).unwrap();
         });
         audio.write_all(&wav_header(u32::MAX)).unwrap();
-        audio.write_all(&[0; 96_000]).unwrap();
+        let pcm: Vec<_> = (0..9_600_i16).flat_map(i16::to_le_bytes).collect();
+        audio.write_all(&pcm).unwrap();
         // The audio input stays open without more data, as in a live recording.
         let result = accepted.recv_timeout(Duration::from_secs(10));
         drop(audio);
         writer.join().unwrap();
         assert!(wait_for_child_timeout(&mut child, "test encode").unwrap().status.success());
         assert!(result.is_ok(), "FFmpeg held the video back until it had more audio");
+        assert_eq!(decode_pcm(&output.path), pcm);
     }
 
     #[test]
@@ -2719,17 +2753,17 @@ pub(crate) mod tests {
                 shared.end.observe(t0 + Duration::from_millis(tick * 500));
             }
             let resume = t0 + Duration::from_secs(8);
-            let slots = if stop_at_resume {
+            let oldest = if stop_at_resume {
                 // A retained image from before the pause remains eligible at slot 180.
                 // The last slot begins just before the second resume.
                 shared.end.end(resume + Duration::from_millis(10), None);
-                [180, 241, 242, 243, 245]
+                180
             } else {
                 shared.end.observe(resume);
                 shared.end.end(frame_deadline(t0, 244, FPS), None);
-                [241, 242, 243, 244, 245]
+                241
             };
-            for slot in extra_slot.into_iter().chain(slots) {
+            for slot in extra_slot.into_iter().chain([oldest]).chain(242..=249) {
                 mailbox.publish(slot, (16, 16), &mut vec![slot as u8; 16 * 16 * 4]);
             }
             drop(mailbox);
@@ -2752,7 +2786,7 @@ pub(crate) mod tests {
                     assert_eq!(frames.next().unwrap(), [gray; 16 * 16 * 3]);
                 }
             }
-            assert_eq!(frames.next().unwrap(), [245; 16 * 16 * 3]);
+            assert_eq!(frames.next().unwrap(), [249; 16 * 16 * 3]);
         }
     }
 
@@ -2764,7 +2798,7 @@ pub(crate) mod tests {
         publish_test_frame(&shared, t0);
         shared.end.observe(t0);
         // Even the first image was evicted. No previous pixels exist to repeat.
-        for slot in 40..=44 {
+        for slot in 40..=48 {
             shared.mailbox().publish(slot, (16, 16), &mut vec![slot as u8; 16 * 16 * 4]);
         }
         shared.end.end(frame_deadline(t0, 35, 30), None);
@@ -2777,14 +2811,14 @@ pub(crate) mod tests {
         assert_eq!(times.len(), 36);
         let mut frames = pixels.chunks_exact(16 * 16 * 3);
         assert!(frames.by_ref().take(35).all(|frame| frame == [40; 16 * 16 * 3]));
-        assert_eq!(frames.next().unwrap(), [44; 16 * 16 * 3]);
+        assert_eq!(frames.next().unwrap(), [48; 16 * 16 * 3]);
     }
 
     #[test]
     fn images_far_ahead_of_their_frames_are_reported_after_the_writer_catches_up() {
         for (last_slot, expected) in [
-            // A stall that kept only the images of slots 86 to 90 for frame 0.
-            (90, Some("seconds behind at stop, screen changes up to 2.9 seconds early). Video")),
+            // A stall that kept only the images of slots 82 to 90 for frame 0.
+            (90, Some("seconds behind at stop, screen changes up to 2.7 seconds early). Video")),
             // The same stall over a still screen.
             (0, None),
         ] {
@@ -2823,7 +2857,7 @@ pub(crate) mod tests {
                 thread::sleep(Duration::from_millis(10));
             }
             // Leave time to write each image long before its slot.
-            for slot in 200..=208 {
+            for slot in 200..=212 {
                 let mut pixels = if changed_slot == Some(slot) { vec![255; still.len()] } else { still.clone() };
                 shared.mailbox().publish(slot, (16, 16), &mut pixels);
                 thread::sleep(Duration::from_millis(100));

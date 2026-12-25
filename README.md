@@ -762,6 +762,8 @@ With an older FFmpeg the unfinished file is unplayable.
   place two closely timestamped updates in adjacent frames when the display
   is updating at the recording rate. If capture or encoding falls behind,
   the video may repeat images or skip intermediate changes.
+  Lossless recording can briefly skip changes at startup without a warning,
+  especially when recording audio.
 - **Lossless recordings are huge**: in one measured example, a 1080p60 recording of about 2 min 9 s
   was about 7.4GB (about 57MB/s). The size depends strongly on the screen content and can in theory
   approach the uncompressed size (about 370MB/s at 1080p60; Ut Video stores 3 bytes per pixel).
