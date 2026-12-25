@@ -1108,6 +1108,76 @@ await test("switching display hides the selected region", async () => {
   assert(hotkeyTarget() === null, "Hotkey kept another display's region");
 }, { setup: twoMonitors });
 
+function holdHotkeyTargetWrites() {
+  const writes = [];
+  let applied = hotkeyTarget();
+  mock.handlers.set("set_hotkey_target", ({ target }) => {
+    const write = deferred();
+    writes.push({ target, ...write });
+    return write.promise.then(() => { applied = target; });
+  });
+  return { writes, applied: () => applied };
+}
+
+for (const [latestMode, latestTarget] of [
+  ["monitor", { kind: "monitor", monitor_index: 1 }],
+  ["region", null],
+]) {
+  await test(`out-of-order hotkey writes restore the latest ${latestMode} selection`, async () => {
+    const { writes, applied } = holdHotkeyTargetWrites();
+    const windowTarget = { kind: "window", hwnd: 42 };
+    await click(modeRadio("window"));
+    await click(modeRadio(latestMode));
+    assert(writes.length === 2 && same(writes[0].target, windowTarget) && same(writes[1].target, latestTarget),
+      "The new selection waited for the old write");
+
+    writes[1].resolve();
+    await settle();
+    assert(same(applied(), latestTarget) && writes.length === 2, "The newest target was not applied or retried too soon");
+    writes[0].resolve();
+    await settle();
+    assert(same(applied(), windowTarget), "The fixture did not apply the older target last");
+    assert(writes.length === 3 && same(writes[2].target, latestTarget), "The overlap did not resend the current target once");
+
+    if (latestMode === "monitor") {
+      await click(modeRadio("region"));
+      assert(writes.length === 4 && writes[3].target === null, "A new selection waited for the resend");
+      writes[3].resolve();
+      await settle();
+      writes[2].resolve();
+      await settle();
+      assert(writes.length === 5 && writes[4].target === null, "The resend overlapped another selection without repairing it");
+    }
+    const count = writes.length;
+    writes.at(-1).resolve();
+    await settle();
+    assert(applied() === null && writes.length === count && !alerts().length, "The shortcut retained a stale target or kept resending");
+  });
+}
+
+await test("a rejected hotkey target write still permits repair and only the latest failure is shown", async () => {
+  const { writes } = holdHotkeyTargetWrites();
+  await click(modeRadio("window"));
+  await click(modeRadio("region"));
+  writes[1].resolve();
+  await settle();
+  writes[0].reject("An older target failed");
+  await settle();
+  assert(writes.length === 3 && writes[2].target === null && !alerts().length, "The old failure escaped or prevented the resend");
+  writes[2].reject("The current target could not be set");
+  await settle();
+  assert(writes.length === 3 && same(alerts(), ["The current target could not be set"]), "The resend failure was lost or retried");
+});
+
+await test("a single hotkey target change does not resend", async () => {
+  const { writes, applied } = holdHotkeyTargetWrites();
+  await click(modeRadio("window"));
+  assert(writes.length === 1, "A single selection did not send a target");
+  writes[0].resolve();
+  await settle();
+  assert(writes.length === 1 && same(applied(), { kind: "window", hwnd: 42 }), "A single write was resent or changed the target");
+});
+
 await test("empty window mode keeps the shortcut cleared after region mode", async () => {
   const monitor = { kind: "monitor", monitor_index: 1 };
   assert(same(hotkeyTarget(), monitor), "Monitor mode did not send its target");

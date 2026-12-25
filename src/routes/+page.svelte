@@ -342,6 +342,8 @@
   let lastSavedSessionSerial: number | undefined;
   // A number for ignoring a window list that a newer request has replaced.
   let windowRequest = 0;
+  let pendingHotkeyTargets = 0;
+  let hotkeyTargetsOverlapped = false;
   // The backend retains recording failures across polls. The visible alert can
   // already belong to a newer action, such as a failed region selection.
   let lastStatusError: string | null = null;
@@ -363,9 +365,8 @@
   $effect(() => {
     if (!initialized) return;
     // Never start on a hidden target when the record button has no selection.
-    void invoke("set_hotkey_target", { target: selectedTarget() ?? null }).catch((error) => {
-      errorMessage = formatError(error);
-    });
+    const target = selectedTarget() ?? null;
+    untrack(() => void publishHotkeyTarget(target));
   });
 
   // When the page is destroyed, restore the hotkey if a capture is in progress.
@@ -694,6 +695,25 @@
 
   function targetIsSelected() {
     return selectedTarget() !== undefined;
+  }
+
+  async function publishHotkeyTarget(target: CaptureTarget | null) {
+    pendingHotkeyTargets++;
+    if (pendingHotkeyTargets > 1) hotkeyTargetsOverlapped = true;
+    try {
+      await invoke("set_hotkey_target", { target });
+    } catch (error) {
+      // If these writes overlapped, report a failure only if the resend fails.
+      if (!disposed && !hotkeyTargetsOverlapped) errorMessage = formatError(error);
+    } finally {
+      pendingHotkeyTargets--;
+      // Tauri can apply the earlier write last. Reapply the current selection
+      // after the whole group settles, without delaying new selections.
+      if (pendingHotkeyTargets === 0 && hotkeyTargetsOverlapped) {
+        hotkeyTargetsOverlapped = false;
+        if (!disposed) void publishHotkeyTarget(selectedTarget() ?? null);
+      }
+    }
   }
 
   function replaceSettings(next: AppSettings, resetDrafts = false) {
