@@ -410,10 +410,12 @@ pxlspool-cli --help
     - On Linux, `start` waits for FFmpeg to report video frames and write a nonempty
       file. This wait counts toward `--max-duration`. If the time limit expires
       before video is ready, `start` fails and the reserved file may be incomplete.
-      On Windows, `start` waits for the encoder to take the first image, and fails if the
-      encoder does (for example, if HEVC is unavailable). After 2 seconds without an image,
-      for example from a minimized window, or when the encoder is very slow to start, the
-      reply comes first and the encoder can still fail later.
+      On Windows, `start` waits up to 2 seconds for the encoder to take the first
+      image. H.264 and HEVC encoder setup can extend the wait to 10 seconds in
+      total. During the wait, `start` fails if capture ends without an image or
+      the encoder fails (for example, if HEVC is unavailable). The wait counts
+      toward `--max-duration` and is capped by the time left. If the wait expires
+      without a result, `start` reports success and the encoder can still fail later.
       Check `status` or `stop` for the recording result. On Windows startup failure the app
       tries to remove the reserved MP4 only if it can verify that the file is still
       the same empty file. A file with content is kept.

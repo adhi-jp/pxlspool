@@ -258,9 +258,12 @@ impl AudioCapture {
     ) -> Result<Self, String> {
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
         let thread_stop = stop.clone();
-        let thread = thread::spawn(move || {
-            run_audio_thread(sink, error_sink, first_frame, thread_stop, ready_sender);
-        });
+        let thread = thread::Builder::new()
+            .name("pxlspool-audio".into())
+            .spawn(move || {
+                run_audio_thread(sink, error_sink, first_frame, thread_stop, ready_sender);
+            })
+            .map_err(|error| format!("Could not initialize the audio capture thread: {error}"))?;
 
         match ready_receiver.recv() {
             Ok(Ok(())) => Ok(Self { thread, stop }),

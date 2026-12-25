@@ -682,6 +682,8 @@ impl LosslessTail {
         fps: u32,
     ) -> Result<Self, String> {
         let paths = LosslessPaths::new(claim.path)?;
+        // Fail before creating a WAV even if no image has arrived yet.
+        let ffmpeg = ffmpeg_path()?;
         let writer_finished = Arc::new(AtomicBool::new(false));
         let writer_child = Arc::new(Mutex::new(None));
         let thread_shared = shared.clone();
@@ -701,6 +703,7 @@ impl LosslessTail {
                 run_writer(
                     thread_shared,
                     halt_handle,
+                    ffmpeg,
                     video_path,
                     thread_child,
                     audio_reader.recv().ok(),
@@ -1041,6 +1044,7 @@ fn frame_deadline(t0: Instant, frame_index: u64, fps: u32) -> Instant {
 fn run_writer(
     shared: LosslessShared,
     halt_handle: Arc<AtomicBool>,
+    ffmpeg: PathBuf,
     video_path: PathBuf,
     writer_child: Arc<Mutex<Option<FfmpegChildHandle>>>,
     audio_reader: Option<PipeReader>,
@@ -1061,7 +1065,7 @@ fn run_writer(
     }
 
     let input_options = shared.pace.input_options;
-    let mut child = match spawn_video_encoder(width, height, &video_path, audio_reader, fps, input_options) {
+    let mut child = match spawn_video_encoder(&ffmpeg, width, height, &video_path, audio_reader, fps, input_options) {
         Ok(child) => child,
         Err(error) => {
             report_writer_error(&shared, &halt_handle, error);
@@ -1268,6 +1272,7 @@ fn report_writer_error(
 }
 
 fn spawn_video_encoder(
+    ffmpeg: &Path,
     width: u32,
     height: u32,
     output: &Path,
@@ -1275,7 +1280,6 @@ fn spawn_video_encoder(
     fps: u32,
     input_options: &[&str],
 ) -> Result<FfmpegChild, String> {
-    let ffmpeg = ffmpeg_path()?;
     let mut command = Command::new(ffmpeg);
     command
         .args(["-hide_banner", "-loglevel", "error"])
@@ -1954,7 +1958,7 @@ pub(crate) mod tests {
         let directory = TestDirectory::new();
         let (reader, mut audio) = io::pipe().unwrap();
         let output = directory.0.join("live.mkv");
-        let mut child = spawn_video_encoder(256, 256, &output, Some(reader), 60, &[]).unwrap();
+        let mut child = spawn_video_encoder(&ffmpeg_path().unwrap(), 256, 256, &output, Some(reader), 60, &[]).unwrap();
         let mut video = child.take_stdin().unwrap();
         let (sender, accepted) = mpsc::channel();
         let writer = thread::spawn(move || {

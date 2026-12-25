@@ -10,6 +10,7 @@ const exactMessages = new Map([
   ["The selected X11 window is unavailable. Refresh the window list and select again", "選択した X11 ウィンドウを利用できません。一覧を更新して選び直してください。"],
   ["Resize the two-pixel window before recording lossless video", "1×2 または 2×1 ピクセルのウィンドウは、サイズを変更してからロスレスで録画してください。"],
   ["Not recording", "録画中ではありません。"],
+  ["Recording ended during startup", "開始処理中に録画が終了しました。"],
   ["Cannot restart while recording", "録画中は再起動できません。"],
   ["Could not start the new version: No update is ready", "更新の準備ができていないため、再起動できません。"],
   ["Could not start the new version: pxlspool is closing", "pxlspool の終了処理中は再起動できません。"],

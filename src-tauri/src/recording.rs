@@ -249,10 +249,7 @@ enum StartOrigin {
     Interactive,
     // CLI: to keep the focus where it is, minimize without activating another window,
     // and do not restore it at stop either.
-    Cli {
-        #[cfg(target_os = "linux")]
-        max_duration_secs: u64,
-    },
+    Cli { max_duration_secs: u64 },
 }
 
 // Whether the end of a recording may bring the main window to the front. An end that the CLI causes
@@ -1023,9 +1020,7 @@ impl ActiveCapture {
 
     // Whether the recording ended before anyone asked it to. Looks at the clock first.
     fn ended_early(&self) -> bool {
-        let end = self.end_boundary();
-        end.observe(Instant::now());
-        end.reason().is_some()
+        self.end_boundary().observe(Instant::now()).is_some()
     }
 
     // The first MP4 frame holds the lock while the encoder is set up.
@@ -1042,8 +1037,13 @@ impl ActiveCapture {
             Self::Lossy { control, .. } => {
                 let handler = control.callback();
                 let handler = handler.try_lock()?;
+                // A short capture can end with an image still waiting for the encoder.
+                if control.is_finished() && handler.timeline.is_none() {
+                    return Some(false);
+                }
                 handler.encoder_works()
             }
+            Self::Lossless { control, tail } if control.is_finished() && tail.never_received() => Some(false),
             Self::Lossless { tail, .. } => tail.encoder_works(),
         }
     }
@@ -1549,15 +1549,13 @@ fn start_recording_internal(
         ),
         StartOrigin::Cli { .. } => None,
     };
-    #[cfg(target_os = "linux")]
-    let result = {
-        let limit = match origin {
-            StartOrigin::Interactive => None,
-            StartOrigin::Cli { max_duration_secs } => Some(Duration::from_secs(max_duration_secs)),
-        };
-        linux::launch(target, settings, output, limit)
-            .map(|session| lifecycle.session = Some(session))
+    let limit = match origin {
+        StartOrigin::Interactive => None,
+        StartOrigin::Cli { max_duration_secs } => Some(Duration::from_secs(max_duration_secs)),
     };
+    #[cfg(target_os = "linux")]
+    let result = linux::launch(target, settings, output, limit)
+        .map(|session| lifecycle.session = Some(session));
     #[cfg(windows)]
     let cursor_capture = if settings.with_cursor {
         CursorCaptureSettings::WithCursor
@@ -1676,7 +1674,9 @@ fn start_recording_internal(
         };
     }
     #[cfg(windows)]
-    if let Some(error) = encoder_start_error(&mut lifecycle.session, FIRST_IMAGE_WAIT, ENCODER_SETUP_WAIT) {
+    if let Err(error) = accept_encoder_start(
+        &mut lifecycle.session, limit, FIRST_IMAGE_WAIT, ENCODER_SETUP_WAIT,
+    ) {
         lifecycle.record_start_error(error.clone());
         show_failure();
         return Err(error);
@@ -1704,29 +1704,50 @@ const FIRST_IMAGE_WAIT: Duration = Duration::from_secs(2);
 #[cfg(windows)]
 const ENCODER_SETUP_WAIT: Duration = Duration::from_secs(10);
 
+#[cfg(windows)]
+fn encoder_wait_limit(wait: Duration, max_duration: Option<Duration>, elapsed: Duration) -> Duration {
+    max_duration.map_or(wait, |duration| wait.min(duration.saturating_sub(elapsed)))
+}
+
 // Both formats start the encoder only with the first image. Report its failure as the failed
 // start that it is. A target without images, such as a minimized window, says nothing in time.
 #[cfg(windows)]
-fn encoder_start_error(
-    session: &mut Option<ActiveSession>,
+fn accept_encoder_start(
+    session_slot: &mut Option<ActiveSession>,
+    max_duration: Option<Duration>,
     image_limit: Duration,
     setup_limit: Duration,
-) -> Option<String> {
+) -> Result<(), String> {
+    let mut session = session_slot.take().ok_or("Recording ended during startup")?;
     let started = Instant::now();
-    let mut limit = image_limit;
+    let elapsed = started.saturating_duration_since(session.started_at);
+    let mut limit = encoder_wait_limit(image_limit, max_duration, elapsed);
+    let setup_limit = encoder_wait_limit(setup_limit, max_duration, elapsed);
     loop {
-        let capture = &session.as_ref()?.capture;
         // Keep the longer limit after the setup: the encoder can still refuse the first image.
-        if capture.encoder_in_setup() {
+        if session.capture.encoder_in_setup() {
             limit = setup_limit;
         }
-        match capture.encoder_works() {
-            Some(true) => return None,
-            Some(false) => return stop_session(session.take()?).err(),
-            None if started.elapsed() >= limit => return None,
-            None => std::thread::sleep(Duration::from_millis(10)),
+        match session.capture.encoder_works() {
+            Some(true) => break,
+            Some(false) => return Err(match stop_session(session) {
+                Ok(path) => format!("Recording failed: Recording ended during startup / Video saved: {path}"),
+                Err(error) => error,
+            }),
+            None => {
+                let wait = limit.saturating_sub(started.elapsed());
+                if wait.is_zero() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10).min(wait));
+            }
         }
     }
+    if let Some(log) = session.input_log.as_mut() {
+        log.activate(&session.output_path);
+    }
+    *session_slot = Some(session);
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1836,10 +1857,7 @@ where
         }
     }?;
     let session = session_slot.as_mut().expect("successful start installed a session");
-    if let Some(mut log) = input_log {
-        log.activate(&session.output_path);
-        session.input_log = Some(log);
-    }
+    session.input_log = input_log;
     let folder = session.output_path.parent().unwrap_or(Path::new("")).to_owned();
     let settings = recording_settings.clone();
     let end = end_boundary.clone();
@@ -2223,10 +2241,7 @@ pub(crate) fn start_for_cli(
         .state::<SettingsState>()
         .get()
         .with_overrides(overrides)?;
-    let origin = StartOrigin::Cli {
-        #[cfg(target_os = "linux")]
-        max_duration_secs,
-    };
+    let origin = StartOrigin::Cli { max_duration_secs };
     let (output, targets, warning) = {
         let mut lifecycle = state.lifecycle();
         let start_target = target
@@ -4373,20 +4388,26 @@ pub(crate) mod tests {
         let end_boundary = handler.end_boundary.clone();
         let control = CaptureControl::new(worker, halt, Arc::new(handler.into()));
         let callback = control.callback();
+        let capture = ActiveCapture::Lossy {
+            control,
+            keep_alive: KeepAlive::spawn(end_boundary, || true).unwrap(),
+            callback_finalizer: Box::new(move || HandlerOutcome {
+                mp4_id: None,
+                pipeline_error: callback.lock().pipeline_error.take(),
+                audio_error: None,
+                finish_error: None,
+                never_started: !saved,
+                mp4_closed: saved,
+            }),
+        };
+        test_session(capture, output)
+    }
+
+    #[cfg(windows)]
+    fn test_session(capture: ActiveCapture, output: &Path) -> ActiveSession {
         ActiveSession {
             input_log: None,
-            capture: ActiveCapture::Lossy {
-                control,
-                keep_alive: KeepAlive::spawn(end_boundary, || true).unwrap(),
-                callback_finalizer: Box::new(move || HandlerOutcome {
-                    mp4_id: None,
-                    pipeline_error: callback.lock().pipeline_error.take(),
-                    audio_error: None,
-                    finish_error: None,
-                    never_started: !saved,
-                    mp4_closed: saved,
-                }),
-            },
+            capture,
             audio: None,
             wav: None,
             output_path: output.to_owned(),
@@ -4395,6 +4416,18 @@ pub(crate) mod tests {
             awake: None,
             time_limit: None,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_closed_target_wins_over_the_time_limit_while_capture_is_exiting() {
+        let mut handler = idle_handler(EndBoundary::default());
+        handler.on_closed().unwrap();
+        let session = stand_in_session(handler, Path::new("demo.mp4"), true);
+        assert!(!session.capture.is_finished());
+        assert_eq!(session.capture.end_boundary().reason(), None);
+        assert_eq!(time_limit_stop(&session.capture).0, StopCause::Manual);
+        assert_eq!(stop_session(session), Ok("demo.mp4".to_string()));
     }
 
     #[cfg(windows)]
@@ -4526,9 +4559,106 @@ pub(crate) mod tests {
             while !control.is_finished() {
                 std::thread::yield_now();
             }
-            assert_eq!(stop_lossless_session(control, None, None, tail), Err(expected));
+            let capture = ActiveCapture::Lossless { control, tail: Box::new(tail) };
+            let mut session = Some(test_session(capture, &output));
+            let result = accept_encoder_start(&mut session, None, Duration::ZERO, Duration::ZERO);
+            if name == "saved" {
+                assert_eq!(result, Ok(()));
+                assert_eq!(stop_session(session.unwrap()), Err(expected));
+            } else {
+                assert_eq!(result, Err(expected));
+                assert!(session.is_none());
+            }
             assert_eq!(output.exists(), name == "saved");
             fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    fn finish_stand_in_capture(session: &ActiveSession) {
+        let ActiveCapture::Lossy { control, .. } = &session.capture else { unreachable!() };
+        control.halt_handle().store(true, Ordering::Relaxed);
+        while !control.is_finished() {
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_finished_capture_without_an_image_cannot_start_even_if_stop_returns_a_path() {
+        for (saved, error) in [
+            (false, "Failed to record: Could not receive any frames"),
+            (true, "Recording failed: Recording ended during startup / Video saved: demo.mp4"),
+        ] {
+            let session = stand_in_session(idle_handler(EndBoundary::default()), Path::new("demo.mp4"), saved);
+            finish_stand_in_capture(&session);
+            let mut session = Some(session);
+            assert_eq!(
+                accept_encoder_start(&mut session, None, Duration::ZERO, Duration::ZERO),
+                Err(error.to_string())
+            );
+            assert!(session.is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_an_accepted_start_writes_the_input_log_even_if_an_image_arrived() {
+        let directory = temporary_directory("encoder-start-log");
+        fs::create_dir_all(&directory).unwrap();
+        let output = directory.join("demo.mp4");
+        for failed in [true, false] {
+            let log = input_log::tests::test_log();
+            let mut handler = idle_handler(log.clock.end.clone());
+            let origin = Instant::now();
+            handler.first_frame = log.clock.origin.clone();
+            handler.first_frame.set(origin).unwrap();
+            handler.timeline = Some(timeline_from(origin, 0));
+            if failed {
+                handler.record_pipeline_error("encoder rejected the image".into());
+            }
+            let mut session = stand_in_session(handler, &output, !failed);
+            session.input_log = Some(log);
+            finish_stand_in_capture(&session);
+            let mut session = Some(session);
+            let result = accept_encoder_start(&mut session, None, Duration::ZERO, Duration::ZERO);
+            if failed {
+                assert_eq!(result, Err("Recording failed: encoder rejected the image".into()));
+                assert!(session.is_none());
+                assert!(!input_log::path(&output).exists());
+            } else {
+                // The capture ended while the first image was still pending. Timeout accepts it.
+                assert_eq!(result, Ok(()));
+                stop_session(session.unwrap()).unwrap();
+                assert!(input_log::path(&output).is_file());
+            }
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_cli_startup_wait_uses_only_the_time_left_since_session_start() {
+        let limit = Some(Duration::from_secs(3));
+        assert_eq!(encoder_wait_limit(FIRST_IMAGE_WAIT, limit, Duration::ZERO), FIRST_IMAGE_WAIT);
+        let elapsed = Duration::from_millis(2_500);
+        for wait in [FIRST_IMAGE_WAIT, ENCODER_SETUP_WAIT] {
+            assert_eq!(encoder_wait_limit(wait, None, elapsed), wait);
+            assert_eq!(encoder_wait_limit(wait, limit, elapsed), Duration::from_millis(500));
+            assert_eq!(encoder_wait_limit(wait, limit, Duration::from_secs(4)), Duration::ZERO);
+        }
+        for in_setup in [false, true] {
+            let mut current = stand_in_session(idle_handler(EndBoundary::default()), Path::new("demo.mp4"), false);
+            current.started_at = Instant::now() - Duration::from_secs(4);
+            let ActiveCapture::Lossy { control, .. } = &current.capture else { unreachable!() };
+            let callback = control.callback();
+            let mut session = Some(current);
+            let setup = in_setup.then(|| callback.lock());
+            let asked = Instant::now();
+            assert_eq!(accept_encoder_start(&mut session, limit, FIRST_IMAGE_WAIT, ENCODER_SETUP_WAIT), Ok(()));
+            drop(setup);
+            assert!(asked.elapsed() < Duration::from_secs(1), "waited past the limit, in setup: {in_setup}");
+            assert!(stop_session(session.unwrap()).is_err());
         }
     }
 
@@ -4556,8 +4686,8 @@ pub(crate) mod tests {
             wait.recv().unwrap();
             let asked = Instant::now();
             assert_eq!(
-                encoder_start_error(&mut session, image_limit, LONG).as_deref(),
-                Some("Recording failed: Failed to initialize the encoder: none"),
+                accept_encoder_start(&mut session, None, image_limit, LONG),
+                Err("Recording failed: Failed to initialize the encoder: none".to_string()),
                 "in setup: {in_setup}"
             );
             assert!(session.is_none());
@@ -4578,7 +4708,7 @@ pub(crate) mod tests {
             });
             wait.recv().unwrap();
             let asked = Instant::now();
-            assert_eq!(encoder_start_error(&mut session, SHORT, setup_limit), None);
+            assert_eq!(accept_encoder_start(&mut session, None, SHORT, setup_limit), Ok(()));
             assert!(asked.elapsed() < Duration::from_secs(1), "the start waited, in setup: {in_setup}");
             encoder.join().unwrap();
             assert!(stop_session(session.expect("the recording goes on")).is_err());
@@ -5619,7 +5749,8 @@ pub(crate) mod tests {
             ),
         ] {
             let directory = temporary_directory("lossless-start-error");
-            let claim = claim_output_file(Codec::Lossless, &directory.join("demo.mkv")).unwrap();
+            let output = directory.join("demo.mkv");
+            let claim = claim_output_file(Codec::Lossless, &output).unwrap();
             let shared = LosslessShared::new(Arc::new(OnceLock::new()));
             let halt = Arc::new(AtomicBool::new(false));
             let tail = LosslessTail::start(shared.clone(), halt.clone(), claim, false, 30).unwrap();
@@ -5629,7 +5760,13 @@ pub(crate) mod tests {
             }
             let handler = crate::lossless::tests::handler(shared);
             let control = CaptureControl::new(capture, halt, Arc::new(handler.into()));
-            assert_eq!(stop_lossless_session(control, None, None, tail), Err(expected.to_string()));
+            let capture = ActiveCapture::Lossless { control, tail: Box::new(tail) };
+            let mut session = Some(test_session(capture, &output));
+            assert_eq!(
+                accept_encoder_start(&mut session, None, Duration::ZERO, Duration::ZERO),
+                Err(expected.to_string())
+            );
+            assert!(session.is_none());
             fs::remove_dir_all(directory).unwrap();
         }
     }

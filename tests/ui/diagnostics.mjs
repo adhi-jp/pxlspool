@@ -44,6 +44,9 @@ export function checkDiagnostics(assert) {
     "2.3", early, tail,
   );
   const video = String.raw`\\server\共有\録画.mkv`;
+  const earlyStop = fromRust(recording, "Recording failed: Recording ended during startup / Video saved: {path}", video);
+  assert(savedVideoPath(earlyStop) === video && localizeDiagnostic(earlyStop, "ja") ===
+    `録画に失敗しました: 開始処理中に録画が終了しました。 / 動画の保存先: ${video}`, "Startup recovery path missing");
   const wav = video + ".audio.tmp.wav";
   const videoTemp = video + ".video.tmp.mkv";
   const temporary = fromRust(lossless, "{} / {}", videoTemp, wav);
