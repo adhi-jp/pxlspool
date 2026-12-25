@@ -36,6 +36,7 @@
 
   type Codec = "h264" | "hevc" | "lossless";
   type Preset = "low" | "standard" | "high";
+  const qualityOptions = ["low", "standard", "high", "custom"] as const;
   type CaptureMode = CaptureTarget["kind"];
 
   // Mirror Codec::bitrate in settings.rs, in kbps.
@@ -116,6 +117,27 @@
   let languageReady = $state(false);
   let locale = $derived(resolveLocale(settings.language, systemLocale));
   let messages = $derived(catalogs[locale]);
+  let languagePreference = $derived(settings.language ?? "system");
+  let languageOptions = $derived<Record<LanguagePreference, { label: string; lang?: Locale }>>({
+    system: { label: messages.systemLanguage },
+    en: { label: catalogs.en.languageName, lang: "en" },
+    ja: { label: catalogs.ja.languageName, lang: "ja" },
+  });
+  let codecLabels = $derived({
+    h264: `${messages.codecLabels.h264} (MP4)`,
+    hevc: `${messages.codecLabels.hevc} (MP4)`,
+    lossless: `${messages.codecLabels.lossless} (MKV)`,
+  });
+  let monitorSelectLabel = $derived.by(() => {
+    if (monitors.length === 0) return messages.noMonitors;
+    const monitor = monitors.find(({ index }) => index === selectedMonitorIndex);
+    return monitor ? messages.monitorOption(monitor) : messages.selectTarget.monitor;
+  });
+  let windowSelectLabel = $derived(
+    windows.length === 0
+      ? messages.noWindows
+      : windows.find(({ hwnd }) => hwnd === selectedWindowHwnd)?.title ?? messages.selectTarget.window,
+  );
   let saveDirDraft = $state("");
   let saveDirInput = $state<HTMLInputElement>();
   let bitrateDraft = $state("");
@@ -124,6 +146,7 @@
   let draftKbps = $derived(Number(bitrateDraft));
   let validBitrate = $derived(Number.isInteger(draftKbps) && draftKbps >= 500 && draftKbps <= 200000);
   let customBitrate = $derived(settings.video_bitrate_kbps !== undefined);
+  let qualityPreset = $derived<Preset | "custom">(customBitrate ? "custom" : settings.preset);
   let settingsLoaded = $state(false);
   let initialized = $state(false);
   let recording = $state(false);
@@ -287,11 +310,13 @@
     ].join(" · ");
   });
 
-  // Only on WebView2 with base-select support (Chromium 135+), place inside <select>
-  // a <button><selectedcontent>. Where it is unsupported, keep the traditional native select
-  // (older parsers discard a <button> inside <select>, so writing it directly in the template
-  // breaks the anchor resolution of Svelte).
+  // Older parsers discard buttons inside selects, breaking Svelte's anchor resolution.
+  // Insert the button only when the browser supports base-select.
   const supportsBaseSelect = CSS.supports("appearance", "base-select");
+
+  function frameRateLabel(fps: number) {
+    return `${fps} fps`;
+  }
 
   let recordingStartedAt = 0;
   let disposed = false;
@@ -1138,6 +1163,17 @@
   </button>
 {/snippet}
 
+{#snippet selectButton(label: string, lang?: Locale)}
+  {#if supportsBaseSelect}
+    <!-- WebView2 updates selectedcontent before change, triggering Svelte's observer
+         to restore the old value. Render the label from state in a stable span. -->
+    <button type="button">
+      <span class="select-label" {lang}>{label}</span>
+      <Icon name="chevronDown" />
+    </button>
+  {/if}
+{/snippet}
+
 <div class="app" class:localizing={!languageReady}>
   <TitleBar
     {messages}
@@ -1207,12 +1243,7 @@
                   bind:value={selectedMonitorIndex}
                   disabled={monitors.length === 0}
                 >
-                  {#if supportsBaseSelect}
-                    <button type="button">
-                      <selectedcontent></selectedcontent>
-                      <Icon name="chevronDown" />
-                    </button>
-                  {/if}
+                  {@render selectButton(monitorSelectLabel)}
                   {#if monitors.length === 0}
                     <option value={selectedMonitorIndex}>{messages.noMonitors}</option>
                   {:else}
@@ -1255,12 +1286,7 @@
                   bind:value={selectedWindowHwnd}
                   disabled={windows.length === 0}
                 >
-                  {#if supportsBaseSelect}
-                    <button type="button">
-                      <selectedcontent></selectedcontent>
-                      <Icon name="chevronDown" />
-                    </button>
-                  {/if}
+                  {@render selectButton(windowSelectLabel)}
                   {#if windows.length === 0}
                     <option value={selectedWindowHwnd}>{messages.noWindows}</option>
                   {:else}
@@ -1371,19 +1397,14 @@
             <label for="language">{messages.language}</label>
             <select
               id="language"
-              value={settings.language ?? "system"}
+              value={languagePreference}
               onchange={(event) =>
                 void changeSetting("language", event.currentTarget.value as LanguagePreference)}
             >
-              {#if supportsBaseSelect}
-                <button type="button">
-                  <selectedcontent></selectedcontent>
-                  <Icon name="chevronDown" />
-                </button>
-              {/if}
-              <option value="system">{messages.systemLanguage}</option>
-              <option value="en" lang="en">{catalogs.en.languageName}</option>
-              <option value="ja" lang="ja">{catalogs.ja.languageName}</option>
+              {@render selectButton(languageOptions[languagePreference].label, languageOptions[languagePreference].lang)}
+              {#each Object.entries(languageOptions) as [value, option] (value)}
+                <option {value} lang={option.lang}>{option.label}</option>
+              {/each}
             </select>
           </div>
 
@@ -1396,15 +1417,10 @@
                 onchange={(event) =>
                   void changeSetting("codec", event.currentTarget.value as Codec)}
               >
-                {#if supportsBaseSelect}
-                  <button type="button">
-                    <selectedcontent></selectedcontent>
-                    <Icon name="chevronDown" />
-                  </button>
-                {/if}
-                <option value="h264">{messages.codecLabels.h264} (MP4)</option>
-                <option value="hevc">{messages.codecLabels.hevc} (MP4)</option>
-                <option value="lossless">{messages.codecLabels.lossless} (MKV)</option>
+                {@render selectButton(codecLabels[settings.codec])}
+                {#each Object.entries(codecLabels) as [value, label] (value)}
+                  <option {value}>{label}</option>
+                {/each}
               </select>
             </div>
 
@@ -1412,21 +1428,15 @@
               <label for="preset">{messages.qualityPreset}</label>
               <select
                 id="preset"
-                value={customBitrate ? "custom" : settings.preset}
+                value={qualityPreset}
                 disabled={settings.codec === "lossless"}
                 onchange={(event) =>
                   void changeQuality(event.currentTarget.value as Preset | "custom")}
               >
-                {#if supportsBaseSelect}
-                  <button type="button">
-                    <selectedcontent></selectedcontent>
-                    <Icon name="chevronDown" />
-                  </button>
-                {/if}
-                <option value="low">{messages.presetLabels.low}</option>
-                <option value="standard">{messages.presetLabels.standard}</option>
-                <option value="high">{messages.presetLabels.high}</option>
-                <option value="custom">{messages.presetLabels.custom}</option>
+                {@render selectButton(messages.presetLabels[qualityPreset])}
+                {#each qualityOptions as value (value)}
+                  <option {value}>{messages.presetLabels[value]}</option>
+                {/each}
               </select>
             </div>
 
@@ -1438,14 +1448,10 @@
                 onchange={(event) =>
                   void changeSetting("fps", Number(event.currentTarget.value))}
               >
-                {#if supportsBaseSelect}
-                  <button type="button">
-                    <selectedcontent></selectedcontent>
-                    <Icon name="chevronDown" />
-                  </button>
-                {/if}
-                <option value={30}>30 fps</option>
-                <option value={60}>60 fps</option>
+                {@render selectButton(frameRateLabel(settings.fps))}
+                {#each [30, 60] as fps (fps)}
+                  <option value={fps}>{frameRateLabel(fps)}</option>
+                {/each}
               </select>
             </div>
           </div>
@@ -2036,21 +2042,18 @@
       border-color: var(--accent);
     }
 
-    /* The recording target selects show long external text (window titles and so on), so
-       avoid the base-select default display (wrapping and overflowing the box) and
-       show a single truncated line with <button><selectedcontent>.
+    /* The custom button keeps long target names on one truncated line.
        The UA rule `select > button:first-child { all: unset; display: contents;
        interactivity: inert !important }` gets overridden by the button rules above, so
        restore it here explicitly (the :disabled variant matches specificity, so the `button:disabled` rule
-       does not win over it when the fieldset is disabled).
-       The open/close icon is drawn with the SVG in this button, not with ::picker-icon */
+       does not win over it when the fieldset is disabled). */
     select > button,
     select > button:disabled {
       all: unset;
       display: contents;
     }
 
-    selectedcontent {
+    .select-label {
       min-width: 0;
       flex: 1 1 auto;
       overflow: hidden;

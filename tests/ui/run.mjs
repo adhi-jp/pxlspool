@@ -4,8 +4,10 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { runPickerTests } from "./pickers.mjs";
 
 if (process.platform !== "win32") throw new Error("Run this test with Windows Node in the build mirror (docs/development.md).");
+const edge = process.env.EDGE_PATH || "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
 let server;
 let receive;
 // Launch headless Edge once against the fixture and collect its single report: { forcedColors, tests }.
@@ -14,7 +16,7 @@ async function runPass(url, extraArgs = []) {
   let browser, deadline;
   try {
     const result = new Promise((ok) => { receive = ok; });
-    browser = spawn(process.env.EDGE_PATH || "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", [
+    browser = spawn(edge, [
       "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
       "--disable-background-networking", ...extraArgs, `--user-data-dir=${profile}`, url,
     ], { stdio: "ignore" });
@@ -59,12 +61,19 @@ try {
     server: { host: "127.0.0.1", port: 0, ws: false, watch: { ignored: ["**/src-tauri/**"] } },
   });
   await server.listen();
-  const url = `${server.resolvedUrls.local[0]}tests/ui/fixture.html`;
+  const base = `${server.resolvedUrls.local[0]}tests/ui/`;
+  const url = `${base}fixture.html`;
   // The second pass forces Windows contrast themes; the fixture runs only its forced-colors tests there.
   const normal = await runPass(url);
   const forced = await runPass(url, ["--force-high-contrast"]);
-  const tests = [...normal.tests, ...forced.tests.map((test) => ({ ...test, name: `[forced-colors] ${test.name}` }))];
+  const pickers = await runPickerTests(`${base}pickers.html`, edge);
+  const tests = [
+    ...normal.tests,
+    ...forced.tests.map((test) => ({ ...test, name: `[forced-colors] ${test.name}` })),
+    ...pickers,
+  ];
   console.log(JSON.stringify({ tests }, null, 2));
+  if (!pickers.length || pickers.some((test) => !test.ok)) process.exitCode = 1;
   for (const [label, report, expected] of [["normal", normal, false], ["forced-colors", forced, true]]) {
     if (report.forcedColors !== expected) {
       console.error(`The ${label} pass ran with forced colors ${report.forcedColors ? "active" : "inactive"}, expected ${expected ? "active" : "inactive"}.`);

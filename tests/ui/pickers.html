@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Picker interaction fixture</title>
+  <style>#app { height: 100%; }</style>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module">
+    import { mount } from "svelte";
+    import Page from "../../src/routes/+page.svelte";
+    import { mock } from "./tauri.mjs";
+
+    mock.handlers.set("system_locale", () => "ja");
+    mock.handlers.set("list_monitors", () => [
+      { index: 1, name: "メイン画面", width: 1920, height: 1080, primary: true },
+      { index: 2, name: "サブ画面", width: 2560, height: 1440 },
+    ]);
+    mock.handlers.set("list_windows", () => [
+      { hwnd: 42, title: "メモ帳" },
+      { hwnd: 43, title: "録画対象を切り替えたときに表示する長いウィンドウタイトル".repeat(4) },
+    ]);
+    window.pickerMock = mock;
+    mount(Page, { target: document.getElementById("app") });
+  </script>
+</body>
+</html>
