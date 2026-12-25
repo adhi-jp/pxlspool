@@ -233,7 +233,7 @@ impl Keys {
             Press::Down
         } else {
             // Another make while held is an autorepeat, never a new press.
-            if !(open && self.sent.contains(&key.id)) {
+            if !(open && fresh && self.sent.contains(&key.id)) {
                 return Ok(());
             }
             Press::Repeat
@@ -700,13 +700,15 @@ pub(crate) mod tests {
         press(4, true, true);
         press(5, true, false);
         press(6, true, true);
+        // An old repeat is just as ambiguous as an old press.
+        press(6, true, false);
         press(6, true, true);
         press(4, true, true);
         press(6, false, true);
         press(7, false, true);
         press(6, true, true);
         for id in [4, 5, 6, 7] {
-            window.key(&capture, at, key(id), false, false, true).unwrap();
+            window.key(&capture, at, key(id), false, false, false).unwrap();
         }
         let events: Vec<_> = rx.try_iter().map(|sample| match sample.event {
             Event::Key(key, press) => format!("{}{press:?}", key.id),
