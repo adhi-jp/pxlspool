@@ -6,7 +6,8 @@ use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, FALSE,
+    GetLastError, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY,
+    ERROR_SEM_TIMEOUT, FALSE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -14,7 +15,7 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
 use windows_sys::Win32::System::Pipes::{
-    GetNamedPipeServerProcessId, GetNamedPipeServerSessionId, WaitNamedPipeW,
+    GetNamedPipeServerProcessId, GetNamedPipeServerSessionId, PeekNamedPipe, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
@@ -164,16 +165,37 @@ async fn serve(app: &AppHandle, mut listener: Listener) -> std::io::Result<()> {
             continue;
         }
         // Requests are handled one at a time, in order.
-        if serve_connection(app, pipe).await {
+        let disconnected = disconnect_probe(&pipe);
+        if serve_connection(app, pipe, disconnected).await {
             break;
         }
     }
     let handle = app.clone();
-    answer_connected(&mut listener, move |request| handle_request(&handle, request)).await;
+    answer_connected(&mut listener, move |request| handle_request(&handle, request, &|| false)).await;
     // From here on a client finds no server, rather than one that exits without an answer.
     drop(listener);
     crate::close_from_cli(app);
     Ok(())
+}
+
+fn disconnect_probe(server: &NamedPipeServer) -> impl Fn() -> bool + Send + 'static {
+    let pipe = server.as_handle().try_clone_to_owned().ok();
+    move || {
+        pipe.as_ref().is_some_and(|pipe| {
+            let mut available = 0;
+            // SAFETY: pipe owns a live handle, available is writable, and no data buffer is requested.
+            unsafe {
+                PeekNamedPipe(
+                    pipe.as_raw_handle(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    &mut available,
+                    ptr::null_mut(),
+                ) == FALSE && GetLastError() == ERROR_BROKEN_PIPE
+            }
+        })
+    }
 }
 
 pub(super) async fn request_show(endpoint: &PipeEndpoint) -> Handoff {
@@ -331,6 +353,27 @@ mod tests {
             assert!(is_held(&endpoint.name).unwrap());
             let _client = ClientOptions::new().open(&endpoint.name).unwrap();
             assert!(is_held(&endpoint.name).unwrap());
+        });
+    }
+
+    #[test]
+    fn disconnect_probe_detects_when_the_cli_closes_the_pipe() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        tauri::async_runtime::block_on(async {
+            let endpoint = test_endpoint();
+            let server = endpoint.create(true).unwrap();
+            let client = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .security_qos_flags(SECURITY_IDENTIFICATION)
+                .open(&endpoint.name)
+                .unwrap();
+            tokio::time::timeout(GUARD, server.connect()).await.unwrap().unwrap();
+            let disconnected = disconnect_probe(&server);
+            assert!(!disconnected());
+            drop(client);
+            assert!(disconnected());
         });
     }
 

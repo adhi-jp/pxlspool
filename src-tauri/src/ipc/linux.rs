@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::io::ErrorKind;
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener as StdUnixListener;
 
 use rustix::net;
@@ -83,15 +84,32 @@ async fn serve(app: &AppHandle, mut listener: Listener) {
             }
         };
         // Serve one request at a time, including the response and drain.
-        if is_from_owner(&listener.endpoint, &stream) && serve_connection(app, stream).await {
-            break;
+        if is_from_owner(&listener.endpoint, &stream) {
+            let disconnected = disconnect_probe(&stream);
+            if serve_connection(app, stream, disconnected).await {
+                break;
+            }
         }
     }
     let handle = app.clone();
-    answer_connected(&mut listener, move |request| handle_request(&handle, request)).await;
+    answer_connected(&mut listener, move |request| handle_request(&handle, request, &|| false)).await;
     // From here on a client finds no server, rather than one that exits without an answer.
     drop(listener);
     crate::close_from_cli(app);
+}
+
+fn disconnect_probe(stream: &impl AsFd) -> impl Fn() -> bool + Send + 'static {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+    let fd = stream.as_fd().try_clone_to_owned().ok();
+    move || {
+        fd.as_ref().is_some_and(|fd| {
+            // A client can close its write side and still wait for the reply.
+            let mut fds = [PollFd::new(fd, PollFlags::empty())];
+            let timeout = Timespec { tv_sec: 0, tv_nsec: 0 };
+            poll(&mut fds, Some(&timeout)).is_ok() && fds[0].revents().contains(PollFlags::HUP)
+        })
+    }
 }
 
 fn is_from_owner(endpoint: &Endpoint, stream: &UnixStream) -> bool {
@@ -252,6 +270,20 @@ mod tests {
         let address = Endpoint { addr: endpoint.addr.clone(), uid: endpoint.uid };
         let _listener = listen_at(endpoint).ok().expect("the question left the name taken");
         assert!(is_held(&address).unwrap());
+    }
+
+    #[test]
+    fn disconnect_probe_accepts_a_client_that_only_closed_its_write_side() {
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream as StdUnixStream;
+
+        let (server, client) = StdUnixStream::pair().unwrap();
+        let disconnected = disconnect_probe(&server);
+        assert!(!disconnected());
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(!disconnected());
+        drop(client);
+        assert!(disconnected());
     }
 
     #[test]

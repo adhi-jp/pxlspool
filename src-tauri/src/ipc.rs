@@ -99,6 +99,7 @@ async fn wait_for_client<T>(app: &AppHandle, accept: impl Future<Output = T>) ->
 async fn serve_connection(
     app: &AppHandle,
     stream: impl AsyncRead + AsyncWrite + Unpin,
+    disconnected: impl Fn() -> bool + Send + 'static,
 ) -> bool {
     let deadlines = Deadlines {
         read_request: READ_REQUEST_TIMEOUT,
@@ -110,7 +111,7 @@ async fn serve_connection(
     if let Err(error) = exchange_with_exit(
         stream,
         &deadlines,
-        move |request| handle_request(&handle, request),
+        move |request| handle_request(&handle, request, &disconnected),
         || should_exit = true,
     )
     .await
@@ -252,7 +253,11 @@ fn parse_request(line: &[u8]) -> Result<Request, String> {
     }
 }
 
-fn handle_request(app: &AppHandle, request: Request) -> Result<Action, String> {
+fn handle_request(
+    app: &AppHandle,
+    request: Request,
+    disconnected: &dyn Fn() -> bool,
+) -> Result<Action, String> {
     match request {
         Request::Start {
             target,
@@ -279,6 +284,7 @@ fn handle_request(app: &AppHandle, request: Request) -> Result<Action, String> {
                 max_duration_secs,
                 &overrides,
                 output.as_deref(),
+                disconnected,
             )?;
             Ok(start_body(&output, settings, warning))
         }

@@ -244,12 +244,28 @@ pub(crate) fn pack_bgra_rows(
     Ok(())
 }
 
-enum StartOrigin {
+const CLI_DISCONNECTED: &str = "The CLI disconnected before recording could start";
+
+#[derive(Clone, Copy)]
+enum StartOrigin<'a> {
     // GUI and hotkey: minimize as the settings say, and restore it and bring it to the front at stop.
     Interactive,
     // CLI: to keep the focus where it is, minimize without activating another window,
     // and do not restore it at stop either.
-    Cli { max_duration_secs: u64 },
+    Cli {
+        max_duration_secs: u64,
+        output: Option<&'a Path>,
+        disconnected: &'a dyn Fn() -> bool,
+    },
+}
+
+impl StartOrigin<'_> {
+    fn check_connection(self) -> Result<(), String> {
+        match self {
+            Self::Cli { disconnected, .. } if disconnected() => Err(CLI_DISCONNECTED.to_string()),
+            _ => Ok(()),
+        }
+    }
 }
 
 // Whether the end of a recording may bring the main window to the front. An end that the CLI causes
@@ -1389,6 +1405,16 @@ impl RecordingState {
         }
     }
 
+    fn lifecycle_for_cli_start(
+        &self,
+        origin: StartOrigin<'_>,
+    ) -> Result<MutexGuard<'_, RecordingLifecycle>, String> {
+        let lifecycle = self.lifecycle();
+        // Another recording operation may have held the lock while the client disconnected.
+        origin.check_connection()?;
+        Ok(lifecycle)
+    }
+
     // The global shortcut can fire before the GUI publishes its initial selection.
     fn hotkey_start_target(&self) -> Result<StartTarget, String> {
         match self.hotkey_target.lock() {
@@ -1520,7 +1546,6 @@ pub fn start_recording(
         start_recording_internal(
             StartTarget::Selected(target),
             &settings,
-            None,
             StartOrigin::Interactive,
             lifecycle,
             &app,
@@ -1529,12 +1554,10 @@ pub fn start_recording(
     })
 }
 
-// If output is None, create the file in the save folder with an automatic name.
 fn start_recording_internal(
     target: StartTarget,
     settings: &AppSettings,
-    output: Option<&Path>,
-    origin: StartOrigin,
+    origin: StartOrigin<'_>,
     lifecycle: &mut RecordingLifecycle,
     app: &AppHandle,
 ) -> Result<RecordingTargets, String> {
@@ -1581,10 +1604,10 @@ fn start_recording_internal(
     };
     let limit = match origin {
         StartOrigin::Interactive => None,
-        StartOrigin::Cli { max_duration_secs } => Some(Duration::from_secs(max_duration_secs)),
+        StartOrigin::Cli { max_duration_secs, .. } => Some(Duration::from_secs(max_duration_secs)),
     };
     #[cfg(target_os = "linux")]
-    let result = linux::launch(target, settings, output, limit)
+    let result = linux::launch(target, settings, origin, limit)
         .map(|session| lifecycle.session = Some(session));
     #[cfg(windows)]
     let cursor_capture = if settings.with_cursor {
@@ -1606,7 +1629,7 @@ fn start_recording_internal(
                 None,
                 cursor_capture,
                 settings,
-                output,
+                origin,
                 &mut lifecycle.session,
             )
         }
@@ -1624,7 +1647,7 @@ fn start_recording_internal(
                 None,
                 cursor_capture,
                 settings,
-                output,
+                origin,
                 &mut lifecycle.session,
             )
         }
@@ -1655,7 +1678,7 @@ fn start_recording_internal(
                 Some(region),
                 cursor_capture,
                 settings,
-                output,
+                origin,
                 &mut lifecycle.session,
             )
         }
@@ -1668,7 +1691,7 @@ fn start_recording_internal(
                 None,
                 cursor_capture,
                 settings,
-                output,
+                origin,
                 &mut lifecycle.session,
             )
         }
@@ -1807,7 +1830,7 @@ fn launch_for_item<T>(
     region: Option<CaptureRegion>,
     cursor_capture: CursorCaptureSettings,
     recording_settings: &AppSettings,
-    output: Option<&Path>,
+    origin: StartOrigin<'_>,
     session_slot: &mut Option<ActiveSession>,
 ) -> Result<(), String>
 where
@@ -1817,7 +1840,7 @@ where
         .then(|| InputLog::start(target, recording_settings.fps))
         .transpose()?;
     let clock = input_log.as_ref().map(|log| log.clock.clone());
-    let claim = claim_output(recording_settings, output)?;
+    let claim = claim_output(recording_settings, origin)?;
     let first_frame = clock.as_ref().map(|c| c.origin.clone()).unwrap_or_default();
     let end_boundary = clock.as_ref().map(|c| c.end.clone()).unwrap_or_default();
     let mut dimensions: Box<dyn Fn() -> Option<(u32, u32)> + Send> = Box::new(|| None);
@@ -2271,15 +2294,16 @@ pub(crate) fn start_for_cli(
     max_duration_secs: u64,
     overrides: &RecordingOverrides,
     output: Option<&Path>,
+    disconnected: &dyn Fn() -> bool,
 ) -> Result<(PathBuf, RecordingTargets, Option<String>), String> {
     let state = app.state::<RecordingState>();
     let settings = app
         .state::<SettingsState>()
         .get()
         .with_overrides(overrides)?;
-    let origin = StartOrigin::Cli { max_duration_secs };
+    let origin = StartOrigin::Cli { max_duration_secs, output, disconnected };
     let (output, targets, warning) = {
-        let mut lifecycle = state.lifecycle();
+        let mut lifecycle = state.lifecycle_for_cli_start(origin)?;
         let start_target = target
             .clone()
             .map_or(StartTarget::PrimaryMonitor, StartTarget::Selected);
@@ -2288,7 +2312,6 @@ pub(crate) fn start_for_cli(
         let targets = start_recording_internal(
             start_target,
             &settings,
-            output,
             origin,
             &mut lifecycle,
             app,
@@ -2621,7 +2644,6 @@ fn toggle_after_press(
                 Ok(target) => start_recording_internal(
                     target,
                     &settings,
-                    None,
                     StartOrigin::Interactive,
                     &mut lifecycle,
                     app,
@@ -2699,10 +2721,14 @@ fn log_exists(video: &Path) -> Result<bool, String> {
     }
 }
 
-fn claim_output(settings: &AppSettings, output: Option<&Path>) -> Result<OutputClaim, String> {
-    match output {
-        Some(output) => claim_explicit_output(settings.codec, output, settings.with_input_log),
-        None => create_output_path(settings.codec, &settings.save_dir, settings.with_input_log),
+fn claim_output(settings: &AppSettings, origin: StartOrigin<'_>) -> Result<OutputClaim, String> {
+    // Target resolution, input-log setup, or finalizing an ended recording can take time.
+    origin.check_connection()?;
+    match origin {
+        StartOrigin::Cli { output: Some(output), .. } => {
+            claim_explicit_output(settings.codec, output, settings.with_input_log)
+        }
+        _ => create_output_path(settings.codec, &settings.save_dir, settings.with_input_log),
     }
 }
 
@@ -3556,6 +3582,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_cli_start_checks_for_disconnect_after_waiting_for_the_recording_lock() {
+        let state = RecordingState::default();
+        let mut lifecycle = state.lifecycle();
+        lifecycle.retain_completion(&Ok("previous.mp4".to_string()), StopCause::Manual);
+        let before = serde_json::to_value(lifecycle.snapshot()).unwrap();
+        let disconnected = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let (starting, started) = mpsc::channel();
+            let state = &state;
+            let disconnected = &disconnected;
+            let request = scope.spawn(move || {
+                starting.send(()).unwrap();
+                let check = || disconnected.load(Ordering::Acquire);
+                let origin = StartOrigin::Cli {
+                    max_duration_secs: 5,
+                    output: None,
+                    disconnected: &check,
+                };
+                state.lifecycle_for_cli_start(origin).map(drop)
+            });
+            started.recv().unwrap();
+            disconnected.store(true, Ordering::Release);
+            drop(lifecycle);
+            assert_eq!(request.join().unwrap(), Err(CLI_DISCONNECTED.to_string()));
+        });
+
+        assert_eq!(serde_json::to_value(state.lifecycle().snapshot()).unwrap(), before);
+    }
+
+    #[test]
     fn closing_begins_once_with_the_completion_count_at_that_time() {
         let state = RecordingState::default();
         let saved = Ok("C:\\Recordings\\pxlspool.mp4".to_string());
@@ -4052,15 +4109,47 @@ pub(crate) mod tests {
         let log = directory.join("pxlspool_stamp.mp4.input.jsonl");
         fs::write(&log, b"existing").unwrap();
         let mut settings = AppSettings { codec: Codec::H264, with_input_log: true, ..AppSettings::default() };
-        assert_eq!(claim_output(&settings, Some(&video)).unwrap_err(), output_exists_error(&log));
+        let origin = StartOrigin::Cli {
+            max_duration_secs: 5,
+            output: Some(&video),
+            disconnected: &|| false,
+        };
+        assert_eq!(claim_output(&settings, origin).unwrap_err(), output_exists_error(&log));
         assert!(!video.exists());
         let claim = reserve_automatic_output(Codec::H264, &directory, "stamp", true).unwrap();
         assert_eq!(claim.path, directory.join("pxlspool_stamp_2.mp4"));
         drop(claim);
         settings.with_input_log = false;
-        assert_eq!(claim_output(&settings, Some(&video)).unwrap().path, video);
+        assert_eq!(claim_output(&settings, origin).unwrap().path, video);
         assert_eq!(fs::read(log).unwrap(), b"existing");
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_cli_that_disconnects_after_the_first_check_reserves_no_output_or_log() {
+        use std::cell::Cell;
+
+        let directory = temporary_directory("disconnected-cli");
+        let output = directory.join("recording.mp4");
+        let settings = AppSettings { codec: Codec::H264, with_input_log: true, ..AppSettings::default() };
+        let state = RecordingState::default();
+        let disconnected = Cell::new(false);
+        let check = || {
+            assert!(!state.is_idle(), "the start check must hold the recording lock");
+            disconnected.get()
+        };
+        let origin = StartOrigin::Cli {
+            max_duration_secs: 5,
+            output: Some(&output),
+            disconnected: &check,
+        };
+        let _lifecycle = state.lifecycle_for_cli_start(origin).unwrap();
+
+        disconnected.set(true);
+        assert_eq!(claim_output(&settings, origin).unwrap_err(), CLI_DISCONNECTED);
+        assert!(!output.exists());
+        assert!(!input_log::path(&output).exists());
+        assert!(!directory.exists());
     }
 
     #[test]
@@ -6168,7 +6257,11 @@ pub(crate) mod tests {
                 region,
                 CursorCaptureSettings::WithoutCursor,
                 &settings,
-                Some(output),
+                StartOrigin::Cli {
+                    max_duration_secs: u64::MAX,
+                    output: Some(output),
+                    disconnected: &|| false,
+                },
                 &mut session,
             )
             .unwrap();

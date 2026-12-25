@@ -14,7 +14,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rustix::process;
 
 use crate::input_log::{Clock, EndGuard, InputLog, Target};
-use super::{finish_recording, claim_output, write_rate, ActiveSession, AppSettings, Codec, OutputClaim, StartTarget};
+use super::{
+    claim_output, finish_recording, write_rate, ActiveSession, AppSettings, Codec, OutputClaim,
+    StartOrigin, StartTarget,
+};
 use crate::disk;
 use crate::x11::{self, Source, TargetWatch};
 
@@ -73,7 +76,7 @@ impl ActiveCapture {
 pub(super) fn launch(
     target: StartTarget,
     settings: &AppSettings,
-    output: Option<&Path>,
+    origin: StartOrigin<'_>,
     limit: Option<Duration>,
 ) -> Result<ActiveSession, String> {
     let source = x11::resolve(match &target {
@@ -97,7 +100,7 @@ pub(super) fn launch(
     } else {
         None
     };
-    let output = Arc::new(claim_output(settings, output)?);
+    let output = Arc::new(claim_output(settings, origin)?);
     let low_space = Arc::new(AtomicBool::new(false));
     let started_at = Instant::now();
     let capture = start(

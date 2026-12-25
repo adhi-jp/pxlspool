@@ -562,6 +562,10 @@ $r.saved_path
   meanwhile, they fail at once with its exit status. Opening the app normally at
   any point shows the window, enables the configured hotkey and keeps the
   app open after `stop`. An already open app also stays open.
+- Wait for the `start` response. If the app detects that the CLI has fully
+  disconnected before it reserves the output file, it can cancel the start.
+  Recording can continue if the CLI disconnects after that check. Use `status`
+  before retrying.
 - A CLI-only instance exits on `stop`. The CLI waits up to 10 seconds for
   exit after receiving the result. If it cannot confirm exit, it warns on
   stderr and still prints the recording result on stdout.

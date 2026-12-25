@@ -152,6 +152,7 @@ export function checkDiagnostics(assert) {
     [fromRust(update, "Could not start the new version: {detail}", fromRust(update, "pxlspool is closing")), "pxlspool の終了処理中は再起動できません。"],
     [fromRust(update, "Could not open the release page: {error}", errorDetail), `ダウンロードページを開けませんでした: ${errorDetail}`],
     [oldWindows, oldWindowsJa],
+    [fromRust(recording, "The CLI disconnected before recording could start"), "録画の開始前に CLI の接続が切れました。"],
     [`Could not start recording: ${oldWindows}`, `録画を開始できませんでした: ${oldWindowsJa}`],
     [failedSave, `設定を保存できませんでした: ${errorDetail}`],
     [fromRust(hotkey, "A hotkey must include Ctrl, Alt, Shift, or Win (F13 to F24 can be used alone)"), "Ctrl、Alt、Shift、Win のいずれかが必要です（F13～F24 は単独で使用できます）"],
