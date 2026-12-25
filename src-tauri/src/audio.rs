@@ -30,8 +30,8 @@ const HYSTERESIS_SAMPLES: u64 = 480;
 const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MIN_REPORTED_OUTAGE: Duration = Duration::from_secs(2);
 
-// The threads of a recording look at the clock many times a second. If none of them did
-// for this long, none of them ran.
+// All recording threads share this clock. A single slow writer cannot signal a pause.
+const PAUSE_GAP: Duration = Duration::from_secs(1);
 const SUSPEND_GAP: Duration = Duration::from_secs(30);
 const SUSPENDED: &str = "The system or the app was suspended";
 
@@ -50,6 +50,8 @@ pub struct VideoEnd {
 #[derive(Default)]
 struct Observed {
     last: Option<Instant>,
+    // Last observation before the most recent short pause and first one after it.
+    latest_pause: Option<(Instant, Instant)>,
     // Why the recording ended before anyone asked it to.
     reason: Option<&'static str>,
 }
@@ -78,12 +80,21 @@ impl VideoEnd {
         self.lock().reason
     }
 
+    pub(crate) fn latest_pause(&self) -> Option<(Instant, Instant)> {
+        self.lock().latest_pause
+    }
+
     fn advance(&self, now: Instant) -> MutexGuard<'_, Observed> {
         let mut observed = self.lock();
         let last = observed.last.unwrap_or(now);
-        if self.at.get().is_none() && now.saturating_duration_since(last) >= SUSPEND_GAP {
-            let _ = self.at.set(last);
-            observed.reason = Some(SUSPENDED);
+        if self.at.get().is_none() {
+            let gap = now.saturating_duration_since(last);
+            if gap >= SUSPEND_GAP {
+                let _ = self.at.set(last);
+                observed.reason = Some(SUSPENDED);
+            } else if gap >= PAUSE_GAP {
+                observed.latest_pause = Some((last, now));
+            }
         }
         observed.last = Some(last.max(now));
         observed
@@ -1335,6 +1346,27 @@ mod tests {
     }
 
     #[test]
+    fn only_a_shared_pause_before_the_end_updates_the_latest_pause() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let end = VideoEnd::default();
+        end.observe(at(0));
+        end.observe(at(999));
+        assert_eq!(end.latest_pause(), None);
+        assert_eq!(end.observe(at(1_999)), None);
+        assert_eq!(end.latest_pause(), Some((at(999), at(1_999))));
+        // An older observation cannot move the clock back and cause a false pause.
+        end.observe(at(500));
+        end.observe(at(2_998));
+        assert_eq!(end.latest_pause(), Some((at(999), at(1_999))));
+        // Stop can be the first observer after another pause.
+        assert_eq!(end.end(at(3_998), None), at(3_998));
+        assert_eq!(end.latest_pause(), Some((at(2_998), at(3_998))));
+        end.observe(at(6_000));
+        assert_eq!(end.latest_pause(), Some((at(2_998), at(3_998))));
+    }
+
+    #[test]
     fn only_a_long_time_without_any_look_at_the_clock_ends_a_recording() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
@@ -1344,6 +1376,7 @@ mod tests {
             assert_eq!(end.observe(at(tick * 100)), None);
         }
         assert_eq!(end.observe(at(629_899)), None);
+        assert_eq!(end.latest_pause(), Some((at(599_900), at(629_899))));
         // A time read before another thread reported a later one changes nothing.
         assert_eq!(end.observe(at(600_000)), None);
         assert_eq!(end.end(at(630_000), None), at(630_000));
@@ -1359,6 +1392,7 @@ mod tests {
             assert_eq!(end.observe(at(31_000)), Some(&at(1_000)));
             assert_eq!(end.end(at(31_001), Some("another reason")), at(1_000));
             assert_eq!(end.reason(), Some(SUSPENDED));
+            assert_eq!(end.latest_pause(), None);
         }
 
         // A requested end stays, with its reason, even if a gap follows.

@@ -136,7 +136,14 @@ On Windows, pxlspool requests that the system stay awake during recording.
 The display may still turn off, and manual sleep and closing the lid still work.
 On Linux, check your desktop's sleep settings before a long recording.
 A suspend or a pause of the app of 30 seconds or more ends the recording there.
-The video up to that point is normally kept. A shorter gap shows as a still picture.
+The video up to that point is normally kept. A shorter gap usually shows as a still picture.
+On Windows, if a pause lasts at least 1 second but less than 30 seconds,
+lossless recording fills the gap with the last image from before the pause
+if that image is still available.
+While the app catches up after resuming, screen changes can still be skipped
+or appear early. If you stop right after a pause, the app reports an error
+when it is still at least 2 seconds behind, even if it then catches up.
+The end of the video can be missing if it cannot catch up in time.
 On Linux, a clock change of 30 seconds or more also ends the recording. A smaller step
 forward shows as a still picture. A smaller step back loses as much footage as the clock
 was set back.
@@ -761,8 +768,13 @@ With an older FFmpeg the unfinished file is unplayable.
   for a second copy of the video.
   If recovery fails, the app tries to save the video at the output path and
   leaves the WAV alongside it. The video may already contain part of the audio.
-  If encoding cannot keep up (high resolution or frame rate), the video stays saved. An error is reported
-  at stop when the recording ended up 2 seconds or more off (see "When ok:false still leaves a file" above).
+  If encoding cannot keep up, the app saves what it can. It reports an error
+  if it is at least 2 seconds behind at stop, if a screen change appears
+  at least 2 seconds early, or if any frames are missing from the end.
+  If the app paused briefly, the message mentions it. The app also reports
+  possible missing screen changes if it had to repeat an image after
+  discarding a frame captured at least 2 seconds before the pause.
+  See "When ok:false still leaves a file" above.
 - **Long lossless recordings with audio** use a temporary 48 kHz, 16-bit stereo
   PCM WAV. Its 4 GiB limit is reached after about 6 hours and 13 minutes. Video continues, but
   no more audio is written and stopping reports the audio error.

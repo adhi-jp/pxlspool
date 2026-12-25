@@ -180,11 +180,16 @@ function localizeMessage(message: string, unwrap = true): string {
     return `録画ファイルが 4 GiB を超える見込みです（上限の ${size[2]} 秒で約 ${size[1]} GiB）。--max-duration を見直してください。`;
   }
 
-  const lag = /^Lossless encoding could not keep up with the recording \((\d+\.\d) seconds behind at stop(?:, screen changes up to (\d+\.\d) seconds early)?(?:, and the last (\d+\.\d) seconds were not saved)?\)\. Video and audio may be out of sync$/.exec(message);
+  const lag = /^Lossless encoding could not keep up with the recording \((\d+\.\d) seconds behind at stop(?:, screen changes up to (\d+\.\d) seconds early)?(?:(, the app paused briefly)(, some screen changes before the pause may be missing)?)?(?:, and (?:the last (\d+\.\d) seconds were not saved|(less than 0\.1 seconds of video was lost at the end)))?\)\. Video and audio may be out of sync$/.exec(message);
   if (lag) {
-    const early = lag[2] === undefined ? "" : `画面の変化が最大 ${lag[2]} 秒早く記録されました。`;
-    const tail = lag[3] === undefined ? "" : `末尾の ${lag[3]} 秒は保存されませんでした。`;
-    return `ロスレスエンコードが録画に追いつきませんでした（停止時点で ${lag[1]} 秒の遅れ）。${early}${tail}映像と音声がずれている可能性があります。`;
+    const [, behind, lead, paused, missing, seconds, shortTail] = lag;
+    const early = lead ? `画面の変化が最大 ${lead} 秒早く記録されました。` : "";
+    const pause = paused ? "アプリの動作が一時的に止まりました。" : "";
+    const missed = missing ? "中断前の画面の変化が一部記録されなかった可能性があります。" : "";
+    const tail = shortTail || seconds === "0.0"
+      ? "末尾の 0.1 秒未満の映像は保存されませんでした。"
+      : seconds ? `末尾の ${seconds} 秒は保存されませんでした。` : "";
+    return `ロスレスエンコードが録画に追いつきませんでした（停止時点で ${behind} 秒の遅れ）。${early}${pause}${missed}${tail}映像と音声がずれている可能性があります。`;
   }
 
   const network = /^The current H\.264\/HEVC encoder cannot save directly to a network save location \((.+)\)\. Specify a path on a local drive or choose Lossless \(--codec lossless\)$/.exec(message);

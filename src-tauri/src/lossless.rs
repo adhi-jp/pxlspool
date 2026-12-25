@@ -95,6 +95,10 @@ struct FrameMailbox {
     frames: [CapturedFrame; 5],
     extra: usize,
     last_read: Option<u128>,
+    // The fallback can consume a future image before last_read reaches its slot.
+    taken_early: u64,
+    // Oldest unread slot discarded since the writer last took an image.
+    first_evicted: Option<u128>,
 }
 
 #[derive(Default)]
@@ -118,12 +122,12 @@ impl FrameMailbox {
             // at most two extra images and at most 64 MiB of extra pixels.
             let depth = 3 + self.extra;
             let oldest = &self.frames[depth - 1];
-            if depth < self.frames.len()
-                && oldest.sequence != 0
-                && self.last_read.is_none_or(|read| oldest.slot > read)
-                && staging.len() <= (64 * 1024 * 1024) / (self.extra + 1)
-            {
-                self.extra += 1;
+            if oldest.sequence != 0 && self.last_read.is_none_or(|read| oldest.slot > read) {
+                if depth < self.frames.len() && staging.len() <= (64 * 1024 * 1024) / (self.extra + 1) {
+                    self.extra += 1;
+                } else if oldest.sequence != self.taken_early {
+                    self.first_evicted.get_or_insert(oldest.slot);
+                }
             }
             self.frames[..3 + self.extra].rotate_right(1);
         }
@@ -1181,6 +1185,64 @@ fn frame_deadline(t0: Instant, frame_index: u64, fps: u32) -> Instant {
         .unwrap_or_else(Instant::now)
 }
 
+struct WriterFrame {
+    t0: Instant,
+    fps: u32,
+    sequence: u64,
+    pixels: Vec<u8>,
+    // Largest lead of a changed image at or above the reporting threshold.
+    early_slots: u128,
+    missed_before_pause: bool,
+}
+
+impl WriterFrame {
+    fn new(t0: Instant, fps: u32) -> Self {
+        Self {
+            t0,
+            fps,
+            sequence: 0,
+            pixels: Vec::new(),
+            early_slots: 0,
+            missed_before_pause: false,
+        }
+    }
+
+    fn read(&mut self, shared: &LosslessShared, index: u64, deadline: Instant, last: bool) {
+        let mut mailbox = shared.mailbox();
+        let selected = mailbox.select(u128::from(index), last);
+        let lead = selected.slot.saturating_sub(u128::from(index));
+        // Read the clock under the mailbox lock so we see any resume that
+        // capture observed before publishing the selected image.
+        let hold = if !last && lead > 0 && !self.pixels.is_empty() {
+            shared.end.latest_pause().filter(|&(_, resume)| deadline < resume)
+        } else {
+            None
+        };
+        if let Some((before, _)) = hold {
+            // Repeat our image until the latest resume. An unread eviction
+            // during catch-up may predate a second pause, so keep it until
+            // we actually take a new image.
+            if let Some(slot) = mailbox.first_evicted {
+                let at = frame_deadline(self.t0, u64::try_from(slot).unwrap_or(u64::MAX), self.fps);
+                self.missed_before_pause |= before.saturating_duration_since(at) >= WRITER_LAG_NOTE_THRESHOLD;
+            }
+            return;
+        }
+        if selected.take_for_writer(&mut self.sequence, &mut self.pixels) {
+            if lead > 0 {
+                // The swap left our previous image in the slot. An empty buffer
+                // before the first image counts as a change.
+                let reported_slots = u128::from(self.fps) * u128::from(WRITER_LAG_NOTE_THRESHOLD.as_secs());
+                if !last && lead >= reported_slots && selected.pixels != self.pixels {
+                    self.early_slots = self.early_slots.max(lead);
+                }
+                mailbox.taken_early = self.sequence;
+            }
+            mailbox.first_evicted = None;
+        }
+    }
+}
+
 fn run_writer(
     shared: LosslessShared,
     halt_handle: Arc<AtomicBool>,
@@ -1236,8 +1298,7 @@ fn run_writer(
         }
     };
 
-    let mut sequence = 0;
-    let mut frame = Vec::new();
+    let mut frame = WriterFrame::new(t0, fps);
     let mut frame_index = 0_u64;
     let mut stop_at = shared.writer_stop_instant();
     let mut stop_catch_up_frames = 0_u32;
@@ -1245,10 +1306,6 @@ fn run_writer(
     // How far the next frame to write was behind the stop time when the stop was first seen.
     // Lag that was made up along the way, such as the lag from waiting for ffmpeg to start, is not included.
     let mut backlog_at_stop = None;
-    // How many slots after its own time a changed image was captured, at most, from the reporting threshold up.
-    // An unchanged picture adds nothing, however far behind the writer is, even if it was captured again.
-    let mut early_slots = 0;
-    let reported_slots = u128::from(fps) * u128::from(WRITER_LAG_NOTE_THRESHOLD.as_secs());
     // The length of the tail that could not be written when catching up at stop was cut off.
     let mut uncovered_tail = None;
     let mut write_error = None;
@@ -1287,18 +1344,8 @@ fn run_writer(
             // image. Later callbacks see the stop and publish nothing.
             drop(shared.publishing());
         }
-        {
-            let mut mailbox = shared.mailbox();
-            let selected = mailbox.select(u128::from(frame_index), last);
-            let lead = selected.slot.saturating_sub(u128::from(frame_index));
-            let new = selected.take_for_writer(&mut sequence, &mut frame);
-            // The swap left the previously written image in the slot. Before the first image it is empty,
-            // which counts as a change.
-            if new && !last && lead >= reported_slots && selected.pixels != frame {
-                early_slots = early_slots.max(lead);
-            }
-        }
-        if let Err(error) = stdin.write_all(&frame) {
+        frame.read(&shared, frame_index, deadline, last);
+        if let Err(error) = stdin.write_all(&frame.pixels) {
             write_error = Some(format!(
                 "Could not send rawvideo to ffmpeg: {error}"
             ));
@@ -1312,8 +1359,11 @@ fn run_writer(
             stop_catch_up_frames = stop_catch_up_frames.saturating_add(1);
         }
     }
-    let early = Duration::from_secs_f64(early_slots as f64 / f64::from(fps));
-    if let Some(note) = writer_lag_note(backlog_at_stop.unwrap_or_default(), early, uncovered_tail) {
+    let early = Duration::from_secs_f64(frame.early_slots as f64 / f64::from(fps));
+    let paused = shared.end.latest_pause().is_some();
+    if let Some(note) = writer_lag_note(
+        backlog_at_stop.unwrap_or_default(), early, uncovered_tail, paused, frame.missed_before_pause,
+    ) {
         shared.record_writer_note(note);
     }
 
@@ -1337,21 +1387,38 @@ fn run_writer(
 // While ffmpeg is behind, late frames carry later screen content, even if the writer catches up before
 // the stop, and the tail not caught up at stop is not saved. Either way, finish the recording and report
 // it as video/audio misalignment.
-fn writer_lag_note(backlog_at_stop: Duration, early: Duration, uncovered_tail: Option<Duration>) -> Option<String> {
+fn writer_lag_note(
+    backlog_at_stop: Duration,
+    early: Duration,
+    uncovered_tail: Option<Duration>,
+    paused: bool,
+    missed_before_pause: bool,
+) -> Option<String> {
     let early_note = if early >= WRITER_LAG_NOTE_THRESHOLD {
         format!(", screen changes up to {:.1} seconds early", early.as_secs_f64())
     } else {
         String::new()
     };
-    if uncovered_tail.is_none() && early_note.is_empty() && backlog_at_stop < WRITER_LAG_NOTE_THRESHOLD {
+    if uncovered_tail.is_none() && early_note.is_empty() && !missed_before_pause
+        && backlog_at_stop < WRITER_LAG_NOTE_THRESHOLD
+    {
         return None;
     }
+    let pause = if paused { ", the app paused briefly" } else { "" };
+    let missing = if missed_before_pause { ", some screen changes before the pause may be missing" } else { "" };
     let tail = match uncovered_tail {
-        Some(tail) => format!(", and the last {:.1} seconds were not saved", tail.as_secs_f64()),
+        Some(tail) => {
+            let seconds = format!("{:.1}", tail.as_secs_f64());
+            if seconds == "0.0" {
+                ", and less than 0.1 seconds of video was lost at the end".to_string()
+            } else {
+                format!(", and the last {seconds} seconds were not saved")
+            }
+        }
         None => String::new(),
     };
     Some(format!(
-        "Lossless encoding could not keep up with the recording ({:.1} seconds behind at stop{early_note}{tail}). Video and audio may be out of sync",
+        "Lossless encoding could not keep up with the recording ({:.1} seconds behind at stop{early_note}{pause}{missing}{tail}). Video and audio may be out of sync",
         backlog_at_stop.as_secs_f64()
     ))
 }
@@ -1822,14 +1889,74 @@ pub(crate) mod tests {
             mailbox.publish(slot, (1, 1), &mut vec![slot as u8]);
         }
         assert_eq!(mailbox.extra, 2);
+        assert_eq!(mailbox.first_evicted, None, "growing the mailbox discarded nothing");
         assert_eq!(mailbox.select(60, false).pixels, [60]);
         for slot in 65..100 {
             mailbox.publish(slot, (1, 1), &mut vec![slot as u8]);
         }
         assert_eq!(mailbox.extra, 2);
+        assert_eq!(mailbox.first_evicted, Some(61));
         assert_eq!(mailbox.select(61, false).pixels, [95]);
         assert_eq!(mailbox.select(96, false).pixels, [96]);
         assert_eq!(mailbox.select(97, true).pixels, [99]);
+    }
+
+    #[test]
+    fn an_image_taken_early_does_not_hide_the_first_unread_eviction() {
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let t0 = Instant::now();
+        let mut writer = WriterFrame::new(t0, 30);
+        for slot in 10..=14 {
+            shared.mailbox().publish(slot, (1, 1), &mut vec![slot as u8]);
+        }
+        writer.read(&shared, 1, frame_deadline(t0, 1, 30), false);
+        assert_eq!(writer.pixels, [10]);
+        shared.mailbox().publish(15, (1, 1), &mut vec![15]);
+        assert_eq!(shared.mailbox().first_evicted, None);
+        shared.mailbox().publish(16, (1, 1), &mut vec![16]);
+        assert_eq!(shared.mailbox().first_evicted, Some(11));
+        writer.read(&shared, 2, frame_deadline(t0, 2, 30), false);
+        assert_eq!(writer.pixels, [12]);
+        assert_eq!(shared.mailbox().first_evicted, None);
+    }
+
+    #[test]
+    fn holding_an_image_keeps_unread_evictions_for_the_next_pause() {
+        const FPS: u32 = 30;
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let t0 = Instant::now();
+        let mut writer = WriterFrame::new(t0, FPS);
+        let at = |slot| frame_deadline(t0, slot, FPS);
+        let publish = |slot: u64| shared.mailbox().publish(u128::from(slot), (1, 1), &mut vec![slot as u8]);
+        publish(0);
+        writer.read(&shared, 0, at(0), false);
+        // The app pauses from 1 to 3 seconds. While the writer repeats its
+        // first image, capture fills and overruns the mailbox at 3–6 seconds.
+        shared.end.observe(at(30));
+        for slot in 90..=180 {
+            shared.end.observe(at(slot));
+            publish(slot);
+        }
+        for slot in [5, 30] {
+            writer.read(&shared, slot, at(slot), false);
+            assert_eq!(writer.pixels, [0]);
+            assert!(!writer.missed_before_pause);
+            assert_eq!(shared.mailbox().first_evicted, Some(90));
+        }
+        // A second pause lasts from 6 to 8 seconds. Only the earlier
+        // evictions predate this pause by at least two seconds.
+        shared.end.observe(at(240));
+        for slot in 240..=245 {
+            publish(slot);
+        }
+        writer.read(&shared, 60, at(60), false);
+        assert_eq!(writer.pixels, [0]);
+        assert!(writer.missed_before_pause);
+        writer.read(&shared, 240, at(240), false);
+        assert_eq!(writer.pixels, [241]);
+        assert_eq!(shared.mailbox().first_evicted, None);
+        assert!(writer.missed_before_pause);
+        assert_eq!(writer.early_slots, 0);
     }
 
     #[test]
@@ -2558,6 +2685,102 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_writer_behind_two_pauses_holds_its_image_until_the_latest_resume() {
+        const FPS: u32 = 30;
+        // The last observation before the second pause is at slot 180.
+        for (stop_at_resume, extra_slot, missing) in [
+            (true, None, false),
+            (false, None, false),
+            (false, Some(120), true),   // Unread image exactly 2 s before the pause.
+            (false, Some(121), false),  // Less than 2 s before the pause.
+            (false, Some(240), false),  // Only images from the resume were discarded.
+        ] {
+            let directory = TestDirectory::new();
+            let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+            let mut tail = LosslessTail::start(
+                shared.clone(), Arc::new(AtomicBool::new(false)), directory.output(), false, FPS,
+            ).unwrap();
+            let t0 = Instant::now();
+            let first = publish_test_frame(&shared, t0);
+            // Block the writer only after it owns the first image. Advance the
+            // shared clock and evict that image before it can read again.
+            let mut mailbox = loop {
+                let mailbox = shared.mailbox();
+                if mailbox.last_read.is_some() {
+                    break mailbox;
+                }
+                drop(mailbox);
+                assert!(t0.elapsed() < Duration::from_secs(5), "the first image was never read");
+                thread::sleep(Duration::from_millis(5));
+            };
+            // Keep the clock active from the first resume through the
+            // extra capture at slot 120 or 121, up to the second pause.
+            for tick in 6..=12 {
+                shared.end.observe(t0 + Duration::from_millis(tick * 500));
+            }
+            let resume = t0 + Duration::from_secs(8);
+            let slots = if stop_at_resume {
+                // A retained image from before the pause remains eligible at slot 180.
+                // The last slot begins just before the second resume.
+                shared.end.end(resume + Duration::from_millis(10), None);
+                [180, 241, 242, 243, 245]
+            } else {
+                shared.end.observe(resume);
+                shared.end.end(frame_deadline(t0, 244, FPS), None);
+                [241, 242, 243, 244, 245]
+            };
+            for slot in extra_slot.into_iter().chain(slots) {
+                mailbox.publish(slot, (16, 16), &mut vec![slot as u8; 16 * 16 * 4]);
+            }
+            drop(mailbox);
+            tail.stop_writer();
+            assert_eq!(tail.take_error(), None);
+            let note = tail.take_writer_note().unwrap();
+            assert!(note.contains("the app paused briefly") && !note.contains("seconds early"), "{note}");
+            assert_eq!(note.contains("screen changes before the pause may be missing"), missing, "{note}");
+            let (pixels, times) = decode_rgb_and_timestamps(&tail.paths.video_path);
+            assert_eq!(times.len(), if stop_at_resume { 241 } else { 245 });
+            assert_eq!(pixels.len(), first.len() * times.len());
+            let mut frames = pixels.chunks_exact(first.len());
+            let held = if stop_at_resume { 180 } else { 240 };
+            assert!(frames.by_ref().take(held).all(|frame| frame == first));
+            if stop_at_resume {
+                assert!(frames.by_ref().take(60).all(|frame| frame == [180; 16 * 16 * 3]));
+            } else {
+                // At the resume itself the usual oldest-available fallback applies.
+                for gray in [241, 241, 242, 243] {
+                    assert_eq!(frames.next().unwrap(), [gray; 16 * 16 * 3]);
+                }
+            }
+            assert_eq!(frames.next().unwrap(), [245; 16 * 16 * 3]);
+        }
+    }
+
+    #[test]
+    fn a_pause_before_the_first_write_still_supplies_a_full_frame() {
+        let directory = TestDirectory::new();
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let t0 = Instant::now();
+        publish_test_frame(&shared, t0);
+        shared.end.observe(t0);
+        // Even the first image was evicted. No previous pixels exist to repeat.
+        for slot in 40..=44 {
+            shared.mailbox().publish(slot, (16, 16), &mut vec![slot as u8; 16 * 16 * 4]);
+        }
+        shared.end.end(frame_deadline(t0, 35, 30), None);
+        let mut tail = LosslessTail::start(
+            shared, Arc::new(AtomicBool::new(false)), directory.output(), false, 30,
+        ).unwrap();
+        tail.stop_writer();
+        assert_eq!((tail.take_error(), tail.take_writer_note()), (None, None));
+        let (pixels, times) = decode_rgb_and_timestamps(&tail.paths.video_path);
+        assert_eq!(times.len(), 36);
+        let mut frames = pixels.chunks_exact(16 * 16 * 3);
+        assert!(frames.by_ref().take(35).all(|frame| frame == [40; 16 * 16 * 3]));
+        assert_eq!(frames.next().unwrap(), [44; 16 * 16 * 3]);
+    }
+
+    #[test]
     fn images_far_ahead_of_their_frames_are_reported_after_the_writer_catches_up() {
         for (last_slot, expected) in [
             // A stall that kept only the images of slots 86 to 90 for frame 0.
@@ -2840,22 +3063,38 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn writer_lag_note_reports_a_cut_tail_a_long_backlog_or_early_images_only() {
+    fn writer_lag_note_reports_a_cut_tail_a_long_backlog_or_mistimed_or_missing_images() {
+        let tail = Some(Duration::from_millis(3_500));
         assert_eq!(
-            writer_lag_note(Duration::from_millis(500), Duration::ZERO, Some(Duration::from_millis(3_500))).as_deref(),
+            writer_lag_note(Duration::from_millis(500), Duration::ZERO, tail, false, false).as_deref(),
             Some("Lossless encoding could not keep up with the recording (0.5 seconds behind at stop, and the last 3.5 seconds were not saved). Video and audio may be out of sync")
         );
         assert_eq!(
-            writer_lag_note(WRITER_LAG_NOTE_THRESHOLD, Duration::ZERO, None).as_deref(),
+            writer_lag_note(WRITER_LAG_NOTE_THRESHOLD, Duration::ZERO, None, false, false).as_deref(),
             Some("Lossless encoding could not keep up with the recording (2.0 seconds behind at stop). Video and audio may be out of sync")
         );
         let just_under = WRITER_LAG_NOTE_THRESHOLD - Duration::from_millis(1);
-        assert_eq!(writer_lag_note(just_under, just_under, None), None);
-        assert_eq!(writer_lag_note(Duration::ZERO, Duration::ZERO, None), None);
+        assert_eq!(writer_lag_note(just_under, just_under, None, true, false), None);
+        assert_eq!(writer_lag_note(Duration::ZERO, Duration::ZERO, None, false, false), None);
+        // Catching up before stop does not restore an evicted image.
         assert_eq!(
-            writer_lag_note(Duration::ZERO, WRITER_LAG_NOTE_THRESHOLD, Some(Duration::from_millis(3_500))).as_deref(),
-            Some("Lossless encoding could not keep up with the recording (0.0 seconds behind at stop, screen changes up to 2.0 seconds early, and the last 3.5 seconds were not saved). Video and audio may be out of sync")
+            writer_lag_note(Duration::ZERO, Duration::ZERO, None, true, true).as_deref(),
+            Some("Lossless encoding could not keep up with the recording (0.0 seconds behind at stop, the app paused briefly, some screen changes before the pause may be missing). Video and audio may be out of sync")
         );
+        assert_eq!(
+            writer_lag_note(Duration::ZERO, WRITER_LAG_NOTE_THRESHOLD, tail, true, true).as_deref(),
+            Some("Lossless encoding could not keep up with the recording (0.0 seconds behind at stop, screen changes up to 2.0 seconds early, the app paused briefly, some screen changes before the pause may be missing, and the last 3.5 seconds were not saved). Video and audio may be out of sync")
+        );
+        for ms in [0, 33, 49, 51, 100] {
+            let tail = Some(Duration::from_millis(ms));
+            let note = writer_lag_note(Duration::ZERO, Duration::ZERO, tail, false, false).unwrap();
+            let expected = if ms < 50 {
+                "less than 0.1 seconds of video was lost at the end"
+            } else {
+                "the last 0.1 seconds were not saved"
+            };
+            assert!(note.contains(expected), "{note}");
+        }
     }
 
     #[test]

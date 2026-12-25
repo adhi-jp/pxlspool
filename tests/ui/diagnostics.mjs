@@ -42,14 +42,37 @@ export function checkDiagnostics(assert) {
     "The recording is expected to exceed 4 GiB (about {gibibytes:.1} GiB at the limit of {max_duration_secs} seconds). Review --max-duration",
     "5.2", "3600",
   );
-  const lagTail = fromRust(lossless, ", and the last {:.1} seconds were not saved", "1.1");
+  const lagTail = fromRust(lossless, ", and the last {seconds} seconds were not saved", "1.1");
+  const shortTail = fromRust(lossless, ", and less than 0.1 seconds of video was lost at the end");
   const lagEarly = fromRust(lossless, ", screen changes up to {:.1} seconds early", "3.4");
-  /** @param {string} early @param {string} tail */
-  const lag = (early, tail) => fromRust(
+  const lagPause = fromRust(lossless, ", the app paused briefly");
+  const lagMissing = fromRust(lossless, ", some screen changes before the pause may be missing");
+  /** @param {string} early @param {string} tail @param {string} [pause] @param {string} [missing] */
+  const lag = (early, tail, pause = "", missing = "") => fromRust(
     lossless,
-    "Lossless encoding could not keep up with the recording ({:.1} seconds behind at stop{early_note}{tail}). Video and audio may be out of sync",
-    "2.3", early, tail,
+    "Lossless encoding could not keep up with the recording ({:.1} seconds behind at stop{early_note}{pause}{missing}{tail}). Video and audio may be out of sync",
+    "2.3", early, pause, missing, tail,
   );
+  const lagCases = [];
+  const pauseJa = "アプリの動作が一時的に止まりました。";
+  const shortTailJa = "末尾の 0.1 秒未満の映像は保存されませんでした。";
+  for (const [early, earlyJa] of [["", ""], [lagEarly, "画面の変化が最大 3.4 秒早く記録されました。"]]) {
+    for (const [pause, missing, detailJa] of [
+      ["", "", ""],
+      [lagPause, "", pauseJa],
+      [lagPause, lagMissing, pauseJa + "中断前の画面の変化が一部記録されなかった可能性があります。"],
+    ]) {
+      for (const [tail, tailJa] of [
+        ["", ""], [lagTail, "末尾の 1.1 秒は保存されませんでした。"], [shortTail, shortTailJa],
+        [lagTail.replace("1.1", "0.0"), shortTailJa], // Older versions rounded short tails down to zero.
+      ]) {
+        lagCases.push([
+          lag(early, tail, pause, missing),
+          `ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。${earlyJa}${detailJa}${tailJa}映像と音声がずれている可能性があります。`,
+        ]);
+      }
+    }
+  }
   const video = String.raw`\\server\共有\録画.mkv`;
   const earlyStop = fromRust(recording, "Recording failed: Recording ended during startup / Video saved: {path}", video);
   assert(savedVideoPath(earlyStop) === video && localizeDiagnostic(earlyStop, "ja") ===
@@ -159,9 +182,7 @@ export function checkDiagnostics(assert) {
     [hotkeyRecovery, "ホットキーの登録を解除できませんでした: Ctrl+Alt+R / ホットキーを登録できませんでした: Ctrl+Shift+F9 / 現在ホットキーは登録されていません。"],
     [failedEnableRollback, `設定を保存できませんでした: ${errorDetail} / ホットキーの登録を解除できませんでした: Ctrl+Alt+R / pxlspool を再起動するまで、このショートカットはシステムに予約されたままになる場合があります。`],
     [warning, "録画ファイルが 4 GiB を超える見込みです（上限の 3600 秒で約 5.2 GiB）。--max-duration を見直してください。"],
-    [lag("", ""), "ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。映像と音声がずれている可能性があります。"],
-    [lag(lagEarly, ""), "ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。画面の変化が最大 3.4 秒早く記録されました。映像と音声がずれている可能性があります。"],
-    [lag(lagEarly, lagTail), "ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。画面の変化が最大 3.4 秒早く記録されました。末尾の 1.1 秒は保存されませんでした。映像と音声がずれている可能性があります。"],
+    ...lagCases,
     [saved, `録画に失敗しました: ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。末尾の 1.1 秒は保存されませんでした。映像と音声がずれている可能性があります。 / 動画の保存先: ${video} / 音声の WAV ファイル: ${wav}`],
     [regionSaved, `録画に失敗しました: 画面の解像度が変わり、録画範囲が画面に収まらなくなったため、録画を終了しました。 / 動画の保存先: ${video}`],
     [temporaryFailure, `録画に失敗しました: ${errorDetail} / 一時ファイルの保存先: ${temporary}`],
