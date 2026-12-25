@@ -1178,7 +1178,7 @@ struct RecordingLifecycle {
     session: Option<ActiveSession>,
     session_settings: Option<RecordingTargets>,
     status: RecordingStatus,
-    // Incremented at each recording start. Matched so that a time-limit stop does not stop a later recording.
+    // Matched by GUI and time-limit stops so they cannot stop a later recording.
     session_serial: u64,
     // Identical hotkey failures can recur between two GUI polls.
     failure_serial: u64,
@@ -1189,6 +1189,45 @@ struct RecordingLifecycle {
 }
 
 impl RecordingLifecycle {
+    fn revision(&self) -> RecordingRevision {
+        RecordingRevision {
+            session_serial: self.session_serial,
+            failure_serial: self.failure_serial,
+        }
+    }
+
+    fn snapshot(&self) -> StatusSnapshot {
+        StatusSnapshot {
+            status: self.status.clone(),
+            elapsed_ms: self.session.as_ref().map_or(0, |s| s.started_at.elapsed().as_millis() as u64),
+            revision: self.revision(),
+            from_cli: self.from_cli,
+        }
+    }
+
+    fn start_if_current(
+        &mut self,
+        expected: Option<RecordingRevision>,
+        start: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<StatusSnapshot, String> {
+        if expected.is_none_or(|expected| expected == self.revision()) {
+            start(self)?;
+        }
+        Ok(self.snapshot())
+    }
+
+    fn stop_if_current(
+        &mut self,
+        session_serial: u64,
+        stop: impl FnOnce(&mut Self),
+    ) -> StatusSnapshot {
+        // A stale request only reads the new session, even if its capture has already ended.
+        if session_serial == self.session_serial {
+            stop(self);
+        }
+        self.snapshot()
+    }
+
     fn reset_for_start(&mut self, state: &RecordingState) -> Result<(), String> {
         // Check this while the caller holds the lock, so that a start that waited for the lock behind the exit
         // processing, or finalized an ended session meanwhile, does not begin recording after the finalization.
@@ -1440,20 +1479,24 @@ pub fn list_windows(_app: AppHandle) -> Result<Vec<WindowInfo>, String> {
 #[tauri::command(async)]
 pub fn start_recording(
     target: CaptureTarget,
+    expected: Option<RecordingRevision>,
     app: AppHandle,
     state: State<'_, RecordingState>,
     settings: State<'_, SettingsState>,
-) -> Result<(), String> {
+) -> Result<StatusSnapshot, String> {
     let settings = settings.get();
-    start_recording_internal(
-        StartTarget::Selected(target),
-        &settings,
-        None,
-        StartOrigin::Interactive,
-        &mut state.lifecycle(),
-        &app,
-    )
-    .map(|_| ())
+    let mut lifecycle = state.lifecycle();
+    lifecycle.start_if_current(expected, |lifecycle| {
+        start_recording_internal(
+            StartTarget::Selected(target),
+            &settings,
+            None,
+            StartOrigin::Interactive,
+            lifecycle,
+            &app,
+        )
+        .map(|_| ())
+    })
 }
 
 // If output is None, create the file in the save folder with an automatic name.
@@ -2059,15 +2102,19 @@ fn cleanup_failed_lossless_start(
 
 #[tauri::command(async)]
 pub fn stop_recording(
+    session_serial: u64,
     app: AppHandle,
     state: State<'_, RecordingState>,
-) -> Result<String, String> {
-    stop_recording_internal(
-        &mut state.lifecycle(),
-        &app,
-        StopCause::Manual,
-        WindowRestore::Allowed,
-    )
+) -> StatusSnapshot {
+    let mut lifecycle = state.lifecycle();
+    lifecycle.stop_if_current(session_serial, |lifecycle| {
+        let _ = stop_recording_internal(
+            lifecycle,
+            &app,
+            StopCause::Manual,
+            WindowRestore::Allowed,
+        );
+    })
 }
 
 fn stop_recording_internal(
@@ -2105,14 +2152,21 @@ fn stop_recording_internal(
     result
 }
 
-// The GUI may open in the middle of a CLI recording. Sample the clock and
-// failure count under the status lock and keep both out of the CLI response.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RecordingRevision {
+    session_serial: u64,
+    failure_serial: u64,
+}
+
+// GUI commands exchange the status and its revision under the same lock.
+// The CLI continues to serialize only RecordingStatus.
 #[derive(Serialize)]
 pub struct StatusSnapshot {
     #[serde(flatten)]
     pub(crate) status: RecordingStatus,
     elapsed_ms: u64,
-    failure_serial: u64,
+    #[serde(flatten)]
+    revision: RecordingRevision,
     // The CLI can record another target than the one selected in the GUI.
     from_cli: bool,
 }
@@ -2136,12 +2190,7 @@ pub(crate) fn status_snapshot(
     {
         let _ = stop_recording_internal(&mut lifecycle, app, StopCause::Manual, window_restore);
     }
-    StatusSnapshot {
-        status: lifecycle.status.clone(),
-        elapsed_ms: lifecycle.session.as_ref().map_or(0, |s| s.started_at.elapsed().as_millis() as u64),
-        failure_serial: lifecycle.failure_serial,
-        from_cli: lifecycle.from_cli,
-    }
+    lifecycle.snapshot()
 }
 
 // Returns the saved path and whether that recording stopped at the time limit. The latter is read in
@@ -3333,6 +3382,52 @@ pub(crate) mod tests {
             assert!(lifecycle.status.error.is_none());
             assert_eq!(lifecycle.status.saved_by_hotkey, by_hotkey);
         }
+    }
+
+    #[test]
+    fn a_stale_gui_stop_returns_the_successor_without_stopping_it() {
+        let mut lifecycle = RecordingLifecycle { session_serial: 2, ..Default::default() };
+        lifecycle.mark_started(&AppSettings::default());
+        let snapshot = lifecycle.stop_if_current(1, |_| panic!("The stale stop ran"));
+        assert!(snapshot.status.recording);
+        assert!(snapshot.status.saved_path.is_none());
+        assert_eq!(snapshot.revision.session_serial, 2);
+
+        let saved = "/recordings/successor.mp4";
+        let snapshot = lifecycle.stop_if_current(2, |lifecycle| {
+            lifecycle.retain_completion(&Ok(saved.to_string()), StopCause::Manual);
+        });
+        assert!(!snapshot.status.recording);
+        assert_eq!(snapshot.status.saved_path.as_deref(), Some(saved));
+    }
+
+    #[test]
+    fn delayed_gui_start_respects_new_recordings_and_failures() {
+        let mut lifecycle = RecordingLifecycle::default();
+        let before_recording = lifecycle.revision();
+        let saved = "/recordings/other.mp4";
+        lifecycle.session_serial += 1;
+        lifecycle.retain_completion(&Ok(saved.to_string()), StopCause::TimeLimit);
+        let snapshot = lifecycle
+            .start_if_current(Some(before_recording), |_| panic!("The stale start ran"))
+            .unwrap();
+        assert_eq!(snapshot.status.saved_path.as_deref(), Some(saved));
+        assert!(snapshot.status.stopped_by_time_limit);
+
+        let before_failure = lifecycle.revision();
+        lifecycle.record_start_error("Capture failed".to_string());
+        let snapshot = lifecycle
+            .start_if_current(Some(before_failure), |_| panic!("The stale start ran"))
+            .unwrap();
+        assert_eq!(snapshot.status.error.as_deref(), Some("Capture failed"));
+
+        let snapshot = lifecycle
+            .start_if_current(Some(snapshot.revision), |lifecycle| {
+                lifecycle.mark_started(&AppSettings::default());
+                Ok(())
+            })
+            .unwrap();
+        assert!(snapshot.status.recording);
     }
 
     #[test]

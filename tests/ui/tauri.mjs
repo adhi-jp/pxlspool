@@ -7,8 +7,9 @@ export const defaults = {
 };
 export const idle = {
   recording: false, elapsed_ms: 0, settings: null, saved_path: null, error: null, saved_by_hotkey: false,
-  stopped_by_time_limit: false, warning: null, failure_serial: 0, from_cli: false,
+  stopped_by_time_limit: false, warning: null, session_serial: 0, failure_serial: 0, from_cli: false,
 };
+export const savedFile = "C:\\Videos\\out.mp4";
 // calls keeps command names; invocations also keeps each call's arguments.
 export const mock = {
   calls: [], invocations: [], handlers: new Map(), settings: { ...defaults }, status: { ...idle },
@@ -23,6 +24,30 @@ export function reset() {
   mock.platform = "Win32";
   mock.update = null;
 }
+
+export function startMockRecording(expected) {
+  const { session_serial, failure_serial } = mock.status;
+  if (expected &&
+      (expected.session_serial !== session_serial || expected.failure_serial !== failure_serial)) {
+    return { ...mock.status };
+  }
+  if (mock.status.recording) throw new Error("Already recording");
+  mock.status = { ...idle, recording: true, session_serial: session_serial + 1, failure_serial };
+  return { ...mock.status };
+}
+
+export function completeMockRecording(result) {
+  mock.status = {
+    ...idle,
+    session_serial: mock.status.session_serial,
+    failure_serial: mock.status.failure_serial + (result.error ? 1 : 0),
+    settings: mock.status.settings,
+    from_cli: mock.status.from_cli,
+    ...result,
+  };
+  return { ...mock.status };
+}
+
 export async function invoke(command, args) {
   mock.calls.push(command);
   mock.invocations.push({ command, args });
@@ -33,13 +58,18 @@ export async function invoke(command, args) {
     case "list_monitors": return [{ index: 1, name: "Monitor", width: 1920, height: 1080, primary: true }];
     case "list_windows": return [{ hwnd: 42, title: "Window" }];
     case "recording_status": return { ...mock.status };
+    case "start_recording": return startMockRecording(args.expected);
+    case "stop_recording":
+      if (args.sessionSerial === mock.status.session_serial && mock.status.recording) {
+        return completeMockRecording({ saved_path: savedFile });
+      }
+      return { ...mock.status };
     case "update_status": return mock.update && { ...mock.update };
     case "update_settings": mock.settings = { ...args.settings }; return;
     case "apply_hotkey": mock.settings.hotkey = args.hotkey; return { ...mock.settings };
     case "select_region": return null;
     case "restart_for_update":
     case "open_release_page":
-    case "start_recording":
     case "finish_region_select":
     case "set_hotkey_target":
     case "begin_hotkey_capture":

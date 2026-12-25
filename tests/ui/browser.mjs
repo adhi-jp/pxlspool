@@ -1,7 +1,7 @@
 import { mount, unmount, tick } from "svelte";
 import Page from "../../src/routes/+page.svelte";
 import RegionPage from "../../src/routes/region/+page.svelte";
-import { mock, reset, idle } from "./tauri.mjs";
+import { completeMockRecording, idle, mock, reset, savedFile, startMockRecording } from "./tauri.mjs";
 import { checkDiagnostics, checkSavedVideoPaths } from "./diagnostics.mjs";
 
 // Control the page's real interval callbacks without waiting for wall-clock polls.
@@ -108,7 +108,7 @@ await test("starting a recording returns focus to the record button", async () =
   assert(find(".record-button").disabled, "Record button stayed enabled during start");
   await frame();
   assert(document.activeElement !== find(".record-button"), "Focus was not lost during start");
-  start.resolve();
+  start.resolve(startMockRecording());
   await settle();
   assert(find(".record-button").textContent.includes("Stop recording"), "Start did not reach recording");
   assert(document.activeElement === find(".record-button"), "Start lost keyboard focus");
@@ -121,12 +121,110 @@ await test("stopping a recording returns focus to the record button", async () =
   mock.handlers.set("stop_recording", () => stop.promise);
   await click(find(".record-button"));
   assert(find(".record-button").disabled, "Record button stayed enabled during stop");
+  assert(![...timers.values()].some((timer) => timer.delay === 250), "Elapsed time kept advancing during stop");
   await frame();
   assert(document.activeElement !== find(".record-button"), "Focus was not lost during stop");
-  stop.resolve("C:\\Videos\\out.mp4");
+  stop.resolve(completeMockRecording({ saved_path: savedFile }));
   await settle();
   assert(find(".record-button").textContent.includes("Start recording"), "Stop did not leave recording");
   assert(document.activeElement === find(".record-button"), "Stop lost keyboard focus");
+});
+
+await test("a stale Stop shows the successor before the next poll and the next Stop saves it", async () => {
+  const button = find(".record-button");
+  await click(button);
+  const firstSerial = mock.status.session_serial;
+  completeMockRecording({ saved_path: "C:\\Videos\\first.mp4" });
+  startMockRecording();
+  const secondSerial = mock.status.session_serial;
+  mock.status = {
+    ...mock.status, from_cli: true, elapsed_ms: 4100,
+    settings: {
+      codec: "hevc", fps: 30, video_bitrate_kbps: 5000, audio_bitrate_kbps: null,
+      with_audio: false, with_cursor: true, with_input_log: false,
+    },
+  };
+  const statusRequests = argsOf("recording_status").length;
+
+  await click(button);
+  assert(argsOf("stop_recording")[0].sessionSerial === firstSerial, "Stop did not identify the displayed recording");
+  assert(mock.status.recording && button.textContent.includes("Stop recording"), "Stop ended the successor");
+  assert(find(".target-label").textContent.includes("Target for the next recording"), "Successor was not shown");
+  assert(find(".recording").textContent.includes("00:04"), "Successor elapsed time was not shown");
+  assert(find(".summary").textContent.includes("5000 kbps"), "Successor settings were not shown");
+  assert(!find(".saved") && !find('[role="alert"]'), "Stale Stop reported a result");
+  assert(document.activeElement === button, "Stale Stop lost focus");
+
+  await click(button);
+  assert(argsOf("stop_recording")[1].sessionSerial === secondSerial, "Second Stop did not identify the successor");
+  assert(find(".saved")?.textContent.includes(savedFile), "Successor's saved path missing");
+  assert(!mock.status.recording && button.textContent.includes("Start recording"), "Successor did not stop");
+  assert(argsOf("recording_status").length === statusRequests, "Stop needed another status request");
+});
+
+for (const [cause, flags] of [
+  ["hotkey", { saved_by_hotkey: true }],
+  ["time limit", { stopped_by_time_limit: true }],
+]) {
+  await test(`Stop preserves an earlier ${cause} completion of the displayed recording`, async () => {
+    await click(find(".record-button"));
+    completeMockRecording({ saved_path: savedFile, ...flags });
+    const completed = mock.status;
+    await click(find(".record-button"));
+    assert(mock.status === completed, "Stop changed the retained result");
+    assert(find(".saved")?.textContent.toLowerCase().includes(cause), "Stop lost the completion cause");
+  });
+}
+
+await test("a successful stop returns from settings to show the result just once", async () => {
+  await click(find(".record-button"));
+  const stop = deferred();
+  mock.handlers.set("stop_recording", () => stop.promise);
+  await click(find(".record-button"));
+  await click(gear());
+  stop.resolve(completeMockRecording({ saved_path: savedFile }));
+  await settle();
+  assert(find(".saved")?.textContent.includes(savedFile), "Saved path missing on return");
+  assert(document.activeElement === gear(), "Stop did not restore navigation focus");
+  await click(gear());
+  await poll();
+  assert(find(".settings-page"), "A retained save closed settings again");
+});
+
+await test("a failed stop returns from settings to show the recording error", async () => {
+  await click(find(".record-button"));
+  const stop = deferred();
+  mock.handlers.set("stop_recording", () => stop.promise);
+  await click(find(".record-button"));
+  await click(gear());
+  assert(find(".settings-page"), "Settings could not open during stop");
+  const error = "Recording failed: Device removed";
+  stop.resolve(completeMockRecording({ error }));
+  await settle();
+  assert(find(".main-view"), "Stop error was hidden in settings");
+  assert(find('[role="alert"]')?.textContent === error, "Stop error missing");
+  assert(document.activeElement === gear(), "Stop error did not restore navigation focus");
+});
+
+await test("a rejected stop keeps the recording stoppable and resumes its timer", async () => {
+  await click(find(".record-button"));
+  const stop = deferred();
+  mock.handlers.set("stop_recording", () => stop.promise);
+  await click(find(".record-button"));
+  await click(gear());
+  stop.reject("Could not send Stop");
+  await settle();
+  assert(find('[role="alert"]')?.textContent === "Could not send Stop", "Stop rejection hidden");
+  assert(document.activeElement === gear(), "Rejection did not restore navigation focus");
+  mock.status.elapsed_ms = 6100;
+  await poll();
+  assert(find(".record-button").textContent.includes("Stop recording"), "Stop rejection ended the recording");
+  assert(find(".elapsed").textContent === "00:06" && [...timers.values()].some((timer) => timer.delay === 250),
+    "The recording timer did not resume");
+  assert(find('[role="alert"]')?.textContent === "Could not send Stop", "Poll hid the rejection");
+  mock.handlers.delete("stop_recording");
+  await click(find(".record-button"));
+  assert(find(".saved")?.textContent.includes(savedFile), "Stop retry did not save");
 });
 
 await test("window list refresh returns focus to the refresh button", async () => {
@@ -145,7 +243,6 @@ await test("window list refresh returns focus to the refresh button", async () =
 });
 
 await test("revealing the saved file returns focus to the reveal button", async () => {
-  mock.handlers.set("stop_recording", () => "C:\\Videos\\out.mp4");
   await click(find(".record-button"));
   await click(find(".record-button"));
   assert(revealButton(), "Saved file row missing");
@@ -168,9 +265,9 @@ for (const [platform, path, note] of [
     const error = `Recording failed: Device removed / Video saved: ${path}${note}`;
     const alert = () => find('[role="alert"]')?.textContent;
     await click(find(".record-button"));
-    mock.handlers.set("stop_recording", () => Promise.reject(error));
+    mock.handlers.set("stop_recording", () => completeMockRecording({ error }));
     await click(find(".record-button"));
-    mock.status = { ...idle, error, failure_serial: 1 };
+    assert(alert() === error && revealButton(), "Stop result did not report the recording error");
     await poll();
     assert(alert() === error && revealButton(), "Error or folder action missing");
     const reveal = deferred();
@@ -202,7 +299,7 @@ await test("record button leaves focus alone when the user moved it during start
   await click(find(".record-button"));
   const caption = find('button[aria-label="Minimize"]');
   caption.focus();
-  start.resolve();
+  start.resolve(startMockRecording());
   await settle();
   assert(find(".record-button").textContent.includes("Stop recording"), "Start did not reach recording");
   assert(document.activeElement === caption, "Start stole deliberately moved focus");
@@ -212,7 +309,6 @@ const announcers = () => [...document.querySelectorAll('[role="status"]')];
 const announcer = () => announcers()[0];
 const announced = () => announcer()?.textContent.trim();
 const squash = (text) => text.replace(/\s+/g, " ").trim();
-const savedFile = "C:\\Videos\\out.mp4";
 
 const countdownTimer = () => [...timers.values()].find((timer) => timer.delay === 100);
 
@@ -242,7 +338,6 @@ await test("the optional countdown starts once after three seconds and never del
     timer.callback();
     await settle();
     assert(argsOf("start_recording").length === 1 && !countdownTimer(), "Countdown did not start exactly once");
-    mock.handlers.set("stop_recording", () => savedFile);
     await click(button);
     assert(mock.calls.includes("stop_recording") && !countdownTimer(), "Stop was delayed");
   } finally {
@@ -303,6 +398,41 @@ await test("an expired countdown starts when the last result was already shown",
   await expireCountdown();
   assert(argsOf("start_recording").length === 1, "The requested recording did not start");
 }, withCountdown);
+
+await test("a new recording saved to the same path cancels a countdown", async () => {
+  startMockRecording();
+  completeMockRecording({ saved_path: savedFile });
+  await poll();
+  startMockRecording();
+  completeMockRecording({ saved_path: savedFile, stopped_by_time_limit: true });
+  await expireCountdown();
+  assert(!argsOf("start_recording").length && !countdownTimer(), "Reusing a path hid the new completion");
+  assert(find(".saved")?.textContent.includes("time limit"), "New completion cause was not shown");
+}, withCountdown);
+
+for (const change of ["save", "failure"]) {
+  await test(`a ${change} between the countdown status and Start prevents capture`, async () => {
+    const revision = { session_serial: mock.status.session_serial, failure_serial: mock.status.failure_serial };
+    mock.handlers.set("start_recording", ({ expected }) => {
+      if (change === "save") {
+        startMockRecording();
+        completeMockRecording({ saved_path: savedFile });
+      } else {
+        mock.status = { ...mock.status, error: "Capture failed", failure_serial: revision.failure_serial + 1 };
+      }
+      return startMockRecording(expected);
+    });
+    const statusRequests = argsOf("recording_status").length;
+    await expireCountdown();
+    assert(same(argsOf("start_recording")[0]?.expected, revision), "Start did not carry the observed revision");
+    assert(!mock.status.recording && find(".record-button").textContent.includes("Start in 3s"),
+      "The delayed capture started after the state changed");
+    assert(change === "save"
+      ? find(".saved")?.textContent.includes(savedFile)
+      : find('[role="alert"]')?.textContent === "Capture failed", "Latest result missing");
+    assert(argsOf("recording_status").length === statusRequests + 1, "Start needed a second status request");
+  }, withCountdown);
+}
 
 await test("a failed status check at countdown expiry reports that recording did not start", async () => {
   mock.handlers.set("recording_status", () => Promise.reject("IPC failed"));
@@ -383,7 +513,6 @@ await test("announcer says recording without the elapsed time and the timer is n
 });
 
 await test("announcer repeats the visible saved message after stopping", async () => {
-  mock.handlers.set("stop_recording", () => savedFile);
   await click(find(".record-button"));
   await click(find(".record-button"));
   const visible = squash(find(".saved").textContent);
@@ -396,14 +525,12 @@ await test("stopping clears the warning so the completed status does not change 
   mock.status = { ...idle, recording: true, warning: "Disk space is low" };
   await poll();
   assert(announced() === "Recording Disk space is low", `Warning while recording not announced: ${announced()}`);
-  mock.handlers.set("stop_recording", () => savedFile);
   await click(find(".record-button"));
   const visible = squash(find(".saved").textContent);
   assert(visible.includes(savedFile), `Saved message missing: ${visible}`);
   assert(!find(".warning"), "A stale warning is still shown after stopping");
   assert(announced() === visible, `Announcer kept the stale warning: ${announced()}`);
   const node = announcer();
-  mock.status = { ...idle, saved_path: savedFile };
   await poll();
   assert(announcer() === node && announced() === visible, `Completed status changed the announcement: ${announced()}`);
   assert(!find(".warning"), "Completed status showed a warning");
@@ -1473,7 +1600,6 @@ for (const language of ["en", "ja"]) {
       visibleBox(mode.querySelector("svg"), area, "Capture mode icon");
     }
     mock.handlers.set("select_region", () => firstRegion);
-    mock.handlers.set("stop_recording", () => savedFile);
     for (const mode of ["monitor", "window", "region"]) {
       await click(modeRadio(mode));
       if (mode === "region") await click(regionButton());
@@ -1758,17 +1884,15 @@ await test("only text fields and selected text keep a context menu", async () =>
 await test("a CLI recording is not shown as a recording of the selected target", async () => {
   const label = () => find(".target-label").textContent.trim();
   await click(find(".record-button"));
-  mock.status = { ...idle, recording: true };
   await poll();
   assert(label() === "Recording target", "The target of the own recording is in doubt");
   // Another recording can follow between two polls.
-  mock.status = { ...idle, recording: true, from_cli: true };
+  mock.status = { ...idle, recording: true, from_cli: true, session_serial: mock.status.session_serial + 1 };
   await poll();
   assert(label() === "Target for the next recording", "The CLI recording was taken for the previous one");
-  mock.handlers.set("stop_recording", () => { mock.status = { ...idle }; return savedFile; });
   await click(find(".record-button"));
   // The hotkey records the selected target.
-  mock.status = { ...idle, recording: true };
+  startMockRecording();
   await poll();
   assert(label() === "Recording target", "The target of the hotkey recording is in doubt");
   mock.status = { ...idle };
@@ -1960,7 +2084,6 @@ await test("the download page can be opened during a recording, which stays stop
   await settle();
   assert(same(alerts(), ["Could not open the release page: denied"]), `Wrong errors: ${alerts()}`);
   assert(document.activeElement === updateButton(), "A failed opening moved the focus");
-  mock.handlers.set("stop_recording", () => savedFile);
   await click(stop);
   assert(alerts().length === 1, "The end of the recording hid the update error");
   await click(find(".record-button"));

@@ -69,6 +69,7 @@
 
   type RecordingStatus = {
     elapsed_ms: number;
+    session_serial: number;
     failure_serial: number;
     from_cli: boolean;
     settings: RecordingTargets | null;
@@ -79,6 +80,8 @@
     stopped_by_time_limit: boolean;
     warning: string | null;
   };
+
+  type RecordingRevision = Pick<RecordingStatus, "session_serial" | "failure_serial">;
 
   type UpdateStatus = { state: "ready" | "available"; version: string };
 
@@ -328,6 +331,8 @@
   let updatesEnabled = false;
   let updateOperation = 0;
   let recordingOperation = 0;
+  let sessionSerial = 0;
+  let lastSavedSessionSerial: number | undefined;
   // A number for ignoring a window list that a newer request has replaced.
   let windowRequest = 0;
   // The backend retains recording failures across polls. The visible alert can
@@ -383,21 +388,6 @@
       window.removeEventListener("resize", close);
       window.removeEventListener("blur", close);
     };
-  });
-
-  // When recording stops, return to the main page so the saved result or error is visible.
-  let wasRecording = false;
-  $effect(() => {
-    const active = recording;
-    if (wasRecording && !active) {
-      untrack(() => {
-        if (page === "settings") {
-          const focusInside = settingsPage?.contains(document.activeElement) ?? false;
-          void showMainPage(focusInside);
-        }
-      });
-    }
-    wasRecording = active;
   });
 
   // Cancel the capture when the settings controls can no longer be used.
@@ -490,7 +480,10 @@
     applyRecordingStatus(status);
     if (timer !== countdownTimer) return;
     cancelCountdown();
-    await startRecording();
+    await startRecording({
+      session_serial: status.session_serial,
+      failure_serial: status.failure_serial,
+    });
   }
 
   async function toggleRecording() {
@@ -522,7 +515,7 @@
     if (focusLost) target()?.focus();
   }
 
-  async function startRecording() {
+  async function startRecording(expected?: RecordingRevision) {
     recordingOperation++;
     const target = selectedTarget();
     if (target === undefined) {
@@ -539,11 +532,8 @@
     savedByTimeLimit = false;
 
     try {
-      await invoke("start_recording", { target });
-      lastStatusError = commandError = null;
-      recording = true;
-      fromCli = false;
-      syncElapsedTimer(0);
+      const status = await invoke<RecordingStatus>("start_recording", { target, expected });
+      applyRecordingStatus(status);
     } catch (error) {
       commandError = formatError(error);
       errorMessage = commandError;
@@ -567,18 +557,16 @@
     stopElapsedTimer();
 
     try {
-      savedPath = await invoke<string>("stop_recording");
-      lastStatusError = commandError = null;
-      savedByHotkey = false;
-      savedByTimeLimit = false;
+      const status = await invoke<RecordingStatus>("stop_recording", { sessionSerial });
+      applyRecordingStatus(status);
     } catch (error) {
       commandError = formatError(error);
       errorMessage = commandError;
+      if (page === "settings") {
+        const focusInside = settingsPage?.contains(document.activeElement) ?? false;
+        void showMainPage(focusInside);
+      }
     } finally {
-      recording = false;
-      sessionSettings = null;
-      // The backend also clears the warning when recording completes; match it so it does not change at the next poll.
-      warningMessage = "";
       busy = false;
     }
     await restoreFocus(() => recordButton, returnFocus);
@@ -934,6 +922,8 @@
   }
 
   function applyRecordingStatus(status: RecordingStatus) {
+    const changedSession = status.session_serial !== sessionSerial;
+    sessionSerial = status.session_serial;
     sessionSettings = status.recording ? status.settings : null;
     const repeated = status.error === lastStatusError && status.failure_serial === lastFailureSerial;
     const newError = !repeated && status.error !== commandError
@@ -945,7 +935,7 @@
     if (status.recording) {
       if (countdown) cancelCountdown();
       syncElapsedTimer(status.elapsed_ms);
-      if (!recording) {
+      if (!recording || changedSession) {
         errorMessage = "";
         updateError = "";
       }
@@ -955,15 +945,20 @@
       savedByHotkey = false;
       savedByTimeLimit = false;
     } else {
-      if (recording) stopElapsedTimer();
+      const ended = recording;
+      if (ended) stopElapsedTimer();
       recording = false;
-      const newSave = status.saved_path && status.saved_path !== savedPath;
+      const newSave = status.saved_path !== null && status.session_serial !== lastSavedSessionSerial;
       if (countdown && (newSave || newError)) cancelCountdown();
-      if (newSave) errorMessage = "";
+      if (newSave) {
+        lastSavedSessionSerial = status.session_serial;
+        errorMessage = "";
+      }
       savedPath = status.saved_path ?? "";
       savedByHotkey = status.saved_by_hotkey;
       savedByTimeLimit = status.stopped_by_time_limit;
-      if ((newSave || newError) && page === "settings") {
+      // Show the result even if a whole recording happened between polls.
+      if ((ended || newSave || newError) && page === "settings") {
         const focusInside = settingsPage?.contains(document.activeElement) ?? false;
         void showMainPage(focusInside);
       }
