@@ -37,7 +37,7 @@ use tauri::{AppHandle, Manager, State};
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 #[cfg(windows)]
 use windows_capture::encoder::{
-    AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoSettingsBuilder,
+    AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoEncoderError, VideoSettingsBuilder,
     VideoSettingsSubType,
 };
 #[cfg(windows)]
@@ -829,9 +829,14 @@ impl RecordingHandler {
             ContainerSettingsBuilder::new(),
             &output.path,
         )
-        .map_err(|error| format!(
-            "Failed to initialize the encoder. If this PC does not support the codec, choose another one: {error}"
-        ))?;
+        .map_err(|error| match error {
+            VideoEncoderError::IoError(ref cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => {
+                output_exists_error(&output.path)
+            }
+            _ => format!(
+                "Failed to initialize the encoder. If this PC does not support the codec, choose another one: {error}"
+            ),
+        })?;
         let timeline = LossyTimeline::start(
             first_capture_ts, first_callback_at, Instant::now(), self.fps,
         );
@@ -3733,6 +3738,30 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn mp4_encoder_refuses_a_nonempty_file_after_the_reservation_is_released() {
+        use windows_capture::encoder::FAILING_PREPARATIONS;
+
+        wasapi::initialize_mta().ok().unwrap();
+        let directory = temporary_directory("mp4-encoder-collision");
+        let output = directory.join("demo.mp4");
+        drop(claim_output_file(Codec::H264, &output).unwrap());
+        let original = directory.join("original.mp4");
+        fs::rename(&output, &original).unwrap();
+        fs::write(&output, b"another recording").unwrap();
+
+        // Model the instant after the reservation closes, before WinRT opens the path.
+        let mut handler = idle_handler(EndBoundary::default());
+        handler.output = Some(OutputClaim { path: output.clone(), file: fs::File::open(original).unwrap() });
+        FAILING_PREPARATIONS.set(3);
+        let result = handler.start_encoder((320, 240), 0, Instant::now());
+        assert_eq!(fs::read(&output).unwrap(), b"another recording");
+        assert_eq!(FAILING_PREPARATIONS.replace(0), 3, "preparation ran before the collision check");
+        assert_eq!(result, Err(output_exists_error(&output)));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_failed_recording_names_the_mp4_only_when_it_was_closed() {
         let directory = temporary_directory("closed-mp4");
         fs::create_dir_all(&directory).unwrap();
@@ -5782,6 +5811,7 @@ pub(crate) mod tests {
         {
             let output = temporary_directory("rate-control").with_extension("mp4");
             drop(claim_output_file(Codec::H264, &output).unwrap().file);
+            // Each forced refusal leaves a partial header for the next attempt to discard.
             FAILING_PREPARATIONS.set(refused);
             let mut encoder = VideoEncoder::new(
                 VideoSettingsBuilder::new(320, 240).sub_type(codec).frame_rate(60),

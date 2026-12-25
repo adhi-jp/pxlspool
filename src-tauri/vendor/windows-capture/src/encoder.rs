@@ -1011,7 +1011,25 @@ impl VideoEncoder {
         container_settings: ContainerSettingsBuilder,
         path: P,
     ) -> Result<Self, VideoEncoderError> {
+        // pxlspool patch: the recorder releases its empty reservation just before this call.
+        // Check for a late writer under the exclusive WinRT open and keep it across retries.
         let path = path.as_ref();
+        match File::create_new(path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        let path = fs::canonicalize(path)?.to_string_lossy()[4..].to_string();
+        let path = Path::new(&path);
+        let path = &HSTRING::from(path.as_os_str().to_os_string());
+        let file = StorageFile::GetFileFromPathAsync(path)?.join()?;
+        let output = file.OpenAsync(FileAccessMode::ReadWrite)?.join()?;
+        if output.Size()? != 0 {
+            return Err(
+                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "The output file already contains data").into(),
+            );
+        }
+
         let preferred: &[RateControl] = match video_settings.sub_type {
             _ if video_settings.disabled => &[],
             VideoSettingsSubType::H264 => {
@@ -1023,18 +1041,34 @@ impl VideoEncoder {
         for &rate_control in preferred {
             let (video, audio, container) =
                 (video_settings.clone(), audio_settings.clone(), container_settings.clone());
-            if let Ok(encoder) = Self::open(video, audio, container, path, rate_control) {
+            // pxlspool patch: simulate a partial header after a forced preparation failure.
+            let inject_header = cfg!(debug_assertions) && FAILING_PREPARATIONS.get() > 0;
+            if let Ok(encoder) = Self::open(video, audio, container, &output, rate_control) {
                 return Ok(encoder);
             }
+            if inject_header {
+                let header = CryptographicBuffer::CreateFromByteArray(b"partial MP4 header")?;
+                let written = output.WriteAsync(&header)?.join()?;
+                debug_assert_ne!(written, 0);
+            }
+            // pxlspool patch: the failed source is gone. Clear only our own bytes before
+            // another attempt, without reopening a path that could now name a different file.
+            output.SetSize(0)?;
+            output.Seek(0)?;
+            if inject_header {
+                debug_assert_eq!(output.Size()?, 0);
+                debug_assert_eq!(output.Position()?, 0);
+            }
         }
-        Self::open(video_settings, audio_settings, container_settings, path, RateControl::EncoderDefault)
+        Self::open(video_settings, audio_settings, container_settings, &output, RateControl::EncoderDefault)
     }
 
     fn open(
         video_settings: VideoSettingsBuilder,
         audio_settings: AudioSettingsBuilder,
         container_settings: ContainerSettingsBuilder,
-        path: &Path,
+        // pxlspool patch: one exclusive output for all rate-control attempts.
+        media_stream_output: &IRandomAccessStream,
         rate_control: RateControl,
     ) -> Result<Self, VideoEncoderError> {
         let media_encoding_profile = MediaEncodingProfile::new()?;
@@ -1120,14 +1154,6 @@ impl VideoEncoder {
         let media_transcoder = MediaTranscoder::new()?;
         media_transcoder.SetHardwareAccelerationEnabled(true)?;
 
-        File::create(path)?;
-        let path = fs::canonicalize(path)?.to_string_lossy()[4..].to_string();
-        let path = Path::new(&path);
-        let path = &HSTRING::from(path.as_os_str().to_os_string());
-
-        let file = StorageFile::GetFileFromPathAsync(path)?.join()?;
-        let media_stream_output = file.OpenAsync(FileAccessMode::ReadWrite)?.join()?;
-
         if let RateControl::Variable { set_gop } = rate_control {
             media_encoding_profile.SetVideo(&variable_bitrate(&video_encoding_properties_cfg, set_gop)?)?;
         }
@@ -1135,7 +1161,8 @@ impl VideoEncoder {
         let transcode = media_transcoder
             .PrepareMediaStreamSourceTranscodeAsync(
                 &media_stream_source,
-                &media_stream_output,
+                // pxlspool patch: borrow the output checked by the file constructor.
+                media_stream_output,
                 &media_encoding_profile,
             )?
             .join()?;
