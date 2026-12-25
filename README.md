@@ -836,48 +836,9 @@ The [Windows release build](docs/releasing.md#notices)
 generates the application notices. See [SOURCES.txt](src-tauri/licenses/application/SOURCES.txt)
 for their scope and the source of the unmodified MPL 2.0 component.
 
-### Automated Windows and Linux releases
-
-[Build and release Windows and Linux](.github/workflows/release.yml) runs on every
-push to `main`. You can also run it manually on `main`. Both paths build
-and test the app and [Windows FFmpeg sidecar](tools/ffmpeg/README.md), verify
-both installers and the extracted Linux archive, and save a `release-prep`
-artifact without publishing.
-
-Releases after `v0.1.1` use hyphens in the download names.
-
-- Windows installers — `pxlspool-<version>-windows-x64.exe` and `pxlspool-<version>-windows-x64.msi`
-- Linux archive — `pxlspool-<version>-linux-x64.tar.gz`, which extracts to `pxlspool-<version>-linux-x64/`.
-  Automatic updates on Linux use the same archive.
-- Windows update archive — `pxlspool-<version>-windows-x64-update.tar.gz` with the files of a setup EXE installation.
-  Only the app's automatic updates use it.
-
-**Pushing a new stable tag such as `v0.3.0` publishes a GitHub Release
-automatically after all checks pass.** Restrict who can create `v*` tags
-and block tag updates and deletions in the repository rulesets. Only
-the publish job requests `contents: write`.
-
-1. Match the version in `package.json`, `src-tauri/tauri.conf.json`,
-   `src-tauri/Cargo.toml` and the pxlspool entry in `src-tauri/Cargo.lock`.
-2. Push to `main` and check both installers and the Linux archive for that commit.
-3. When ready to publish, tag that commit and push just the new tag.
-   For example, use `git tag -a v0.3.0 <commit> -m "pxlspool 0.3.0"`
-   followed by `git push origin refs/tags/v0.3.0`.
-
-A tag run needs the [signing key for updates](docs/releasing.md#signing-key-for-updates).
-Without its public half in `src-tauri/tauri.conf.json` or its secret half in the
-environment `release` on GitHub, the run stops and publishes nothing.
-
-The tag must be `vMAJOR.MINOR.PATCH` and point to a commit on `main`'s
-history. The tag run rebuilds and verifies the Windows MSI and NSIS installer,
-the Windows update archive, the Linux x64 archive and `ffmpeg-source.zip`. It
-generates release notes and uploads those five files with a shared `SHA256SUMS`
-and `latest.json`, seven files in all. `latest.json` names the version and holds
-the download addresses and signatures of the two archives for the app's update check.
-The workflow stops if a draft or release
-already exists for the tag. If a failed upload left an incomplete draft,
-review and discard that draft before retrying the failed job. Use a new
-version for corrections to an already published release.
+Maintainers build and publish releases with a GitHub Actions workflow. See
+[Publishing a release](docs/releasing.md#publishing-a-release) for the version,
+the tag and the files of a release.
 
 ### Redistributing binaries
 

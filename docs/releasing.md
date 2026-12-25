@@ -1,9 +1,52 @@
-# Building release packages
+# Building and publishing releases
 
 The [release workflow](../.github/workflows/release.yml) builds, checks and
-publishes the packages. See [Automated Windows and Linux releases](../README.md#automated-windows-and-linux-releases)
-for the version, tag and publishing steps. Use this page to build the packages
-locally, or when changing dependencies, the bundle or the packaging tools.
+publishes the packages. To release a version, follow [Publishing a release](#publishing-a-release).
+The other sections are for building the packages locally, and for changes to the
+signing key, dependencies, the bundle or the packaging tools.
+
+## Publishing a release
+
+[Build and release Windows and Linux](../.github/workflows/release.yml) runs on every
+push to `main`. You can also run it manually on `main`. Both paths build
+and test the app and [Windows FFmpeg sidecar](../tools/ffmpeg/README.md), verify
+both installers and the extracted Linux archive, and save a `release-prep`
+artifact without publishing.
+
+**Pushing a new stable tag such as `v0.3.0` publishes a GitHub Release
+automatically after all checks pass.** Restrict who can create `v*` tags
+and block tag updates and deletions in the repository rulesets. Only
+the publish job requests `contents: write`.
+
+1. Match the version in `package.json`, `src-tauri/tauri.conf.json`,
+   `src-tauri/Cargo.toml` and the pxlspool entry in `src-tauri/Cargo.lock`.
+2. Push to `main` and check both installers and the Linux archive for that commit.
+3. When ready to publish, tag that commit and push just the new tag.
+   For example, use `git tag -a v0.3.0 <commit> -m "pxlspool 0.3.0"`
+   followed by `git push origin refs/tags/v0.3.0`.
+
+A tag run needs the [signing key for updates](#signing-key-for-updates).
+Without its public half in `src-tauri/tauri.conf.json` or its secret half in the
+environment `release` on GitHub, the run stops and publishes nothing.
+
+The tag must be `vMAJOR.MINOR.PATCH` and point to a commit on `main`'s
+history. The workflow stops if a draft or release already exists for the tag.
+If a failed upload left an incomplete draft, review and discard that draft
+before retrying the failed job. Use a new version for corrections to an already
+published release.
+
+The tag run rebuilds and verifies the packages, generates release notes and
+uploads seven files. Releases after `v0.1.1` use hyphens in the download names.
+
+- Windows installers — `pxlspool-<version>-windows-x64.exe` and `pxlspool-<version>-windows-x64.msi`
+- Linux archive — `pxlspool-<version>-linux-x64.tar.gz`, which extracts to `pxlspool-<version>-linux-x64/`.
+  Automatic updates on Linux use the same archive.
+- Windows update archive — `pxlspool-<version>-windows-x64-update.tar.gz` with the files of a setup EXE installation.
+  Only the app's automatic updates use it.
+- FFmpeg source — `ffmpeg-source.zip`
+- Checksums of these five files — `SHA256SUMS`
+- Update information — `latest.json`, which names the version and holds the download
+  addresses and signatures of the two archives for the app's update check
 
 ## Linux x64
 
@@ -121,13 +164,6 @@ not sign and work without a key.
 Installed copies read `latest.json` from the release that GitHub marks as
 latest, and take only a higher version. To withdraw a faulty version, publish a
 higher one.
-
-## Requests of older CLIs
-
-The app must go on accepting the requests of every released CLI, starting with the
-first version that updates itself. The next start puts an update in place, so the
-CLI call that starts the app still runs the old CLI and sends its request to the
-new app. Add fields and commands, but keep the present ones and their meaning.
 
 ## Notices
 

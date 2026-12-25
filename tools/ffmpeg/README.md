@@ -55,7 +55,7 @@ simultaneous input pipes and the recovery path.
 
 [Build and release Windows and Linux](../../.github/workflows/release.yml) builds and
 tests the sidecar in the same run as the installers. It checks both payloads
-with 7-Zip. A [new stable tag](../../README.md#automated-windows-and-linux-releases)
+with 7-Zip. A [new stable tag](../../docs/releasing.md#publishing-a-release)
 publishes the installers with their matching source ZIP and the other release files.
 Linux uses the system FFmpeg.
 

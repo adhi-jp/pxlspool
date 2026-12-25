@@ -6,7 +6,7 @@ including in WSL.
 - For Linux and WSLg use Linux Cargo, Node.js and pnpm in the checkout.
 - For Windows use the [Windows mirror](#windows-run-from-wsl) and Windows tools
   through WSL interop.
-- To package or publish a release, see [Building release packages](releasing.md).
+- To package or publish a release, see [Building and publishing releases](releasing.md).
 
 ## Linux and WSLg
 

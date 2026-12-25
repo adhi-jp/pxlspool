@@ -22,5 +22,11 @@ a release. Use their commands as written.
 - `src-tauri/vendor/windows-capture` is a patched copy. Mark every local change
   with `// pxlspool patch:` and follow the [update steps](docs/development.md#vendored-dependency-windows-capture)
   instead of `cargo update`.
+- **Temporary rule, not a lasting promise of compatibility:** the app must accept
+  the requests of every released CLI, starting with the first version that
+  updates itself. A CLI call that starts the app can put an update in place, and
+  that old CLI then sends its request to the new app. In `src-tauri/src/ipc_protocol.rs`,
+  add fields and commands, but keep the present ones and their meaning. The rule
+  holds until the maintainer removes it.
 - Do not link to this file from other documents. Put instructions for people
   in `README.md` or `docs/`.
