@@ -70,6 +70,19 @@ fn variable_bitrate(video: &VideoEncodingProperties, set_gop: bool) -> windows::
 // pxlspool patch: the first failure to deliver a sample, shared by both streams and the encoder.
 type FirstError = Arc<OnceLock<windows::core::Error>>;
 
+// pxlspool patch: repeats spend a credit, but startup must remember the first delivery.
+struct VideoProgress {
+    repeat_credit: AtomicBool,
+    delivered: AtomicBool,
+}
+
+// pxlspool patch: a still target may need one repeat before the first sample is delivered.
+impl VideoProgress {
+    fn new() -> Self {
+        Self { repeat_credit: AtomicBool::new(true), delivered: AtomicBool::new(false) }
+    }
+}
+
 // pxlspool patch: deliver one sample, or end the stream when there is none.
 // After a failure every later request ends its stream, so the transcoder can
 // close a file that is readable up to that point.
@@ -817,8 +830,8 @@ pub struct VideoEncoder {
 
     // Transcode worker
     transcode_thread: Option<JoinHandle<Result<(), VideoEncoderError>>>,
-    // pxlspool patch: one repeat may follow progress by the video consumer.
-    video_progress: Arc<AtomicBool>,
+    // pxlspool patch: share the video consumer's progress with startup and keep-alive.
+    video_progress: Arc<VideoProgress>,
     // pxlspool patch: set by the sample handlers, which cannot return an error to the caller.
     first_error: FirstError,
 
@@ -894,7 +907,8 @@ impl VideoEncoder {
         audio_block_align: u32,
         audio_sample_rate: u32,
         video_frame_duration_ticks: i64,
-        video_progress: Arc<AtomicBool>,
+        // pxlspool patch: only the video handler can confirm delivery.
+        video_progress: Arc<VideoProgress>,
         first_error: FirstError,
     ) -> Result<i64, VideoEncoderError> {
         let token = media_stream_source.SampleRequested(&TypedEventHandler::<
@@ -979,8 +993,10 @@ impl VideoEncoder {
                             }
                             Ok(Some(sample))
                         });
+                        // pxlspool patch: publish delivery before granting a repeat credit.
                         if delivered {
-                            video_progress.store(true, atomic::Ordering::Relaxed);
+                            video_progress.delivered.store(true, atomic::Ordering::Release);
+                            video_progress.repeat_credit.store(true, atomic::Ordering::Release);
                         }
                         complete_request(&deferral_clone, &first_error_clone);
                         Ok(())
@@ -1136,7 +1152,8 @@ impl VideoEncoder {
         let frame_receiver = Arc::new(Mutex::new(frame_receiver_raw));
         let audio_receiver = Arc::new(Mutex::new(audio_receiver_raw));
 
-        let video_progress = Arc::new(AtomicBool::new(true));
+        // pxlspool patch: the initial repeat credit does not imply a delivered sample.
+        let video_progress = Arc::new(VideoProgress::new());
         let first_error = FirstError::default();
         let sample_requested = Self::attach_sample_requested_handlers(
             &media_stream_source,
@@ -1285,7 +1302,8 @@ impl VideoEncoder {
         let frame_receiver = Arc::new(Mutex::new(frame_receiver_raw));
         let audio_receiver = Arc::new(Mutex::new(audio_receiver_raw));
 
-        let video_progress = Arc::new(AtomicBool::new(true));
+        // pxlspool patch: track delivery and repeat credit for stream output as well.
+        let video_progress = Arc::new(VideoProgress::new());
         let first_error = FirstError::default();
         let sample_requested = Self::attach_sample_requested_handlers(
             &media_stream_source,
@@ -1404,7 +1422,14 @@ impl VideoEncoder {
     // completed sample can grant the next credit. Real and final frames bypass it.
     /// Allows one keep-alive frame initially and after video samples are consumed.
     pub fn take_video_progress(&self) -> bool {
-        self.video_progress.swap(false, atomic::Ordering::Relaxed)
+        self.video_progress.repeat_credit.swap(false, atomic::Ordering::Acquire)
+    }
+
+    // pxlspool patch: releasing the source pixels can precede delivery or even a sample failure.
+    /// None until the first video delivery, true after it, false on a sample error in either stream.
+    pub fn video_sample_status(&self) -> Option<bool> {
+        let delivered = self.video_progress.delivered.load(atomic::Ordering::Acquire);
+        if self.first_error.get().is_some() { Some(false) } else { delivered.then_some(true) }
     }
 
     /// Sends a video frame (DirectX). Returns immediately.

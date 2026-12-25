@@ -633,12 +633,6 @@ struct VideoBuffers {
 
 #[cfg(windows)]
 impl VideoBuffers {
-    // Whether the encoder has given back an image. Every previous one was sent to it.
-    fn any_consumed(&self, current_sent: bool) -> bool {
-        let current = current_sent.then_some(&self.current);
-        self.previous.iter().chain(current).any(|frame| Arc::strong_count(frame) == 1)
-    }
-
     // Allow a burst of encoder requests without growing by a whole BGRA image
     // every frame if the consumer stalls. Allocate lazily, including at 4K.
     const MAX_PREVIOUS: usize = 8;
@@ -708,8 +702,8 @@ impl RecordingHandler {
         if self.pipeline_error.is_some() {
             return Some(false);
         }
-        let timeline = self.timeline.filter(|timeline| timeline.last_submitted.is_some())?;
-        self.send_buffer.any_consumed(timeline.pending.is_none()).then_some(true)
+        let EncoderSlot::Active(encoder) = &self.encoder else { return None };
+        encoder.video_sample_status()
     }
 
     fn ended(&self, callback_at: Instant) -> bool {
@@ -4746,7 +4740,7 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn an_encoder_works_once_it_has_given_back_an_image() {
+    fn releasing_a_frame_alone_does_not_confirm_encoder_startup() {
         let mut handler = idle_handler(EndBoundary::default());
         assert_eq!(handler.encoder_works(), None);
         let mut timeline = timeline_from(Instant::now(), 0);
@@ -4762,7 +4756,7 @@ pub(crate) mod tests {
         handler.timeline.as_mut().unwrap().pending = Some(1);
         assert_eq!(handler.encoder_works(), None, "only an unsent image is free");
         drop(sent);
-        assert_eq!(handler.encoder_works(), Some(true));
+        assert_eq!(handler.encoder_works(), None, "a released buffer does not prove sample delivery");
         handler.record_pipeline_error("lost".to_string());
         assert_eq!(handler.encoder_works(), Some(false));
     }
@@ -5607,6 +5601,7 @@ pub(crate) mod tests {
             )
             .unwrap();
             // With no video delivered, polling cannot grant any more repeat frames.
+            assert_eq!(encoder.video_sample_status(), None);
             assert!(encoder.take_video_progress());
             assert!(!encoder.take_video_progress());
             encoder.check_transcode().unwrap();
@@ -5618,6 +5613,7 @@ pub(crate) mod tests {
             let start = Instant::now();
             handler.first_frame.set(start).unwrap();
             handler.timeline = Some(timeline_from(start, 0));
+            assert_eq!(handler.encoder_works(), None);
             handler.submit_buffer(0).unwrap();
             let deadline = start + Duration::from_secs(10);
             loop {
@@ -5626,6 +5622,8 @@ pub(crate) mod tests {
                 };
                 encoder.check_transcode().unwrap();
                 if encoder.take_video_progress() {
+                    assert!(!encoder.take_video_progress());
+                    assert_eq!(encoder.video_sample_status(), Some(true));
                     break;
                 }
                 assert!(Instant::now() < deadline, "first sample was not consumed");
@@ -5640,8 +5638,13 @@ pub(crate) mod tests {
                 0,
                 "duplicated without progress"
             );
-            handler.send_buffer.writable().fill(255);
+            // A fast encoder can release the current image before the next readback.
+            // The next image then reuses that same buffer while it waits for submission.
             let motion = handler.timeline.unwrap().wall_slot(Instant::now());
+            handler.timeline.as_mut().unwrap().pending = Some(motion);
+            handler.send_buffer.writable().fill(255);
+            assert!(handler.send_buffer.previous.is_empty());
+            assert_eq!(handler.encoder_works(), Some(true));
             handler.submit_buffer(motion).unwrap();
             while handler.timeline.unwrap().last_submitted.unwrap().0 == motion {
                 handler.send_keep_alive();
@@ -5706,9 +5709,12 @@ pub(crate) mod tests {
         use windows_capture::encoder::FAILING_SAMPLE;
         const CAUSE: &str = "0x8007000E";
         wasapi::initialize_mta().ok().unwrap();
-        for (name, with_audio, video_fails) in
-            [("video", true, true), ("silent", false, true), ("audio", true, false)]
-        {
+        for (name, with_audio, video_fails, fail_at) in [
+            ("first", false, true, 0),
+            ("video", true, true, 60),
+            ("silent", false, true, 60),
+            ("audio", true, false, 60),
+        ] {
             let output = temporary_directory("failed-sample").with_extension("mp4");
             let mut encoder = VideoEncoder::new(
                 VideoSettingsBuilder::new(320, 240).sub_type(VideoSettingsSubType::H264),
@@ -5717,10 +5723,10 @@ pub(crate) mod tests {
                 &output,
             )
             .unwrap();
-            // Fail after one second, then keep sending until the encoder refuses.
+            // Fail on the first sample or after one second, then send until the encoder refuses.
             let mut refused = None;
             for frame in 0..240_i64 {
-                let failing = |here: bool| here && frame == 60;
+                let failing = |here: bool| here && frame == fail_at;
                 let pixels = if failing(video_fails) { FAILING_SAMPLE.to_vec() } else { vec![0; 320 * 240 * 4] };
                 let mut sent = encoder.send_shared_frame_buffer(Arc::new(pixels), frame * 166_667);
                 if with_audio && frame % 6 == 0 {
@@ -5733,15 +5739,33 @@ pub(crate) mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(16));
             }
+            // Startup can poll before the next capture callback reports the failure.
+            // The source pixels have been returned even when the very first sample failed.
+            let mut handler = idle_handler(EndBoundary::default());
+            let mut timeline = timeline_from(Instant::now(), 0);
+            timeline.record_submission(0, Instant::now());
+            handler.timeline = Some(timeline);
+            handler.encoder = EncoderSlot::Active(encoder);
+            let startup = handler.encoder_works();
+            let EncoderSlot::Active(encoder) = std::mem::replace(&mut handler.encoder, EncoderSlot::Done) else {
+                unreachable!()
+            };
             let (done, finished) = mpsc::channel();
             let stopping = Instant::now();
             std::thread::spawn(move || done.send(encoder.finish_with_closed()));
             let (result, closed) = finished.recv_timeout(Duration::from_secs(10)).expect("finish did not return");
             let stop_time = stopping.elapsed();
+            assert_eq!(startup, Some(false), "{name}: sample failure hidden");
             let error = result.unwrap_err().to_string();
-            assert!(error.contains(CAUSE) && closed, "{name}: closed {closed}, {error}");
+            assert!(error.contains(CAUSE), "{name}: {error}");
             let (frame, error) = refused.expect("the producer never saw the failure");
-            assert!(error.contains(CAUSE) && (60..180).contains(&frame), "{name}: frame {frame}, {error}");
+            assert!(error.contains(CAUSE) && (fail_at..fail_at + 120).contains(&frame), "{name}: frame {frame}, {error}");
+            if fail_at == 0 {
+                // The encoder had no samples to turn into a playable file.
+                fs::remove_file(output).unwrap();
+                continue;
+            }
+            assert!(closed, "{name}: the partially recorded MP4 was not closed");
 
             // The sidecar cannot decode AAC, but the file duration covers the longer stream.
             let decoded = std::process::Command::new(
@@ -5997,6 +6021,17 @@ pub(crate) mod tests {
         let output = directory.join("region.mp4");
         let region = CaptureRegion { x: 0, y: 0, width: 200, height: 130 };
         let session = window.record(Codec::H264, Some(region), &output);
+        // Keep frames arriving during setup. Count the 60 steps only after the first delivery.
+        loop {
+            assert!(!session.capture.is_finished(), "region capture ended during startup");
+            assert!(session.started_at.elapsed() < ENCODER_SETUP_WAIT, "region encoder did not start");
+            match session.capture.encoder_works() {
+                Some(true) => break,
+                Some(false) => panic!("region encoder failed during startup"),
+                None => window.step(240, 160),
+            }
+        }
+        println!("region: encoder started after {:?}", session.started_at.elapsed());
         for _ in 0..60 {
             window.step(240, 160);
         }
