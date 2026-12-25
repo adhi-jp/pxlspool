@@ -696,6 +696,12 @@ or microphone recording.
 
 ### Linux capture
 
+While listing targets or resolving the target for recording, pxlspool reports a
+timeout after five seconds of waiting without a response on a connected X11
+socket. A request can involve several waits and take longer than five seconds.
+After the server responds again, refresh the window list in the app or run
+`pxlspool-cli list windows` and select a fresh window handle before retrying.
+
 Keep the target window visible, unobscured and at its original size.
 X11 window capture depends on the display server and compositor. Covering,
 minimizing, resizing or closing the window can affect the image or end

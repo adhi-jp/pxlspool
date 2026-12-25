@@ -1,11 +1,22 @@
 import { en } from "./en";
 import { ja } from "./ja";
 
+const x11Timeout = "The X11 server did not respond in time";
+const x11TimeoutJa = "X11 サーバーが時間内に応答しませんでした。";
+const x11TargetLabels = [
+  ["Could not connect to X11", "X11 に接続できませんでした"],
+  ["Could not query X11 extensions", "X11 の拡張機能を確認できませんでした"],
+  ["Could not get the monitor list", "モニターの一覧を取得できませんでした"],
+  ["Could not get the window list", "ウィンドウの一覧を取得できませんでした"],
+] as const;
+
 // Keys match messages returned by the Rust commands and recording status.
 const exactMessages = new Map([
   ["Already recording", "すでに録画中です。"],
   ["Only X11 windows can be recorded on XWayland", "XWayland では X11 ウィンドウを録画できます。"],
   ["DISPLAY is not set. Start the app in an X11 session", "DISPLAY が設定されていません。X11 セッションでアプリを起動してください。"],
+  [x11Timeout, x11TimeoutJa],
+  ...x11TargetLabels.map(([prefix, label]) => [`${prefix}: ${x11Timeout}`, `${label}: ${x11TimeoutJa}`] as const),
   ["The selected X11 monitor is unavailable. Select a monitor again", "選択した X11 モニターを利用できません。モニターを選び直してください。"],
   ["The selected X11 window is unavailable. Refresh the window list and select again", "選択した X11 ウィンドウを利用できません。一覧を更新して選び直してください。"],
   ["Resize the two-pixel window before recording lossless video", "1×2 または 2×1 ピクセルのウィンドウは、サイズを変更してからロスレスで録画してください。"],
@@ -74,9 +85,7 @@ const detailLabels = new Map([
   ["Invalid hotkey format", "ホットキーの形式が無効です"],
   ["Could not register the hotkey", "ホットキーを登録できませんでした"],
   ["Could not unregister the hotkey", "ホットキーの登録を解除できませんでした"],
-  ["Could not connect to X11", "X11 に接続できませんでした"],
-  ["Could not query X11 extensions", "X11 の拡張機能を確認できませんでした"],
-  ["Could not get the monitor list", "モニターの一覧を取得できませんでした"],
+  ...x11TargetLabels,
   ["Could not get the monitor index", "モニター番号を取得できませんでした"],
   ["Could not get the monitor name", "モニター名を取得できませんでした"],
   ["Could not get the monitor width", "モニターの幅を取得できませんでした"],
@@ -84,7 +93,6 @@ const detailLabels = new Map([
   ["Could not get the selected monitor", "選択したモニターを取得できませんでした"],
   ["Could not get the primary monitor", "メインモニターを取得できませんでした"],
   ["Could not get the position of the selected monitor", "選択したモニターの位置を取得できませんでした"],
-  ["Could not get the window list", "ウィンドウの一覧を取得できませんでした"],
   ["Could not get the main window handle", "メインウィンドウのハンドルを取得できませんでした"],
   ["Could not open the region selection", "範囲選択を開けませんでした"],
   ["Could not create the save folder", "保存先フォルダーを作成できませんでした"],

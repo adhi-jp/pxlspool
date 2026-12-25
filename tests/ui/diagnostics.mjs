@@ -8,6 +8,7 @@ import region from "../../src-tauri/src/region.rs?raw";
 import settings from "../../src-tauri/src/settings.rs?raw";
 import update from "../../src-tauri/src/update.rs?raw";
 import x11 from "../../src-tauri/src/x11.rs?raw";
+import x11Stream from "../../src-tauri/src/x11/stream.rs?raw";
 import { localizeDiagnostic, savedVideoPath } from "../../src/lib/i18n/diagnostics.ts";
 
 /** @param {(condition: boolean, message: string) => void} assert */
@@ -24,6 +25,8 @@ export function checkDiagnostics(assert) {
   }
 
   const errorDetail = String.raw`device error (0x80070005): C:\保存先\Could not save the settings`;
+  const x11Timeout = fromRust(x11Stream, "The X11 server did not respond in time");
+  const x11TimeoutJa = "X11 サーバーが時間内に応答しませんでした。";
   const failedSave = fromRust(settings, "Could not save the settings: {error}", errorDetail);
   const register = fromRust(hotkey, "Could not register the hotkey: {error}", "Ctrl+Shift+F9");
   const unregister = fromRust(hotkey, "Could not unregister the hotkey: {error}", "Ctrl+Alt+R");
@@ -123,6 +126,13 @@ export function checkDiagnostics(assert) {
     [fromRust(recording, "Select a recording target before using the hotkey"), "ホットキーを使う前に録画対象を選択してください。"],
     [fromRust(x11, "The selected X11 window is unavailable. Refresh the window list and select again"), "選択した X11 ウィンドウを利用できません。一覧を更新して選び直してください。"],
     [fromRust(x11, "Could not connect to X11: {error}", errorDetail), `X11 に接続できませんでした: ${errorDetail}`],
+    [x11Timeout, x11TimeoutJa],
+    [fromRust(x11, "Could not connect to X11: {error}", x11Timeout), `X11 に接続できませんでした: ${x11TimeoutJa}`],
+    [fromRust(x11, "Could not query X11 extensions: {error}", x11Timeout), `X11 の拡張機能を確認できませんでした: ${x11TimeoutJa}`],
+    [fromRust(x11, "Could not get the monitor list: {error}", x11Timeout), `モニターの一覧を取得できませんでした: ${x11TimeoutJa}`],
+    [fromRust(x11, "Could not get the window list: {TIMEOUT}", x11Timeout), `ウィンドウの一覧を取得できませんでした: ${x11TimeoutJa}`],
+    [fromRust(x11, "Could not get the window list: {error}", `Connection reset by peer (os error 104): ${x11Timeout}`),
+      `ウィンドウの一覧を取得できませんでした: Connection reset by peer (os error 104): ${x11Timeout}`],
     [linuxRecordingFailure, `録画に失敗しました: FFmpeg を実行できませんでした。ffmpeg をインストールして PATH に追加してください: ${errorDetail} / 出力ファイルを確保しました。ファイルを確認し、別のファイル名でやり直してください: ${linuxPath}`],
     [clockJump, "システムかアプリが一時停止したか、時計が変更されたため、録画を終了しました。"],
     [fromRust(linux, "Recording failed: {detail} / Video saved: {path}", clockJump, linuxPath), `録画に失敗しました: システムかアプリが一時停止したか、時計が変更されたため、録画を終了しました。 / 動画の保存先: ${linuxPath}`],

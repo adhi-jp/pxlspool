@@ -12,10 +12,12 @@ use x11rb::protocol::xproto::{
     WindowClass,
 };
 use x11rb::protocol::Event;
-use x11rb::rust_connection::RustConnection;
 
 use crate::ipc_protocol::CaptureTarget;
 use crate::recording::{CaptureRegion, MonitorInfo, WindowInfo};
+
+mod stream;
+use stream::{X11Connection, TIMEOUT};
 
 const WINDOW_ONLY: &str = "Only X11 windows can be recorded on XWayland";
 pub(crate) const MONITOR_UNAVAILABLE: &str =
@@ -45,7 +47,7 @@ pub(crate) struct Source {
 
 // The worker must never wait for a server reply, even if X11 stops responding.
 pub(crate) struct TargetWatch {
-    connection: RustConnection,
+    connection: X11Connection,
     output: Option<Output>,
 }
 
@@ -134,7 +136,7 @@ struct Client {
 
 struct X11 {
     display: String,
-    connection: RustConnection,
+    connection: X11Connection,
     root: Window,
     xwayland: bool,
 }
@@ -145,7 +147,7 @@ impl X11 {
             .ok()
             .filter(|display| !display.is_empty())
             .ok_or_else(|| "DISPLAY is not set. Start the app in an X11 session".to_string())?;
-        let (connection, screen) = x11rb::connect(Some(&display))
+        let (connection, screen) = stream::connect(&display)
             .map_err(|error| format!("Could not connect to X11: {error}"))?;
         let root = connection.setup().roots[screen].root;
         let xwayland = (|| -> Result<_, ReplyError> {
@@ -158,6 +160,10 @@ impl X11 {
             root,
             xwayland,
         })
+    }
+
+    fn timed_out(&self) -> bool {
+        self.connection.stream().timed_out()
     }
 
     fn outputs(&self, watch: bool) -> Result<Vec<Output>, ReplyError> {
@@ -287,13 +293,14 @@ impl X11 {
 
         // Without an EWMH list (including Xvfb without a window manager), look for
         // managed clients inside frames and allow named top-level windows.
-        Ok(conn
-            .query_tree(self.root)?
-            .reply()?
-            .children
-            .into_iter()
-            .map(|child| self.client_in_frame(child, atoms.WM_STATE).unwrap_or(child))
-            .collect())
+        let children = conn.query_tree(self.root)?.reply()?.children;
+        let mut clients = Vec::with_capacity(children.len());
+        for child in children {
+            let client = self.client_in_frame(child, atoms.WM_STATE).unwrap_or(child);
+            conn.stream().check_timeout()?;
+            clients.push(client);
+        }
+        Ok(clients)
     }
 
     fn client_in_frame(&self, frame: Window, wm_state: Atom) -> Option<Window> {
@@ -464,22 +471,42 @@ static WINDOWS: LazyLock<Mutex<WindowRegistry>> = LazyLock::new(|| {
 
 impl WindowRegistry {
     fn windows(&mut self) -> Result<Vec<WindowInfo>, String> {
-        if self.listing.is_none() {
-            self.listing = Some(X11::connect()?);
+        let result = (|| {
+            if self.listing.is_none() {
+                self.listing = Some(X11::connect()?);
+            }
+            let (atoms, ids) = self.listing.as_ref().unwrap().clients()?;
+            self.list_windows(&atoms, ids)
+        })();
+        if result.is_err() {
+            self.clear_listing();
         }
+        result
+    }
+
+    fn list_windows(&mut self, atoms: &Atoms, ids: Vec<Window>) -> Result<Vec<WindowInfo>, String> {
         let x11 = self.listing.as_ref().unwrap();
-        let (atoms, ids) = x11.clients()?;
         // Drop stale mappings before selecting events on any replacement.
         self.handles.retain(|&id, _| x11.subscribed(id));
+        if x11.timed_out() {
+            return Err(format!("Could not get the window list: {TIMEOUT}"));
+        }
         let mut windows = Vec::new();
         for id in ids {
             if checked_window_id(x11.root, id as usize).is_none() {
                 continue;
             }
-            if !self.handles.contains_key(&id) && x11.subscribe(id).is_err() {
-                continue;
+            let client = if self.handles.contains_key(&id) || x11.subscribe(id).is_ok() {
+                x11.client(id, atoms)
+            } else {
+                None
+            };
+            // A disappearing window is normal. A silent server invalidates the
+            // entire snapshot and its subscription proofs.
+            if x11.timed_out() {
+                return Err(format!("Could not get the window list: {TIMEOUT}"));
             }
-            let Some(client) = x11.client(id, &atoms) else {
+            let Some(client) = client else {
                 continue;
             };
             if self.next >= MAX_HANDLE {
@@ -502,7 +529,26 @@ impl WindowRegistry {
         Ok(windows)
     }
 
-    fn select(&self, hwnd: usize, capture: &X11) -> Option<(Window, Client)> {
+    fn clear_listing(&mut self) {
+        self.listing = None;
+        self.handles.clear();
+    }
+
+    fn select(&mut self, hwnd: usize, capture: &X11) -> Result<(Window, Client), String> {
+        let selected = self.select_window(hwnd, capture);
+        // Check both connections even when selection returns early. Only the
+        // listing connection owns the subscription proofs for opaque handles.
+        if self.listing.as_ref().is_some_and(X11::timed_out) {
+            self.clear_listing();
+            return Err(TIMEOUT.into());
+        }
+        if capture.timed_out() {
+            return Err(TIMEOUT.into());
+        }
+        selected.ok_or_else(|| WINDOW_UNAVAILABLE.into())
+    }
+
+    fn select_window(&self, hwnd: usize, capture: &X11) -> Option<(Window, Client)> {
         let listing = self.listing.as_ref()?;
         if listing.display != capture.display {
             return None;
@@ -524,13 +570,10 @@ impl WindowRegistry {
 }
 
 pub(crate) fn windows() -> Result<Vec<WindowInfo>, String> {
-    let mut registry = WINDOWS.lock().unwrap_or_else(|error| error.into_inner());
-    let result = registry.windows();
-    if result.is_err() {
-        registry.listing = None;
-        registry.handles.clear();
-    }
-    result
+    WINDOWS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .windows()
 }
 
 pub(crate) fn resolve(target: Option<&CaptureTarget>) -> Result<Source, String> {
@@ -564,8 +607,7 @@ pub(crate) fn resolve(target: Option<&CaptureTarget>) -> Result<Source, String> 
             let (id, client) = WINDOWS
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .select(*hwnd, &x11)
-                .ok_or(WINDOW_UNAVAILABLE)?;
+                .select(*hwnd, &x11)?;
             (
                 Some(id),
                 CaptureRegion {
@@ -595,6 +637,155 @@ pub(crate) fn resolve(target: Option<&CaptureTarget>) -> Result<Source, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{ErrorKind, IoSlice, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+    use x11rb::errors::ConnectError;
+    use x11rb::protocol::xproto::Setup;
+    use x11rb::rust_connection::{DefaultStream, PollMode, Stream};
+
+    fn reply_stream() -> (stream::ReplyStream, UnixStream) {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let (stream, _) = DefaultStream::from_unix_stream(stream).unwrap();
+        (
+            stream::ReplyStream::new(stream, Duration::from_millis(20)),
+            peer,
+        )
+    }
+
+    fn silent_x11() -> (X11, UnixStream) {
+        let (stream, peer) = reply_stream();
+        let setup = Setup {
+            maximum_request_length: u16::MAX,
+            resource_id_mask: 0xffff,
+            ..Setup::default()
+        };
+        let x11 = X11 {
+            display: ":fixture".into(),
+            connection: X11Connection::for_connected_stream(stream, setup).unwrap(),
+            root: 1,
+            xwayland: false,
+        };
+        (x11, peer)
+    }
+
+    #[test]
+    fn a_silent_x11_peer_times_out_during_the_setup_handshake() {
+        let (stream, _peer) = reply_stream();
+        let result = X11Connection::connect_to_stream(stream, 0);
+        assert!(matches!(result, Err(ConnectError::IoError(error))
+            if error.kind() == ErrorKind::TimedOut && error.to_string() == TIMEOUT));
+    }
+
+    #[test]
+    fn x11_socket_io_rejects_late_bytes_after_a_timeout() {
+        let (stream, mut peer) = reply_stream();
+        let mut buffer = [0];
+        let mut fds = Vec::new();
+        let blocked = stream.read(&mut buffer, &mut fds).unwrap_err();
+        assert_eq!(blocked.kind(), ErrorKind::WouldBlock);
+        assert!(!stream.timed_out());
+        peer.write_all(b"a").unwrap();
+        stream.poll(PollMode::Readable).unwrap();
+        assert_eq!(stream.read(&mut buffer, &mut fds).unwrap(), 1);
+        assert_eq!(&buffer, b"a");
+        let error = stream.poll(PollMode::Readable).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert!(stream.timed_out());
+        peer.write_all(b"b").unwrap();
+        for error in [
+            stream.poll(PollMode::Readable).unwrap_err(),
+            stream.read(&mut buffer, &mut fds).unwrap_err(),
+            stream.write(b"c", &mut fds).unwrap_err(),
+            stream
+                .write_vectored(&[IoSlice::new(b"d")], &mut fds)
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), ErrorKind::TimedOut);
+        }
+    }
+
+    #[test]
+    fn a_window_listing_timeout_discards_the_connection_and_aliases() {
+        let (listing, _peer) = silent_x11();
+        assert!(listing.connection.poll_for_event().unwrap().is_none());
+        assert!(!listing.timed_out());
+        let mut registry = WindowRegistry {
+            listing: Some(listing),
+            handles: HashMap::from([(42, 100)]),
+            next: 101,
+        };
+        let Err(error) = registry.windows() else {
+            panic!("a silent X11 server returned a window list");
+        };
+        assert_eq!(error, format!("Could not get the window list: {TIMEOUT}"));
+        assert!(registry.listing.is_none());
+        assert!(registry.handles.is_empty());
+        assert_eq!(registry.next, 101);
+    }
+
+    #[test]
+    fn a_timeout_after_listing_client_ids_cannot_return_a_window_list() {
+        let atoms = Atoms {
+            _NET_CLIENT_LIST: 50,
+            _NET_WM_NAME: 51,
+            _NET_WM_PID: 52,
+            UTF8_STRING: 53,
+            WM_STATE: 54,
+        };
+        for (handles, ids, stage) in [
+            (HashMap::from([(42, 100)]), vec![], "checking an old alias"),
+            (HashMap::new(), vec![42], "subscribing to a new window"),
+        ] {
+            let (listing, _peer) = silent_x11();
+            let mut registry = WindowRegistry {
+                listing: Some(listing),
+                handles,
+                next: 101,
+            };
+            let Err(error) = registry.list_windows(&atoms, ids) else {
+                panic!("window list returned after a timeout while {stage}");
+            };
+            assert_eq!(error, format!("Could not get the window list: {TIMEOUT}"));
+            assert_eq!(registry.next, 101);
+        }
+    }
+
+    #[test]
+    fn selection_discards_aliases_only_when_the_listing_times_out() {
+        let (listing, _listing_peer) = silent_x11();
+        let (capture, _capture_peer) = silent_x11();
+        let mut registry = WindowRegistry {
+            listing: Some(listing),
+            handles: HashMap::from([(42, 100)]),
+            next: 101,
+        };
+        let Err(error) = registry.select(100, &capture) else {
+            panic!("a silent X11 server returned a capture target");
+        };
+        assert_eq!(error, TIMEOUT);
+        assert!(capture.timed_out());
+        assert_eq!(registry.handles.get(&42), Some(&100));
+
+        let listing = registry.listing.as_ref().unwrap();
+        assert!(!listing.timed_out());
+        listing
+            .connection
+            .stream()
+            .poll(PollMode::Readable)
+            .unwrap_err();
+        let (capture, _capture_peer) = silent_x11();
+        // An unknown alias returns early inside selection. The listing's
+        // expired connection still has to be cleared.
+        let Err(error) = registry.select(99, &capture) else {
+            panic!("an unknown alias returned a capture target");
+        };
+        assert_eq!(error, TIMEOUT);
+        assert!(!capture.timed_out());
+        assert!(registry.listing.is_none());
+        assert!(registry.handles.is_empty());
+        assert_eq!(registry.next, 101);
+    }
 
     #[test]
     #[ignore = "requires an isolated X11 display without a window manager (xvfb-run)"]
