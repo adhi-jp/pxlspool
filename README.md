@@ -2,10 +2,9 @@
 
 A screen and app recorder for Windows and Linux. Save H.264 or HEVC video
 as MP4, or lossless RGB video (Ut Video) as MKV.
-Built with TAURI® 2 + SvelteKit + Rust.
 
 Download the [latest release](https://github.com/adhi-jp/pxlspool/releases/latest)
-for Windows x64 (setup EXE or MSI) or [Linux x64](#download-the-linux-release) (tar.gz).
+for [Windows x64](#windows) (setup EXE or MSI) or [Linux x64](#linux-x64) (tar.gz).
 
 | Environment | What you can record |
 | --- | --- |
@@ -14,9 +13,47 @@ for Windows x64 (setup EXE or MSI) or [Linux x64](#download-the-linux-release) (
 | WSLg and other XWayland sessions | Individual Linux X11 windows |
 
 In WSL, choose the edition based on what you want to record. Run the
-[Linux build](#linux-and-wslg) for Linux apps on WSLg. Use the Windows
-edition for the Windows desktop and Windows apps. The Linux build cannot
+[Linux edition](#linux-x64) for Linux apps on WSLg. Use the Windows
+edition for the Windows desktop and Windows apps. The Linux edition cannot
 capture native Wayland windows or desktops.
+
+## Install
+
+### Windows
+
+Check the [Windows recording requirements](#windows-recording-requirements),
+then run the setup EXE or the MSI. Only an installation by the setup EXE
+[updates itself](#automatic-updates). The Windows programs are not code-signed.
+
+For a portable copy, keep `pxlspool.exe`, `pxlspool-cli.exe`, `ffmpeg.exe` and the
+complete `licenses/` folder of an installation together.
+
+### Linux x64
+
+The Linux x64 build is tested on Ubuntu 24.04. Download
+`pxlspool-0.4.0-linux-x64.tar.gz` and `SHA256SUMS` from the
+[same release](https://github.com/adhi-jp/pxlspool/releases/tag/v0.4.0).
+In the download directory, install the runtime dependencies and check the archive.
+
+```sh
+sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0t64 ffmpeg
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+Once the Linux archive reports `OK`, extract it and start the app.
+
+```sh
+tar -xzf pxlspool-0.4.0-linux-x64.tar.gz
+cd pxlspool-0.4.0-linux-x64
+./pxlspool
+```
+
+Keep both executables and the `licenses/` directory together. In a folder that
+you can write to, the app [updates itself](#automatic-updates).
+Use `./pxlspool-cli` in the same directory for the [CLI](#typical-workflow).
+See the [Linux recording requirements](#linux-recording-requirements) for
+X11, XWayland and system audio. The app uses the system FFmpeg. No Linux
+installer is provided.
 
 ## Usage
 
@@ -248,9 +285,10 @@ If the app is closed, the recorder starts without a window or global hotkey.
 Use `pxlspool-cli` for the Linux app and `pxlspool-cli.exe` for the Windows
 app. Both can be run from bash in WSL. The Windows CLI also works from PowerShell.
 
-`pxlspool-cli.exe` is built in the same folder as `pxlspool.exe` and is included in the
-installer together with the GUI. It is not added to PATH, so take its location in the install folder and
-call it by its full path.
+Both Windows installers put `pxlspool-cli.exe` next to `pxlspool.exe`, by default in
+`%LOCALAPPDATA%\pxlspool` (setup EXE) or `%ProgramFiles%\pxlspool` (MSI). It is not
+added to PATH, so call it by its full path. On Linux, `pxlspool-cli` is in the
+extracted folder.
 
 ### Commands
 
@@ -457,13 +495,13 @@ Save the result of `stop`. It closes a CLI-only instance after finalization,
 including on failure. A later `status` or `stop` then reports that pxlspool
 is not running. Scripts should omit `quit` because it can close a user's app.
 
-On **Linux and WSLg**, run the CLI from the checkout root after the
-[Linux build](#linux-and-wslg). List windows and replace `5123456789123456` with
+On **Linux and WSLg**, run the CLI from the
+[extracted folder](#linux-x64). List windows and replace `5123456789123456` with
 the `hwnd` of your target. This example uses a relative output path and
 turns off audio for this recording.
 
 ```bash
-CLI=./src-tauri/target/debug/pxlspool-cli
+CLI=./pxlspool-cli
 "$CLI" list windows
 if "$CLI" start --max-duration 120 --window 5123456789123456 --codec h264 --audio off --output ./demo.mp4
 then
@@ -473,15 +511,15 @@ then
 fi
 ```
 
-The **Windows** examples below use the [x64 release build](docs/releasing.md#windows-x64).
-For an installed copy,
+The **Windows** examples below use the default folder of the setup EXE.
+For the MSI or another folder,
 set `CLI` or `$cli` to the full path of the installed `pxlspool-cli.exe`.
 Replace the sample HWND with one from `list windows`.
 
 From bash in WSL:
 
 ```bash
-CLI="$(wslpath -u "$(cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')")/pxlspool-target/x86_64-pc-windows-msvc/release/pxlspool-cli.exe"
+CLI="$(wslpath -u "$(cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')")/pxlspool/pxlspool-cli.exe"
 
 "$CLI" list windows | jq -r '.windows[] | "\(.hwnd)\t\(.title)"'
 
@@ -498,7 +536,7 @@ wslpath -u "$saved"                         # convert to a path that WSL can ope
 PowerShell example:
 
 ```powershell
-$cli = "$env:LOCALAPPDATA\pxlspool-target\x86_64-pc-windows-msvc\release\pxlspool-cli.exe"
+$cli = "$env:LOCALAPPDATA\pxlspool\pxlspool-cli.exe"
 $r = & $cli start --max-duration 120 --window 1234567 | ConvertFrom-Json
 if (-not $r.ok) { throw $r.error }
 # ... the task you want to record ...
@@ -595,80 +633,9 @@ $r.saved_path
   bitrate if set, otherwise the saved preset. Lossless ignores both. Overrides
   apply only to that recording and leave the saved settings unchanged. Use
   `--output` to specify the complete file path for one recording.
-- The **Linux CLI** uses an abstract Unix domain socket named for the
-  effective user ID and root filesystem identity. The CLI and GUI both check
-  the peer's user ID. Other processes running as your Linux user can control recording.
-- The **Windows CLI** communicates with the app over the local named pipe
-  `\\.\pipe\pxlspool-<user SID>`. The pipe is owned by that Windows
-  user, and only that user can access it. The CLI does not communicate with a pipe owned
-  by another user. Any process running as the same Windows user
-  can start and stop recording through this pipe. It cannot be controlled from
-  other machines.
-
-## Build and run
-
-### Linux and WSLg
-
-#### Download the Linux release
-
-The Linux x64 build is tested on Ubuntu 24.04. Download
-`pxlspool-0.4.0-linux-x64.tar.gz` and `SHA256SUMS` from the
-[same release](https://github.com/adhi-jp/pxlspool/releases/tag/v0.4.0).
-In the download directory, install the runtime dependencies and check the archive.
-
-```sh
-sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0t64 ffmpeg
-sha256sum --check --ignore-missing SHA256SUMS
-```
-
-Once the Linux archive reports `OK`, extract it and start the app.
-
-```sh
-tar -xzf pxlspool-0.4.0-linux-x64.tar.gz
-cd pxlspool-0.4.0-linux-x64
-./pxlspool
-```
-
-Keep both executables and the `licenses/` directory together. In a folder that
-you can write to, the app [updates itself](#automatic-updates).
-Use `./pxlspool-cli` in the same directory for the [CLI](#typical-workflow).
-See the [Linux recording requirements](#linux-recording-requirements) for
-X11, XWayland and system audio.
-
-#### Build from source
-
-Install Rust, Node.js, pnpm and the
-[Linux prerequisites for Tauri](https://v2.tauri.app/start/prerequisites/),
-including GTK 3 and WebKitGTK 4.1 development files. Check the
-[Linux recording requirements](#linux-recording-requirements) below.
-Use Linux tools from the checkout root in a graphical Linux or WSLg session.
-
-```sh
-pnpm install --frozen-lockfile
-pnpm tauri build --debug --no-bundle
-./src-tauri/target/debug/pxlspool
-```
-
-Keep `pxlspool-cli` next to `pxlspool` for [CLI startup](#typical-workflow).
-For development, use `pnpm tauri dev` after installing dependencies.
-See [Development](docs/development.md#linux-and-wslg) for Linux build checks.
-Linux builds use the system FFmpeg. No Linux installer is provided.
-
-### Windows
-
-Clone the repository into the WSL file system and install the Windows toolchain.
-Set up the FFmpeg sidecar before building, including for `cargo check`. See
-[FFmpeg sidecar for Windows](docs/development.md#ffmpeg-sidecar-for-windows) for artifact installation and verification
-or [build FFmpeg locally](tools/ffmpeg/README.md).
-
-Run `tools/windows/dev.sh` from WSL for development. It syncs the checkout into
-`%LOCALAPPDATA%\pxlspool-mirror`, installs dependencies, and launches the app.
-**Reserve that Windows folder for the build mirror.** Sync overwrites files
-and removes files that have disappeared from the checkout.
-
-Run the browser tests with `pnpm test:ui` in the Windows build mirror.
-They use Node and Microsoft Edge on Windows, and mock the actual recording.
-If Edge is not in its standard location, set `EDGE_PATH` to the path of its executable.
+- **Who can control recording**: any process running as the same Windows user, or
+  as the same user of the same Linux installation, can start and stop recording.
+  Other users and other machines cannot.
 
 ## Requirements
 
@@ -701,10 +668,9 @@ and `ffmpeg -hide_banner -encoders`.
 - Windows 11 (tested on the development machine, build 26200; other environments are untested)
 - A GPU with hardware encoding (verified on one development machine only;
   without an H.264/HEVC encoder, starting a recording fails with an error)
-- H.264 / HEVC recording requires Windows 11 24H2 (build 26100) or later
-  because it uses `GraphicsCaptureSession.MinUpdateInterval`. On earlier builds,
-  starting an H.264 / HEVC recording fails with an error. Lossless recording
-  uses this API when available and still works without it.
+- H.264 / HEVC recording requires Windows 11 24H2 (build 26100) or later.
+  On earlier builds, starting an H.264 / HEVC recording fails with an error.
+  Lossless recording does not need that version.
 - The Windows installers include `ffmpeg.exe` for lossless recording.
 
 ## Known constraints
@@ -749,7 +715,7 @@ With an older FFmpeg the unfinished file is unplayable.
 ### Windows capture
 
 - **Yellow border**: while recording, by Windows design (Windows Graphics Capture),
-  a yellow border is shown around the recording target. Unpackaged apps cannot remove it.
+  a yellow border is shown around the recording target. pxlspool cannot remove it.
 - **MP4 file size and motion**: pxlspool requests variable bitrate for H.264 and HEVC
   so that simple scenes can take less space. It uses the selected target for both the
   average and requested peak. Actual rates depend on the encoder and can exceed
@@ -803,52 +769,16 @@ With an older FFmpeg the unfinished file is unplayable.
   at stop, or was unavailable for 2 seconds or more in total, stopping reports it as an error and
   the video is still saved. An app set to play on a device other than the default is not recorded.
 
+## Development
+
+To build pxlspool from source, see [Development](docs/development.md).
+
 ## License
 
 pxlspool is distributed under the [MIT License](LICENSE).
-Third-party components retain their own terms. This repository includes the
-[windows-capture license](src-tauri/vendor/windows-capture/LICENCE) and the
-[Fluent UI System Icons license](src/lib/LICENSE-fluentui-system-icons.txt).
+Third-party components retain their own terms. Each package has the license
+texts and notices in its `licenses/` folder.
 
-## Distribution notes
-
-The Linux x64 archive includes the GUI, CLI and five documents under
-`licenses/`. These are `pxlspool/LICENSE`, `fluentui-system-icons/LICENSE.txt`,
-and `Dependencies.txt`, `Rust.html` and `SOURCES.txt` under `application/`.
-Linux uses the system FFmpeg.
-
-The Windows installers package the GUI, CLI and FFmpeg. For a portable copy,
-keep `pxlspool.exe`, `pxlspool-cli.exe`, `ffmpeg.exe`, and the complete installed
-`licenses/` directory together. The CLI launches its sibling GUI, which uses
-the adjacent FFmpeg for lossless recording.
-
-The bundle maps the following files into `licenses/`:
-
-- `pxlspool/LICENSE` and `windows-capture/LICENCE`
-- `application/Dependencies.txt` for Rust crates, browser code and installer components
-- `application/Rust.html` for the Rust standard library
-- `application/SOURCES.txt`, `WebView2-LICENSE.txt`, `WebView2-NOTICE.txt`,
-  `NSIS.txt` and `WiX.txt` in the same directory
-- `fluentui-system-icons/LICENSE.txt` (NSIS) or
-  `fluentui-system-icons/LICENSE-fluentui-system-icons.txt` (MSI)
-- `ffmpeg/NOTICE.txt`, `ffmpeg/ffmpeg-notices.txt`, `ffmpeg/COPYING.LGPLv3`,
-  and `ffmpeg/COPYING.GPLv3`
-
-The [Windows release build](docs/releasing.md#notices)
-generates the application notices. See [SOURCES.txt](src-tauri/licenses/application/SOURCES.txt)
-for their scope and the source of the unmodified MPL 2.0 component.
-
-Maintainers build and publish releases with a GitHub Actions workflow. See
-[Publishing a release](docs/releasing.md#publishing-a-release) for the version,
-the tag and the files of a release.
-
-### Redistributing binaries
-
-When distributing either Windows installer, the Windows update archive or a portable Windows copy, offer the matching
-**ffmpeg-source.zip** alongside the download at no extra charge. Keep the
-source available while distributing the binaries. Use the ZIP and
-`SHA256SUMS` from the same run. GitHub Actions artifacts expire.
-
-Adding to PATH and code signing of the Windows programs are not set up yet.
-
-TAURI is a trademark of The Tauri Programme within the Commons Conservancy.
+The Windows packages include FFmpeg under the GNU LGPL version 3 or later. Its
+source is `ffmpeg-source.zip` on the same release page. If you redistribute the
+packages, see [Redistributing binaries](docs/releasing.md#redistributing-binaries).

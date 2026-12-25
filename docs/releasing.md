@@ -3,7 +3,8 @@
 The [release workflow](../.github/workflows/release.yml) builds, checks and
 publishes the packages. To release a version, follow [Publishing a release](#publishing-a-release).
 The other sections are for building the packages locally, and for changes to the
-signing key, dependencies, the bundle or the packaging tools.
+signing key, dependencies, the bundle or the packaging tools. To pass on the
+packages yourself, see [Redistributing binaries](#redistributing-binaries).
 
 ## Publishing a release
 
@@ -78,6 +79,7 @@ cmd.exe /d /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror && set CARGO_TARGET_DIR=%LOC
 
 Use the full command for packaging. A standalone rebundle can reuse old files.
 The installers are in `%LOCALAPPDATA%\pxlspool-target\x86_64-pc-windows-msvc\release\bundle`.
+The built `pxlspool.exe` and `pxlspool-cli.exe` are in the `release` folder above it.
 Reserve this target-specific release directory for packaging. The MSI bundler
 can pick up old DLLs such as `pxlspool_lib.dll` left by other builds.
 
@@ -88,7 +90,7 @@ flags.
 
 Before sharing the packages, check the following.
 
-- Both installers contain the files in [Distribution notes](../README.md#distribution-notes)
+- Both installers contain the files in [Distribution notes](#distribution-notes)
   and no unexpected DLLs.
 - The packaged executables contain no local paths.
 
@@ -178,3 +180,44 @@ missing or do not match.
 Inspect the generated files when changing dependencies, features or targets.
 Check [SOURCES.txt](../src-tauri/licenses/application/SOURCES.txt) and refresh
 the SDK, installer and supplemental texts when upgrading the tools.
+
+## Distribution notes
+
+The Linux x64 archive includes the GUI, CLI and five documents under
+`licenses/`. These are `pxlspool/LICENSE`, `fluentui-system-icons/LICENSE.txt`,
+and `Dependencies.txt`, `Rust.html` and `SOURCES.txt` under `application/`.
+Linux uses the system FFmpeg.
+
+The Windows installers package the GUI, CLI and FFmpeg. For a portable copy,
+keep `pxlspool.exe`, `pxlspool-cli.exe`, `ffmpeg.exe`, and the complete installed
+`licenses/` directory together. The CLI launches its sibling GUI, which uses
+the adjacent FFmpeg for lossless recording.
+
+The bundle maps the following files into `licenses/`:
+
+- `pxlspool/LICENSE` and `windows-capture/LICENCE`
+- `application/Dependencies.txt` for Rust crates, browser code and installer components
+- `application/Rust.html` for the Rust standard library
+- `application/SOURCES.txt`, `WebView2-LICENSE.txt`, `WebView2-NOTICE.txt`,
+  `NSIS.txt` and `WiX.txt` in the same directory
+- `fluentui-system-icons/LICENSE.txt` (NSIS) or
+  `fluentui-system-icons/LICENSE-fluentui-system-icons.txt` (MSI)
+- `ffmpeg/NOTICE.txt`, `ffmpeg/ffmpeg-notices.txt`, `ffmpeg/COPYING.LGPLv3`,
+  and `ffmpeg/COPYING.GPLv3`
+
+The [Windows release build](#notices)
+generates the application notices. See [SOURCES.txt](../src-tauri/licenses/application/SOURCES.txt)
+for their scope and the source of the unmodified MPL 2.0 component.
+
+This repository includes the
+[windows-capture license](../src-tauri/vendor/windows-capture/LICENCE) and the
+[Fluent UI System Icons license](../src/lib/LICENSE-fluentui-system-icons.txt).
+
+### Redistributing binaries
+
+When distributing either Windows installer, the Windows update archive or a portable Windows copy, offer the matching
+**ffmpeg-source.zip** alongside the download at no extra charge. Keep the
+source available while distributing the binaries. Use the ZIP and
+`SHA256SUMS` from the same run. GitHub Actions artifacts expire.
+
+Adding to PATH and code signing of the Windows programs are not set up yet.

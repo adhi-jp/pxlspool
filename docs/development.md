@@ -1,5 +1,8 @@
 # Development
 
+pxlspool is built with TAURI® 2, SvelteKit and Rust.
+TAURI is a trademark of The Tauri Programme within the Commons Conservancy.
+
 Use pnpm on both platforms. Keep the source checkout on a Linux file system,
 including in WSL.
 
@@ -10,7 +13,9 @@ including in WSL.
 
 ## Linux and WSLg
 
-Install the [build prerequisites](../README.md#build-from-source) and the system
+Install Rust, Node.js, pnpm and the
+[Linux prerequisites for Tauri](https://v2.tauri.app/start/prerequisites/),
+including GTK 3 and WebKitGTK 4.1 development files. Linux builds use the system
 FFmpeg described in the [recording requirements](../README.md#linux-recording-requirements).
 Run the development server and GUI from the checkout root in a graphical
 session with `DISPLAY` set.
@@ -19,6 +24,17 @@ session with `DISPLAY` set.
 pnpm install --frozen-lockfile
 pnpm tauri dev
 ```
+
+To build the app and the CLI without the development server, run the following
+from the same directory and start the app.
+
+```sh
+pnpm tauri build --debug --no-bundle
+./src-tauri/target/debug/pxlspool
+```
+
+The debug CLI is `./src-tauri/target/debug/pxlspool-cli`. Keep it next to
+`pxlspool`, because it starts the app from its own folder.
 
 For Linux verification, run the following from the same directory. The tests
 marked as ignored need their own Xvfb display (`xvfb` and `xauth`) because
@@ -40,7 +56,8 @@ pnpm tauri build --debug --no-bundle
 ```
 
 For a recording check, use a dedicated visible X11 test window with known
-content. Follow the [CLI example](../README.md#typical-workflow), then check
+content. Follow the Linux [CLI example](../README.md#typical-workflow) from the
+checkout root with `CLI=./src-tauri/target/debug/pxlspool-cli`, then check
 the streams with `ffprobe` and inspect decoded frames. WSLg and other
 XWayland sessions support X11 client windows only, so test monitor and
 region capture in a native X11 session. Set `GDK_BACKEND=x11` when launching
@@ -99,6 +116,10 @@ Tests (after the same sync and install):
 cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe test --locked'
 cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror && pnpm test:ui'
 ```
+
+The browser tests (`pnpm test:ui`) use Node and Microsoft Edge on Windows, and
+mock the actual recording. If Edge is not in its standard location, set
+`EDGE_PATH` to the path of its executable.
 
 If cargo changes `src-tauri/Cargo.lock` in the mirror, copy it back to the
 WSL repo, or the next sync overwrites it:
