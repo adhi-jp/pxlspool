@@ -617,9 +617,13 @@ $r.saved_path
 - **On Linux**, `error` can end with `Video saved: <path>` even when FFmpeg
   itself failed. For MP4, the app checks for a complete, nonempty index
   (`moov`) and at least one complete, nonempty media data box (`mdat`).
-  A later fragment may be incomplete. The app does not decode the footage
-  to verify playback. If `error` ends with `Output reserved` and a path,
-  the file can be empty, partial or unplayable.
+  A later fragment may be incomplete. The app does not decode the MP4.
+  For a failed MKV recording, if FFmpeg returned an exit code after
+  recording started, the app gives FFmpeg up to 3 seconds to decode one
+  video frame. It reports `Video saved` only if this check succeeds.
+  Neither check guarantees the whole file will play. If `error` ends
+  with `Output reserved` and a path, check the file before retrying with
+  another name. It may contain recoverable footage.
 - **When a recording ends on its own**, the first operation to finalize it reports
   any error. If that operation is `start`, it returns the failure once. If the GUI,
   `status`, or `stop` already finalized the recording, the next `start` can proceed.

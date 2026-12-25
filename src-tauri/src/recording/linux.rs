@@ -1,11 +1,11 @@
 use std::ffi::CString;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
@@ -38,7 +38,7 @@ pub(super) struct ActiveCapture {
 #[derive(Debug)]
 struct Failure {
     detail: String,
-    // The file is readable and holds the footage up to the failure.
+    // The file shows evidence of recoverable video. Later frames may be incomplete.
     saved: bool,
 }
 
@@ -188,27 +188,34 @@ pub(super) fn stop_session(session: ActiveSession) -> Result<String, String> {
     finish_recording(video, session.input_log)
 }
 
+fn spawn_probe(command: &mut Command) -> io::Result<Child> {
+    kill_with_this_thread(command);
+    command.process_group(0).stderr(Stdio::null()).spawn()
+}
+
+fn kill_and_wait(child: &mut Child) -> io::Result<ExitStatus> {
+    let _ = child.kill();
+    child.wait()
+}
+
 // Whether FFmpeg can keep an MP4 readable while it is still writing it (7.1 and later).
 fn supports_recoverable_mp4() -> bool {
-    let child = Command::new("ffmpeg")
-        .args(["-hide_banner", "-h", "muxer=mp4"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let Ok(mut child) = child else { return false };
-    let Some(mut stdout) = child.stdout.take() else { return false };
-    let (sender, help) = mpsc::channel();
-    thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = stdout.read_to_end(&mut text);
-        let _ = sender.send(text);
-    });
+    let mut command = Command::new("ffmpeg");
+    command.args(["-hide_banner", "-h", "muxer=mp4"]).stdin(Stdio::null()).stdout(Stdio::piped());
+    let Ok(mut child) = spawn_probe(&mut command) else { return false };
     // Nothing supervises FFmpeg yet, so a hung one must not block the recorder.
-    let help = help.recv_timeout(TIMEOUT);
-    let _ = child.kill();
-    let _ = child.wait();
-    help.is_ok_and(|text| String::from_utf8_lossy(&text).contains("hybrid_fragmented"))
+    let supported = child.stdout.take().is_some_and(|mut stdout| {
+        let (sender, help) = mpsc::channel();
+        let reader = thread::Builder::new().spawn(move || {
+            let mut text = Vec::new();
+            if stdout.read_to_end(&mut text).is_ok() {
+                let _ = sender.send(String::from_utf8_lossy(&text).contains("hybrid_fragmented"));
+            }
+        });
+        reader.is_ok() && help.recv_timeout(TIMEOUT).unwrap_or(false)
+    });
+    let _ = kill_and_wait(&mut child);
+    supported
 }
 
 fn ffmpeg_command(source: &Source, settings: &AppSettings, recoverable: bool) -> Command {
@@ -401,11 +408,9 @@ fn start(
                     conclude(&mut child, &mut progress, timeout);
                 }
                 // Also covers pipe failures, an abandoned start and every deadline.
-                let _ = child.kill();
-                let status = child.wait();
+                let status = kill_and_wait(&mut child);
                 let saved = progress.active && if codec == Codec::Lossless {
-                    // Matroska is readable without its trailer.
-                    status.is_ok_and(|status| status.code().is_some())
+                    lossless_saved(status, &claim.file, Command::new("ffmpeg")).unwrap_or(false)
                 } else {
                     has_index_and_media(&claim.file).unwrap_or(false)
                 };
@@ -505,6 +510,37 @@ fn conclude(child: &mut Child, progress: &mut Progress, timeout: Duration) {
         }
         thread::sleep(POLL);
     }
+}
+
+// Matroska can play without a trailer, but even a positive frame count can
+// leave just a header on disk. Check for one decodable frame on failure.
+fn lossless_saved(status: io::Result<ExitStatus>, file: &fs::File, mut command: Command) -> io::Result<bool> {
+    if status?.code().is_none() {
+        return Ok(false);
+    }
+    // The clone shares the encoder's offset. Rewind only after reaping it,
+    // and never open a path that might now point at a different recording.
+    let mut input = file.try_clone()?;
+    input.rewind()?;
+    command
+        .args(["-v", "error", "-nostdin", "-threads:v", "1", "-f", "matroska", "-i", "fd:"])
+        .args(["-map", "0:v:0", "-frames:v", "1", "-abort_on", "empty_output_stream", "-f", "null", "-"])
+        .stdin(input)
+        .stdout(Stdio::null());
+    Ok(probe_succeeded(spawn_probe(&mut command)?, Duration::from_secs(3)))
+}
+
+fn probe_succeeded(mut child: Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => thread::sleep(POLL),
+            Err(_) => break,
+        }
+    }
+    let _ = kill_and_wait(&mut child);
+    false
 }
 
 // FFmpeg writes the index last for a regular MP4. A recoverable MP4 can have an index
@@ -1269,7 +1305,7 @@ mod tests {
             (Codec::Hevc, "exit 1".into(), false),
             (Codec::H264, format!("{MOOV}; exit 1"), true),
             (Codec::Hevc, format!("{MOOV}; kill -9 $$"), true),
-            (Codec::Lossless, "exit 1".into(), true),
+            (Codec::Lossless, "exit 1".into(), false),
             (Codec::Lossless, "kill -9 $$".into(), false),
         ] {
             // The encoder fails by itself, or only once it is asked to finish.
@@ -1281,6 +1317,63 @@ mod tests {
                 assert_eq!(error.contains("Output reserved"), !saved, "{codec:?} {script}: {error}");
             }
         }
+    }
+
+    #[test]
+    fn lossless_recovery_requires_a_decodable_frame_even_after_exit_zero() {
+        use std::os::unix::process::ExitStatusExt;
+
+        // Stand in for FFmpeg's Matroska decoder. It must see the beginning
+        // of the original file and require video output, even without audio.
+        let decoder = r#"
+            test "$*" = '-v error -nostdin -threads:v 1 -f matroska -i fd: -map 0:v:0 -frames:v 1 -abort_on empty_output_stream -f null -' &&
+            read -r format && test "$format" = matroska &&
+            read -r frame && test "$frame" = video
+        "#;
+        for (content, decodable) in [("", false), ("matroska\n", false), ("matroska\nvideo\n", true)] {
+            for raw in [0, 1 << 8, libc::SIGKILL] {
+                let fixture = Fixture::new();
+                let mut file = &fixture.0.file;
+                file.write_all(content.as_bytes()).unwrap();
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", decoder, "ffmpeg"]);
+                let saved = lossless_saved(Ok(ExitStatus::from_raw(raw)), file, command).unwrap();
+                assert_eq!(saved, decodable && raw != libc::SIGKILL, "{content:?} {raw}");
+                assert_eq!(fs::read(&fixture.0.path).unwrap(), content.as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn a_clean_stop_or_signal_does_not_rewind_the_lossless_output() {
+        for end in ["exit 0", "kill -9 $$"] {
+            let fixture = Fixture::new();
+            let mut file = &fixture.0.file;
+            file.write_all_at(b"video", 0).unwrap();
+            // A recovery probe would move the shared offset back into the file.
+            file.seek(io::SeekFrom::Start(1024)).unwrap();
+            let script = format!(r"printf 'frame=1\n' >&2; read -r action || :; {end}");
+            let capture = fixture.run_until_stall(Codec::Lossless, &script, STALL).unwrap();
+            assert_eq!(capture.finish().is_ok(), end == "exit 0");
+            assert_eq!(file.stream_position().unwrap(), 1024);
+        }
+    }
+
+    #[test]
+    fn a_hung_recovery_probe_is_killed_and_reaped() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exec /bin/sleep 10"]).stdin(Stdio::null()).stdout(Stdio::null());
+        let child = spawn_probe(&mut command).unwrap();
+        let pid = process::Pid::from_child(&child);
+        let group = process::getpgid(Some(pid));
+        let start = Instant::now();
+        assert!(!probe_succeeded(child, POLL));
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(group.unwrap(), pid);
+        assert!(matches!(
+            process::waitpid(Some(pid), process::WaitOptions::NOHANG),
+            Err(rustix::io::Errno::CHILD)
+        ));
     }
 
     #[test]
@@ -1421,11 +1514,11 @@ mod tests {
                 low_space: Arc::default(),
             }).unwrap();
             let error = failure(&fixture, capture);
-            let saved = format!(" / Video saved: {}", fixture.0.path.display());
+            let reserved = format!(" / Output reserved. Check the file and retry with another name: {}", fixture.0.path.display());
             if named {
-                assert_eq!(error, format!("Recording failed: The window was moved off the screen or made smaller{saved}"));
+                assert_eq!(error, format!("Recording failed: The window was moved off the screen or made smaller{reserved}"));
             } else {
-                assert!(error.contains(&format!("{REPLY}{code}")) && error.ends_with(&saved), "{error}");
+                assert!(error.contains(&format!("{REPLY}{code}")) && error.ends_with(&reserved), "{error}");
             }
         }
     }
