@@ -6,9 +6,8 @@
 //! silence is supplied and the recording itself continues.
 
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
-use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -122,16 +121,12 @@ struct PcmWavState {
 }
 
 impl PcmWavFile {
-    pub fn create(path: &Path, error_sink: AudioErrorSink) -> Result<(Self, AudioSink), String> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
+    pub fn create(claim: &File, error_sink: AudioErrorSink) -> Result<(Self, AudioSink), String> {
+        // The original handle keeps the WAV reserved through finalization and muxing.
+        let mut file = claim.try_clone()
             .map_err(|error| format!("Could not create the temporary WAV file: {error}"))?;
-        if let Err(error) = file.write_all(&wav_header(0)) {
-            crate::recording::remove_failed_wav_header(path, file);
-            return Err(format!("Could not write the WAV header: {error}"));
-        }
+        file.write_all(&wav_header(0))
+            .map_err(|error| format!("Could not write the WAV header: {error}"))?;
 
         let state = Arc::new(Mutex::new(PcmWavState {
             // Combine small loopback packets into at most 100 ms of PCM.

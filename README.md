@@ -383,6 +383,11 @@ pxlspool-cli --help
       `<FILE>.finalizing.tmp.mkv`; for example: `demo.mkv.audio.tmp.wav`) that are left over also give `ok:false`.
       Leave the output and temporary paths alone until finalization completes.
       Creating or replacing files there during recording can cause data loss.
+      On Windows, pxlspool reserves each temporary file before writing a
+      lossless video, WAV or muxed copy. If a name is taken, the existing file
+      stays in place. On drives where Windows cannot confirm a file's identity,
+      temporary files can remain even after a successful recording. Check the
+      finished video and its audio before removing them.
     - Missing folders are created.
     - A relative path is resolved against the folder where you ran the CLI.
     - **Linux** accepts UTF-8 paths such as `./demo.mp4` and `/home/me/Videos/demo.mp4`.
@@ -604,8 +609,8 @@ $r.saved_path
   track, the app keeps that track. In either case it keeps the original WAV
   and reports its path. Keep it for recovery even if the video plays with sound.
   If capture fails before muxing, `Check for temporary files` lists possible
-  recovery paths. A failure on the first frame can leave no video file.
-  Even on `ok:false`, check whether a file exists at this path.
+  recovery paths. The app tries to remove an empty video or a WAV with only
+  a header. A failure on the first frame can leave just the recorded audio.
 - **On Linux**, `error` can end with `Video saved: <path>` even when FFmpeg
   itself failed. For MP4, the app checks for a complete, nonempty index
   (`moov`) and at least one complete, nonempty media data box (`mdat`).

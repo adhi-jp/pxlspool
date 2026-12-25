@@ -51,6 +51,8 @@ const exactMessages = new Map([
   ["The audio capture thread terminated abnormally", "音声キャプチャースレッドが異常終了しました。"],
   ["System audio was interrupted while the output device changed", "出力デバイスの切り替え中にシステム音声が途切れました。"],
   ["The lossless video writer thread terminated abnormally", "ロスレス映像の書き込みスレッドが異常終了しました。"],
+  ["Could not verify the original file", "録画時に作成したファイルかどうか確認できませんでした。"],
+  ["FFmpeg left an empty file", "FFmpeg の出力ファイルが空です。"],
   ["The WAV data size exceeded the 4 GiB limit", "WAV データが 4 GiB の上限を超えました。"],
   ["Could not finalize the audio WAV", "音声の WAV ファイルを確定できませんでした。"],
   ["The WAV length was inconsistent, so the live audio was kept", "WAV の長さが一致しなかったため、動画に記録済みの音声を残しました。"],
@@ -127,11 +129,13 @@ const detailLabels = new Map([
   ["Could not start the ffmpeg stderr reader thread", "ffmpeg の標準エラー出力を読み取るスレッドを開始できませんでした"],
   ["Could not send rawvideo to ffmpeg", "rawvideo を ffmpeg に送信できませんでした"],
   ["Could not start the audio FLAC mux", "FLAC 音声の多重化を開始できませんでした"],
-  ["Could not move the finished recording to the output path", "録画ファイルを出力先に移動できませんでした"],
 ]);
 
 // These prefixes wrap another diagnostic from the app.
 const wrapperLabels = new Map([
+  ["Could not move the finished recording to the output path", "録画ファイルを出力先に移動できませんでした"],
+  ["The lossless video encode failed", "ロスレス映像のエンコードに失敗しました"],
+  ["The audio FLAC mux failed", "FLAC 音声の多重化に失敗しました"],
   ["Could not start recording", "録画を開始できませんでした"],
   ["Failed to stop the audio capture", "音声キャプチャーを停止できませんでした"],
   ["Failed to finalize the PCM audio file", "PCM 音声ファイルを確定できませんでした"],

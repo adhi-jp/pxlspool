@@ -2063,7 +2063,7 @@ where
         let error_sink: AudioErrorSink = Arc::new(move |error| {
             error_shared.record_audio_error(error);
         });
-        let (wav, sink) = match PcmWavFile::create(tail.audio_path(), error_sink.clone()) {
+        let (wav, sink) = match tail.create_wav(error_sink.clone()) {
             Ok(wav) => wav,
             Err(error) => {
                 cleanup_failed_lossless_start(control, None, &mut tail);
@@ -2109,12 +2109,11 @@ fn cleanup_failed_lossless_start(
     } else {
         let _ = control.stop();
     }
-    let wav_created = wav.is_some();
     if let Some(wav) = wav {
         let _ = wav.finalize();
     }
     tail.stop_writer();
-    tail.cleanup_failed_start(wav_created);
+    tail.cleanup_failed_start();
 }
 
 #[tauri::command(async)]
@@ -2676,14 +2675,14 @@ pub(crate) struct OutputClaim {
 
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct FileIdentity {
-    volume: u64,
-    file: [u8; 16],
+pub(crate) enum FileIdentity {
+    Full { volume: u64, file: [u8; 16] },
+    Index { volume: u32, file: u64 },
 }
 
 #[cfg(windows)]
 impl FileIdentity {
-    fn read(file: &fs::File) -> Option<Self> {
+    pub(crate) fn read(file: &fs::File) -> Option<Self> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
             FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
@@ -2698,10 +2697,24 @@ impl FileIdentity {
                 std::mem::size_of_val(&info) as u32,
             )
         };
-        (ok != 0 && info.FileId.Identifier != [0; 16]).then_some(Self {
-            volume: info.VolumeSerialNumber,
-            file: info.FileId.Identifier,
-        })
+        if ok != 0 && info.FileId.Identifier != [0; 16] {
+            return Some(Self::Full { volume: info.VolumeSerialNumber, file: info.FileId.Identifier });
+        }
+        // WSL shares can supply a file index even when FileIdInfo is unavailable.
+        Self::index(file)
+    }
+
+    fn index(file: &fs::File) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: file is open and info is a writable output buffer of the required type.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return None;
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        (index != 0).then_some(Self::Index { volume: info.dwVolumeSerialNumber, file: index })
     }
 }
 
@@ -3077,51 +3090,47 @@ fn lossy_output_result(
 }
 
 #[cfg(windows)]
-pub(crate) fn remove_failed_wav_header(path: &Path, file: fs::File) {
-    // The caller created the file but cannot return a WAV handle for start cleanup.
-    let Some(id) = FileIdentity::read(&file) else {
-        return;
-    };
-    drop(file);
-    remove_incomplete_claim(path, id, 44);
-}
-
-#[cfg(windows)]
 fn remove_empty_mp4_claim(path: &Path, id: FileIdentity) {
-    remove_incomplete_claim(path, id, 0);
+    let _ = remove_claim(path, Some(id), Some(0));
 }
 
 #[cfg(windows)]
-fn remove_incomplete_claim(path: &Path, id: FileIdentity, max_bytes: u64) {
+pub(crate) fn remove_claim(path: &Path, id: Option<FileIdentity>, max_bytes: Option<u64>) -> std::io::Result<bool> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
-    // Delete only the verified file. Output that another writer has started using is left in place.
-    let Ok(file) = fs::OpenOptions::new()
+    let id = id.ok_or_else(|| std::io::Error::other("Could not identify the original file"))?;
+    // A length-based decision needs exclusive access until the delete is committed.
+    let share = if max_bytes.is_some() { 0 } else { FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE };
+    let file = fs::OpenOptions::new()
         .access_mode(DELETE | FILE_READ_ATTRIBUTES)
-        .share_mode(0)
+        .share_mode(share)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-    else {
-        return;
-    };
-    if file.metadata().is_ok_and(|info| info.is_file() && info.len() <= max_bytes)
-        && FileIdentity::read(&file) == Some(id)
-    {
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-        // SAFETY: file and disposition are valid during the call, and the struct type and size match.
-        unsafe {
-            SetFileInformationByHandle(
-                file.as_raw_handle(),
-                FileDispositionInfo,
-                std::ptr::from_ref(&disposition).cast(),
-                std::mem::size_of_val(&disposition) as u32,
-            );
-        }
+        .open(path)?;
+    let info = file.metadata()?;
+    if !info.is_file() || FileIdentity::read(&file) != Some(id) {
+        return Err(std::io::Error::other("Could not verify the original file"));
     }
+    if max_bytes.is_some_and(|limit| info.len() > limit) {
+        return Ok(false);
+    }
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: file and disposition are valid during the call, and the struct type and size match.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            std::ptr::from_ref(&disposition).cast(),
+            std::mem::size_of_val(&disposition) as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(true)
 }
 
 #[cfg(windows)]
@@ -3151,7 +3160,6 @@ fn stop_lossless_session(
             .err()
             .map(|error| format!("Failed to stop the audio capture: {error}"))
     });
-    let wav_created = wav.is_some();
     let wav_error = wav.and_then(|wav| {
         wav.finalize()
             .err()
@@ -3181,23 +3189,23 @@ fn stop_lossless_session(
         push_unique_error(&mut audio_errors, error);
     }
 
-    if never_received {
-        tail.cleanup_failed_start(wav_created);
-        let errors: Vec<_> = early_end.into_iter().chain(pipeline_errors).collect();
-        return Err(if errors.is_empty() {
-            "Failed to record: Could not receive any frames".to_string()
-        } else {
-            format!("Recording failed: {}", errors.join(" / "))
+    if never_received || !pipeline_errors.is_empty() {
+        let remaining = tail.cleanup_empty_temps();
+        let mut errors: Vec<_> = early_end.into_iter().chain(pipeline_errors).collect();
+        if !never_received {
+            errors.extend(audio_errors);
+        }
+        if errors.is_empty() {
+            let error = "Failed to record: Could not receive any frames".to_string();
+            if remaining.is_none() {
+                return Err(error);
+            }
+            errors.push(error);
+        }
+        return Err(match remaining {
+            Some(paths) => format!("Recording failed: {} / Check for temporary files: {}", errors.join(" / "), paths),
+            None => format!("Recording failed: {}", errors.join(" / ")),
         });
-    }
-    if !pipeline_errors.is_empty() {
-        let errors: Vec<_> = early_end.into_iter().chain(pipeline_errors).chain(audio_errors).collect();
-        // The first frame can fail before FFmpeg creates the video.
-        return Err(format!(
-            "Recording failed: {} / Check for temporary files: {}",
-            errors.join(" / "),
-            tail.temp_paths(false)
-        ));
     }
     let finalized = if audio_errors.is_empty() {
         tail.finalize_output()
@@ -3670,13 +3678,23 @@ pub(crate) mod tests {
         for size in [0, 17, 44, 45] {
             let file = fs::File::create_new(&path).unwrap();
             file.set_len(size).unwrap();
-            remove_failed_wav_header(&path, file);
+            let id = FileIdentity::read(&file);
+            drop(file);
+            assert_eq!(remove_claim(&path, id, Some(44)).unwrap(), size <= 44);
             assert_eq!(path.exists(), size > 44);
         }
         let replacement = directory.join("replacement.wav");
         fs::write(&replacement, b"unrelated").unwrap();
-        remove_failed_wav_header(&replacement, fs::File::open(&path).unwrap());
+        let original = fs::File::open(&path).unwrap();
+        let id = FileIdentity::read(&original);
+        assert!(remove_claim(&replacement, id, Some(44)).is_err());
+        assert!(remove_claim(&replacement, id, None).is_err());
+        assert!(remove_claim(&replacement, None, None).is_err());
         assert_eq!(fs::read(&replacement).unwrap(), b"unrelated");
+        let index = FileIdentity::index(&original).unwrap();
+        assert_eq!(FileIdentity::index(&fs::File::open(&path).unwrap()), Some(index));
+        assert_ne!(FileIdentity::index(&fs::File::open(&replacement).unwrap()), Some(index));
+        drop(original);
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -3840,13 +3858,11 @@ pub(crate) mod tests {
             tail.stop_writer();
             // ffmpeg cannot read this video, so the mux fails without modifying ffmpeg itself.
             let video = b"finished video that ffmpeg cannot read".to_vec();
-            fs::write(&video_path, &video).unwrap();
-            let (wav, sink) = PcmWavFile::create(&wav_path, Arc::new(|_: String| {})).unwrap();
+            lossless::tests::write_test_video(&mut tail, &video);
+            let (wav, sink) = tail.create_wav(Arc::new(|_: String| {})).unwrap();
             assert!(sink(&[1_u8; 4 * 480][..]) == AudioSinkResult::Sent);
             wav.finalize().unwrap();
             let wav_bytes = fs::read(&wav_path).unwrap();
-            // A mux destination written only partway, for example because free space ran out.
-            fs::write(&finalizing_path, b"partial mux output").unwrap();
 
             let message = lossless_output_result(notes, finalize(&mut tail)).unwrap_err();
             assert_eq!(fs::read(&output).unwrap(), video);
@@ -3863,6 +3879,7 @@ pub(crate) mod tests {
                 "{message}"
             );
             assert!(!message.contains("Temporary files kept"), "{message}");
+            drop(tail);
             fs::remove_dir_all(directory).unwrap();
         }
     }
@@ -3875,7 +3892,7 @@ pub(crate) mod tests {
             let directory = temporary_directory("unfinalized-wav");
             let output = directory.join("demo.mkv");
             fs::create_dir_all(&directory).unwrap();
-            let [video_path, wav_path, _] = lossless::temp_paths_for(&output).unwrap();
+            let [_, wav_path, _] = lossless::temp_paths_for(&output).unwrap();
             let mut tail = LosslessTail::start(
                 LosslessShared::new(Arc::new(OnceLock::new())),
                 Arc::new(AtomicBool::new(false)),
@@ -3886,9 +3903,9 @@ pub(crate) mod tests {
             .unwrap();
             tail.stop_writer();
             let video = b"finished video".to_vec();
-            fs::write(&video_path, &video).unwrap();
+            lossless::tests::write_test_video(&mut tail, &video);
             // A WAV whose header size fields could not be rewritten. The data length stays 0, and the PCM follows.
-            let (wav, sink) = PcmWavFile::create(&wav_path, Arc::new(|_: String| {})).unwrap();
+            let (wav, sink) = tail.create_wav(Arc::new(|_: String| {})).unwrap();
             if with_payload {
                 assert!(sink(&[1_u8; 4 * 480][..]) == AudioSinkResult::Sent);
             }
@@ -4593,6 +4610,62 @@ pub(crate) mod tests {
                 assert!(session.is_none());
             }
             assert_eq!(output.exists(), name == "saved");
+            if name == "failed" {
+                let [video, _, _] = lossless::temp_paths_for(&output).unwrap();
+                assert!(fs::metadata(video).unwrap().len() > 0);
+            }
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lossless_pipeline_failure_names_and_preserves_only_recoverable_files() {
+        for (video, pcm) in [(false, false), (true, false), (false, true), (true, true)] {
+            let directory = temporary_directory("lossless-recovery");
+            let output = directory.join("demo.mkv");
+            let [video_path, wav_path, _] = lossless::temp_paths_for(&output).unwrap();
+            let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+            let halt = Arc::new(AtomicBool::new(false));
+            let claim = claim_output_file(Codec::Lossless, &output).unwrap();
+            let mut tail = LosslessTail::start(shared.clone(), halt.clone(), claim, true, 30).unwrap();
+            // Stand in for a writer that failed after receiving its first image.
+            tail.stop_writer();
+            lossless::tests::publish_test_frame(&shared, Instant::now());
+            lossless::tests::write_test_video(&mut tail, if video { b"partial video" } else { b"" });
+            let (wav, sink) = tail.create_wav(Arc::new(|e| panic!("{e}"))).unwrap();
+            if pcm {
+                assert!(sink(&[7; 4]) == AudioSinkResult::Sent);
+            }
+            shared.record_error("lost".to_string());
+            let capture = std::thread::spawn(|| Ok(()));
+            let handler = lossless::tests::handler(shared);
+            let control = CaptureControl::new(capture, halt, Arc::new(handler.into()));
+            while !control.is_finished() {
+                std::thread::yield_now();
+            }
+            let result = stop_lossless_session(control, None, Some(wav), tail);
+            assert!(!output.exists());
+            assert_eq!(video_path.exists(), video);
+            assert_eq!(wav_path.exists(), pcm);
+            let mut paths = Vec::new();
+            if video {
+                assert_eq!(fs::read(&video_path).unwrap(), b"partial video");
+                paths.push(video_path.display().to_string());
+            }
+            if pcm {
+                assert_eq!(fs::read(&wav_path).unwrap()[44..], [7; 4]);
+                paths.push(wav_path.display().to_string());
+            }
+            if paths.is_empty() {
+                assert_eq!(result, Err("Recording failed: lost".to_string()));
+                drop(claim_output_file(Codec::Lossless, &output).expect("immediate retry"));
+            } else {
+                assert_eq!(
+                    result,
+                    Err(format!("Recording failed: lost / Check for temporary files: {}", paths.join(" / ")))
+                );
+            }
             fs::remove_dir_all(directory).unwrap();
         }
     }
@@ -5806,7 +5879,8 @@ pub(crate) mod tests {
             let claim = claim_output_file(Codec::Lossless, &output).unwrap();
             let shared = LosslessShared::new(Arc::new(OnceLock::new()));
             let halt = Arc::new(AtomicBool::new(false));
-            let tail = LosslessTail::start(shared.clone(), halt.clone(), claim, false, 30).unwrap();
+            let mut tail = LosslessTail::start(shared.clone(), halt.clone(), claim, true, 30).unwrap();
+            let (wav, _) = tail.create_wav(Arc::new(|error| panic!("{error}"))).unwrap();
             let capture = std::thread::spawn(move || exit);
             while !capture.is_finished() {
                 std::thread::yield_now();
@@ -5814,12 +5888,15 @@ pub(crate) mod tests {
             let handler = crate::lossless::tests::handler(shared);
             let control = CaptureControl::new(capture, halt, Arc::new(handler.into()));
             let capture = ActiveCapture::Lossless { control, tail: Box::new(tail) };
-            let mut session = Some(test_session(capture, &output));
+            let mut session = test_session(capture, &output);
+            session.wav = Some(wav);
+            let mut session = Some(session);
             assert_eq!(
                 accept_encoder_start(&mut session, None, Duration::ZERO, Duration::ZERO),
                 Err(expected.to_string())
             );
             assert!(session.is_none());
+            drop(claim_output_file(Codec::Lossless, &output).expect("same-path retry should work"));
             fs::remove_dir_all(directory).unwrap();
         }
     }
