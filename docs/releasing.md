@@ -43,11 +43,91 @@ the Windows profile path out of Rust source locations. If you use a custom
 Cargo home or other Rust flags, adjust the mapping and preserve any required
 flags.
 
-Before sharing the installers, check the following.
+Before sharing the packages, check the following.
 
-- Both packages contain the files in [Distribution notes](../README.md#distribution-notes)
+- Both installers contain the files in [Distribution notes](../README.md#distribution-notes)
   and no unexpected DLLs.
 - The packaged executables contain no local paths.
+
+### Update archive
+
+Automatic updates on Windows use `pxlspool-<version>-windows-x64-update.tar.gz`.
+It holds the folder that the setup EXE creates, because `uninstall.exe` exists
+only after an installation. `tools/ffmpeg/stage.ps1` checks both installers,
+installs the setup EXE silently, compares every installed file with the build
+and packs the folder.
+
+**Run `stage.ps1` only on a disposable machine**, such as the release runner or
+Windows Sandbox. The silent installer ends every running pxlspool of the user and
+registers the new folder. The script stops if pxlspool is already installed.
+It needs 7-Zip in `%ProgramFiles%\7-Zip`, the build in `CARGO_TARGET_DIR` and an
+empty folder in `RUNNER_TEMP`. It writes the release files to `%RUNNER_TEMP%\release-prep`.
+
+When the set of installed files changes, change the list in `stage.ps1` as well.
+
+## Signing key for updates
+
+Installed copies run what this key has signed. They accept an archive only if
+its signature fits the public key that they were built with. The key is a
+[minisign](https://jedisct1.github.io/minisign/) key pair used for nothing else.
+
+Create it once with the Tauri CLI of this project, and keep it outside the checkout.
+The command asks for a password and writes `pxlspool.key` and `pxlspool.key.pub`.
+
+```sh
+umask 077
+pnpm tauri signer generate -w ~/.tauri/pxlspool.key
+```
+
+Use the content of both files as it is. It is already in the Base64 form that the
+app and the workflow expect.
+
+| Half | Where it goes |
+| --- | --- |
+| Public key | The content of `pxlspool.key.pub` in `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` |
+| Secret key | The content of `pxlspool.key` in the secret `UPDATER_KEY` of the environment `release` |
+| Password | The secret `UPDATER_KEY_PASSWORD` of the same environment, only if the key has one |
+
+Create the environment first and limit it to `v*` tags. A repository secret
+would do for the workflow, but anyone who can push a branch could read it with
+a changed workflow.
+
+```sh
+gh api -X PUT repos/adhi-jp/pxlspool/environments/release \
+  -F 'deployment_branch_policy[protected_branches]=false' \
+  -F 'deployment_branch_policy[custom_branch_policies]=true'
+gh api -X POST repos/adhi-jp/pxlspool/environments/release/deployment-branch-policies \
+  -f name='v*' -f type=tag
+gh secret set UPDATER_KEY --repo adhi-jp/pxlspool --env release < ~/.tauri/pxlspool.key
+gh secret set UPDATER_KEY_PASSWORD --repo adhi-jp/pxlspool --env release
+```
+
+Keep a copy of the secret key and its password in a safe place outside GitHub,
+because GitHub does not show a secret again. Never commit the secret key.
+
+- **Lost key**: no new release can update the installed copies. Create a new key.
+  Every user then has to install the next version by hand.
+- **Changed key**: copies built with the old public key refuse the new
+  signatures. They show that a new version is available with a link to the
+  download page, and need one update by hand.
+- **Leaked key**: change it. Installed copies go on trusting the old key until
+  they are updated by hand.
+
+Only the `sign` job of a tag run gets the secrets. It checks both signatures
+against the public key of the tagged commit before it writes `latest.json`. A
+missing or wrong key stops the run before a release exists. Runs on `main` do
+not sign and work without a key.
+
+Installed copies read `latest.json` from the release that GitHub marks as
+latest, and take only a higher version. To withdraw a faulty version, publish a
+higher one.
+
+## Requests of older CLIs
+
+The app must go on accepting the requests of every released CLI, starting with the
+first version that updates itself. The next start puts an update in place, so the
+CLI call that starts the app still runs the old CLI and sends its request to the
+new app. Add fields and commands, but keep the present ones and their meaning.
 
 ## Notices
 

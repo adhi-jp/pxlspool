@@ -6,7 +6,7 @@ use std::path::{Component, Prefix};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 #[cfg(windows)]
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -59,6 +59,8 @@ use windows_sys::Win32::Foundation::FALSE;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::kill_with_this_thread;
 #[cfg(target_os = "linux")]
 use linux::{stop_session, ActiveCapture};
 
@@ -1288,6 +1290,15 @@ impl RecordingState {
             return Err("A recording is still open. Run stop first, then quit".to_string());
         }
         Ok(self.begin_closing().is_some())
+    }
+
+    // A start or a stop in progress holds the lock and counts as a recording.
+    pub(crate) fn is_idle(&self) -> bool {
+        match self.lifecycle.try_lock() {
+            Ok(lifecycle) => lifecycle.session.is_none(),
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().session.is_none(),
+            Err(TryLockError::WouldBlock) => false,
+        }
     }
 
     // No recording starts while closing. The recording status is not written; only the caller gets the refusal.
@@ -3348,6 +3359,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_start_or_stop_in_progress_is_not_idle() {
+        let state = RecordingState::default();
+        assert!(state.is_idle());
+        let lifecycle = state.lifecycle();
+        assert!(!state.is_idle());
+        drop(lifecycle);
+        assert!(state.is_idle());
+    }
+
+    #[test]
     fn closing_begins_once_with_the_completion_count_at_that_time() {
         let state = RecordingState::default();
         let saved = Ok("C:\\Recordings\\pxlspool.mp4".to_string());
@@ -3404,6 +3425,7 @@ pub(crate) mod tests {
             let error = state.begin_closing_if_idle().unwrap_err();
             assert!(error.contains("stop first, then quit"));
             assert!(!state.is_closing());
+            assert!(!state.is_idle());
         };
         refused();
         finish.send(()).unwrap();

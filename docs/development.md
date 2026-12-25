@@ -22,7 +22,7 @@ pnpm tauri dev
 
 For Linux verification, run the following from the same directory. The tests
 marked as ignored need their own Xvfb display (`xvfb` and `xauth`) because
-they create windows and send input.
+they create windows, send input or start an app.
 
 ```sh
 pnpm check
@@ -33,7 +33,8 @@ pnpm build
   cargo clippy --locked -- -D warnings &&
   cargo test --locked &&
   xvfb-run -a cargo test --locked --lib a_reused_xid_cannot_revive_a_closed_window_handle -- --ignored &&
-  xvfb-run -a cargo test --locked --lib input_log::linux -- --ignored
+  xvfb-run -a cargo test --locked --lib input_log::linux -- --ignored &&
+  xvfb-run -a cargo test --locked --lib update::tests::http -- --ignored
 )
 pnpm tauri build --debug --no-bundle
 ```
@@ -125,6 +126,52 @@ sha256sum -c src-tauri/binaries/ffmpeg.sha256
 Keep the complete artifact there, including `ffmpeg-source.zip`. Reuse it
 while the checksums match. Run `node tools/ffmpeg/test.mjs` in the Windows
 mirror to exercise the sidecar directly.
+
+## Trying an automatic update
+
+Debug builds and builds with an empty `plugins.updater.pubkey` never look for
+updates. To try one, build two release versions with a configuration overlay that
+sets a throwaway key and a local server. Do not commit the overlay or the key.
+
+This example uses Linux and needs `jq`. Set `RUSTFLAGS` as for the
+[Linux package](releasing.md#linux-x64), then run it from the checkout root. The
+installed copy calls itself 0.0.1, so the version of the checkout is newer.
+
+```sh
+work=$(mktemp -d)
+pnpm tauri signer generate --ci -w "$work/test.key"
+jq -n --arg key "$(cat "$work/test.key.pub")" '{plugins: {updater: {
+  pubkey: $key, endpoints: ["http://127.0.0.1:8765/latest.json"],
+  dangerousInsecureTransportProtocol: true}}}' > "$work/new.json"
+jq '.version = "0.0.1"' "$work/new.json" > "$work/old.json"
+for build in old new; do
+  pnpm tauri build --ci --no-bundle --target x86_64-unknown-linux-gnu --config "$work/$build.json" -- --locked
+  bash tools/linux/package.sh "$work/$build"
+done
+```
+
+Sign the new archive, write `latest.json` and serve both.
+
+```sh
+pnpm tauri signer sign -f "$work/test.key" -p "" "$work/new/"pxlspool-*-linux-x64.tar.gz
+cd "$work/new"
+archive=$(ls pxlspool-*-linux-x64.tar.gz)
+version=${archive#pxlspool-}
+jq -n --arg version "${version%-linux-x64.tar.gz}" --arg url "http://127.0.0.1:8765/$archive" \
+  --arg signature "$(cat "$archive.sig")" \
+  '{version: $version, platforms: {"linux-x86_64": {url: $url, signature: $signature}}}' > latest.json
+python3 -m http.server 8765 --bind 127.0.0.1
+```
+
+Close every other pxlspool. In a second terminal, extract the archive in the
+folder `old` beside `new` and start the app from there. Set `XDG_CONFIG_HOME` to an empty folder
+to keep your own settings out of the test. The window shows that the new
+version is ready, and the next start opens it.
+
+On Windows, pass the same overlay to the [release build](releasing.md#windows-x64)
+and use the key `windows-x86_64` in `latest.json`. Make the
+[update archive](releasing.md#update-archive) and try the installation in Windows
+Sandbox, because the setup EXE ends a running pxlspool.
 
 ## Vendored dependency: windows-capture
 

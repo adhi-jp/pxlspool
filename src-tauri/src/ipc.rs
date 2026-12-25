@@ -20,11 +20,11 @@ mod windows;
 #[cfg(target_os = "linux")]
 use crate::ipc_protocol::linux::Endpoint;
 #[cfg(target_os = "linux")]
-pub use linux::{listen, spawn_server, Listener};
+pub use linux::{listen, name_is_held, spawn_server, Listener};
 #[cfg(windows)]
 use windows::PipeEndpoint as Endpoint;
 #[cfg(windows)]
-pub use windows::{listen, spawn_server, Listener};
+pub use windows::{listen, name_is_held, spawn_server, Listener};
 
 pub enum ListenError {
     NameTaken(Endpoint),

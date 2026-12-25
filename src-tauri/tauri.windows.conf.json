@@ -16,6 +16,11 @@
       "licenses/ffmpeg/NOTICE.txt": "licenses/ffmpeg/NOTICE.txt",
       "binaries/ffmpeg-notices.txt": "licenses/ffmpeg/ffmpeg-notices.txt",
       "../src/lib/LICENSE-fluentui-system-icons.txt": "licenses/fluentui-system-icons/LICENSE.txt"
+    },
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/installer.nsh"
+      }
     }
   }
 }

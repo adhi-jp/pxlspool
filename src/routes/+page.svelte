@@ -58,6 +58,7 @@
     minimize_to_tray: boolean;
     hotkey_enabled: boolean;
     hotkey: string;
+    auto_update: boolean;
     language: LanguagePreference;
   };
 
@@ -77,6 +78,8 @@
     stopped_by_time_limit: boolean;
     warning: string | null;
   };
+
+  type UpdateStatus = { state: "ready" | "available"; version: string };
 
   let monitors = $state<MonitorInfo[]>([]);
   let windows = $state<WindowInfo[]>([]);
@@ -106,6 +109,7 @@
     minimize_to_tray: false,
     hotkey_enabled: true,
     hotkey: "Ctrl+Shift+F9",
+    auto_update: true,
     language: "system",
   });
   let systemLocale = $state<Locale>("en");
@@ -138,6 +142,12 @@
     string | { selectTarget: CaptureMode } | { recordingError: string; revealError: string }
   >("");
   let warningMessage = $state("");
+  let update = $state.raw<UpdateStatus | null>(null);
+  let updateMessage = $derived(update ? messages.updateStatus[update.state](update.version) : "");
+  // Separate from errorMessage so that neither hides the other.
+  let updateError = $state("");
+  let displayedUpdateError = $derived(localizeDiagnostic(updateError, locale));
+  let updateErrorRow = $state<HTMLElement>();
   let settingsError = $state<string | { saveError: string; reloadError: string }>("");
   // Separate from settingsError so that saving another setting does not hide it.
   let hotkeyError = $state("");
@@ -383,6 +393,7 @@
     }
     systemLocale = resolveLocale(await localeRequest);
     languageReady = true;
+    void pollUpdateStatus();
 
     // Clear any capture state left over from before the reload.
     try {
@@ -493,6 +504,7 @@
     let returnFocus = focusedOrNull(recordButton);
     busy = true;
     errorMessage = "";
+    updateError = "";
     savedPath = "";
     savedByHotkey = false;
     savedByTimeLimit = false;
@@ -774,6 +786,33 @@
     await restoreFocus(() => button, returnFocus);
   }
 
+  async function restartForUpdate(button: HTMLButtonElement) {
+    const returnFocus = focusedOrNull(button);
+    busy = true;
+    updateError = "";
+    try {
+      await invoke("restart_for_update");
+    } catch (error) {
+      updateError = formatError(error);
+    } finally {
+      busy = false;
+    }
+    await restoreFocus(() => button, returnFocus);
+    await tick();
+    // The returned focus can scroll the error out of a small window.
+    updateErrorRow?.scrollIntoView({ block: "nearest" });
+  }
+
+  // This does not set busy, because a recording must stay stoppable meanwhile.
+  async function openReleasePage() {
+    updateError = "";
+    try {
+      await invoke("open_release_page");
+    } catch (error) {
+      updateError = formatError(error);
+    }
+  }
+
   function syncElapsedTimer(elapsedMs: number) {
     if (disposed) return;
     recordingStartedAt = performance.now() - elapsedMs;
@@ -785,7 +824,10 @@
 
   function startStatusPolling() {
     if (statusTimer === undefined) {
-      statusTimer = setInterval(() => void pollRecordingState(), 1000);
+      statusTimer = setInterval(() => {
+        void pollRecordingState();
+        void pollUpdateStatus();
+      }, 1000);
     }
   }
 
@@ -823,6 +865,14 @@
     }
   }
 
+  async function pollUpdateStatus() {
+    try {
+      update = await invoke<UpdateStatus | null>("update_status");
+    } catch {
+      // Keep the last answer. The next poll asks again.
+    }
+  }
+
   function applyRecordingStatus(status: RecordingStatus) {
     sessionSettings = status.recording ? status.settings : null;
     const repeated = status.error === lastStatusError && status.failure_serial === lastFailureSerial;
@@ -837,6 +887,7 @@
       syncElapsedTimer(status.elapsed_ms);
       if (!recording) {
         errorMessage = "";
+        updateError = "";
       }
       recording = true;
       fromCli = status.from_cli;
@@ -1232,7 +1283,7 @@
           {/if}
         </fieldset>
 
-        {#if savedPath || displayedWarning || displayedError}
+        {#if savedPath || displayedWarning || displayedError || displayedUpdateError}
           <div class="status">
             {#if savedPath}
               <div class="saved-row">
@@ -1255,6 +1306,36 @@
                   {@render openFolder(errorVideoPath)}
                 {/if}
               </div>
+            {/if}
+
+            {#if displayedUpdateError}
+              <p class="error" role="alert" bind:this={updateErrorRow}>{displayedUpdateError}</p>
+            {/if}
+          </div>
+        {/if}
+
+        {#if update}
+          <div class="update-row">
+            <p id="update-message">{updateMessage}</p>
+            {#if update.state === "ready"}
+              <button
+                type="button"
+                class="secondary"
+                aria-describedby="update-message"
+                disabled={targetsLocked}
+                onclick={(event) => void restartForUpdate(event.currentTarget)}
+              >
+                {messages.restartNow}
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="secondary"
+                aria-describedby="update-message"
+                onclick={() => void openReleasePage()}
+              >
+                {messages.openDownloadPage}
+              </button>
             {/if}
           </div>
         {/if}
@@ -1492,6 +1573,20 @@
               />
               {messages.startCountdown}
             </label>
+
+            <div class="auto-update">
+              <label class="checkbox">
+                <input
+                  type="checkbox"
+                  checked={settings.auto_update}
+                  aria-describedby="auto-update-hint"
+                  onchange={(event) =>
+                    void changeSetting("auto_update", event.currentTarget.checked)}
+                />
+                {messages.autoUpdate}
+              </label>
+              <p id="auto-update-hint">{messages.autoUpdateHint}</p>
+            </div>
           </div>
 
           <div class="field">
@@ -1588,6 +1683,8 @@
     </div>
   {/if}
   <p class="visually-hidden" role="status">{announcement}</p>
+  <!-- A region of its own, because a screen reader reads a whole region again when a part changes. -->
+  <p class="visually-hidden" role="status">{updateMessage}</p>
 </div>
 
 <style>
@@ -1732,7 +1829,8 @@
 
   .region-summary,
   .target-hint,
-  .locked-hint {
+  .locked-hint,
+  .update-row {
     min-width: 0;
     padding-inline: 2px;
     color: var(--text-muted);
@@ -1862,12 +1960,14 @@
     color: var(--warning);
   }
 
-  .input-log {
+  .input-log,
+  .auto-update {
     grid-column: 1 / -1;
     overflow-wrap: anywhere;
   }
 
-  #input-log-hint {
+  #input-log-hint,
+  #auto-update-hint {
     margin: 0 0 6px 24px;
     color: var(--text-muted);
     font-size: 12px;
@@ -2389,20 +2489,27 @@
     overflow-wrap: anywhere;
   }
 
-  .error-row {
+  .error-row,
+  .update-row {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
     gap: 8px 12px;
   }
 
-  .error-row p {
+  .update-row {
+    padding-inline-end: 0;
+  }
+
+  .error-row p,
+  .update-row p {
     min-width: 0;
     flex: 1 1 16rem;
   }
 
   .saved-row .secondary,
-  .error-row .secondary {
+  .error-row .secondary,
+  .update-row .secondary {
     margin-left: auto;
   }
 

@@ -25,3 +25,7 @@ https://github.com/OpenByteDev/dlopen2/blob/cc80e4a0a90d499b677fdf7743699b4b3a43
 The MIT permission text supplements the copyright notice and MIT reference
 in siphasher 1.0.3's COPYING. The text comes from
 https://github.com/open-i18n/rust-unic/blob/5878605364af97a3358368a6eaef02104af2e016/LICENSE-MIT
+
+The license files of ring 0.17.14 (Apache-2.0 AND ISC) refer to notices at
+the top of its source files. The list of these copyright notices comes from
+https://crates.io/api/v1/crates/ring/0.17.14/download

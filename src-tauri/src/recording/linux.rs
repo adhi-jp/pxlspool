@@ -446,10 +446,17 @@ fn spawn_ffmpeg(command: &mut Command, output: &OutputClaim) -> Result<Child, St
         .stderr(Stdio::piped())
         // Ctrl+C in a terminal must reach only the app, which then ends FFmpeg in order.
         .process_group(0);
+    kill_with_this_thread(command);
+    command
+        .spawn()
+        .map_err(|detail| format!("Could not run FFmpeg. Install ffmpeg on PATH: {detail}"))
+}
+
+// PR_SET_PDEATHSIG tracks the spawning thread. Keep it alive through wait().
+// Nobody is left to end a child that cannot act on SIGTERM, such as an FFmpeg waiting for a
+// stalled audio server, so only SIGKILL is safe.
+pub(crate) fn kill_with_this_thread(command: &mut Command) {
     let parent = process::getpid();
-    // PR_SET_PDEATHSIG tracks the spawning thread. Keep this worker alive through wait().
-    // Nobody is left to end an FFmpeg that cannot act on SIGTERM, such as one waiting for a
-    // stalled audio server, so only SIGKILL is safe.
     // SAFETY: after fork the closure uses only Linux syscalls and allocation-free errors.
     unsafe {
         command.pre_exec(move || {
@@ -460,9 +467,6 @@ fn spawn_ffmpeg(command: &mut Command, output: &OutputClaim) -> Result<Child, St
             Ok(())
         });
     }
-    command
-        .spawn()
-        .map_err(|detail| format!("Could not run FFmpeg. Install ffmpeg on PATH: {detail}"))
 }
 
 fn ffmpeg_error(detail: &str, with_audio: bool) -> String {

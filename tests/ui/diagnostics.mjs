@@ -6,6 +6,7 @@ import recording from "../../src-tauri/src/recording.rs?raw";
 import linux from "../../src-tauri/src/recording/linux.rs?raw";
 import region from "../../src-tauri/src/region.rs?raw";
 import settings from "../../src-tauri/src/settings.rs?raw";
+import update from "../../src-tauri/src/update.rs?raw";
 import x11 from "../../src-tauri/src/x11.rs?raw";
 import { localizeDiagnostic, savedVideoPath } from "../../src/lib/i18n/diagnostics.ts";
 
@@ -128,6 +129,9 @@ export function checkDiagnostics(assert) {
       [cause, translation],
       [`Recording failed: ${cause} / Video saved: ${video}`, `録画に失敗しました: ${translation} / 動画の保存先: ${video}`],
     ]),
+    [fromRust(update, "Cannot restart while recording"), "録画中は再起動できません。"],
+    [fromRust(update, "Could not start the new version: {detail}", errorDetail), `新しいバージョンを起動できませんでした: ${errorDetail}`],
+    [fromRust(update, "Could not open the release page: {error}", errorDetail), `ダウンロードページを開けませんでした: ${errorDetail}`],
     [oldWindows, oldWindowsJa],
     [`Could not start recording: ${oldWindows}`, `録画を開始できませんでした: ${oldWindowsJa}`],
     [failedSave, `設定を保存できませんでした: ${errorDetail}`],

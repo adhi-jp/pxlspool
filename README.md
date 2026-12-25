@@ -75,6 +75,7 @@ capture native Wayland windows or desktops.
      while you select a recording region.
    - **Start/stop recording hotkey**: Ctrl+Shift+F9 by default. Press the key button, then
      press new keys to change it, and "Reset to default" changes it back
+   - **Update automatically** (on by default, see [Automatic updates](#automatic-updates))
 3. "Start recording" or the hotkey (**Ctrl+Shift+F9** by default; it can be changed in the settings)
    starts and stops recording. The hotkey is shown beside the button while it is
    enabled and registered.
@@ -126,6 +127,42 @@ Settings from v0.3.0 and earlier are moved from `jp.adhi.pxlspool` to
 Recordings can also be started and stopped from the command line (for AI agents and scripts;
 see "CLI" below). Open the app during a CLI recording to stop it with
 the record button or the configured hotkey.
+
+## Automatic updates
+
+pxlspool downloads and prepares a new version while you work. The next start
+puts the new files in place and opens the new version, also when the CLI starts
+the app. The window shows when a version is ready. "Restart now" opens it at once.
+
+An update never ends or delays a recording. During a recording, "Restart now"
+is disabled and only the download is saved. The files of the installation change
+only at a start, before the app opens.
+
+- **Requests**: the app asks GitHub for the latest version at each start and
+  every 6 hours, or 30 minutes after a failed attempt. If there is a newer one,
+  it downloads the archive from the GitHub Release. The requests carry no
+  settings, recordings or other data about you or your computer. As with any
+  download, GitHub sees your IP address.
+- **Check of the download**: the app uses an archive only if its signature fits
+  the key built into the app. Otherwise it changes nothing and shows only the
+  link described under "Update by hand".
+- **Turning it off**: clear "Update automatically" in "Settings". The app then
+  sends no request and deletes an update that is not in use yet.
+- **Update by hand**: an MSI installation, a copied program folder and a folder
+  that you cannot write to are not changed. The window shows that a new version
+  is available, with a link to the download page. The same happens when an
+  update cannot be put in place after three starts. The old version keeps working.
+- **A new version that does not start**: if three starts of a new version end
+  before its window is ready, the next start brings the old version back. With
+  updates on, its window shows the link.
+- **v0.3.0 and earlier** cannot update themselves. Install a newer version by
+  hand once.
+
+The app keeps the prepared files in the folder `.update` inside the installation
+folder. After the first start of the new version only a lock file remains there.
+The Windows uninstaller removes the folder. On Linux the update replaces the
+files in the folder that you extracted. That folder keeps its name, even if the
+name contains the older version. The system FFmpeg is not updated.
 
 ## Input log
 
@@ -590,7 +627,8 @@ cd pxlspool-0.3.0-linux-x64
 ./pxlspool
 ```
 
-Keep both executables and the `licenses/` directory together.
+Keep both executables and the `licenses/` directory together. In a folder that
+you can write to, the app [updates itself](#automatic-updates).
 Use `./pxlspool-cli` in the same directory for the [CLI](#typical-workflow).
 See the [Linux recording requirements](#linux-recording-requirements) for
 X11, XWayland and system audio.
@@ -809,7 +847,10 @@ artifact without publishing.
 Releases after `v0.1.1` use hyphens in the download names.
 
 - Windows installers — `pxlspool-<version>-windows-x64.exe` and `pxlspool-<version>-windows-x64.msi`
-- Linux archive — `pxlspool-<version>-linux-x64.tar.gz`, which extracts to `pxlspool-<version>-linux-x64/`
+- Linux archive — `pxlspool-<version>-linux-x64.tar.gz`, which extracts to `pxlspool-<version>-linux-x64/`.
+  Automatic updates on Linux use the same archive.
+- Windows update archive — `pxlspool-<version>-windows-x64-update.tar.gz` with the files of a setup EXE installation.
+  Only the app's automatic updates use it.
 
 **Pushing a new stable tag such as `v0.3.0` publishes a GitHub Release
 automatically after all checks pass.** Restrict who can create `v*` tags
@@ -823,10 +864,16 @@ the publish job requests `contents: write`.
    For example, use `git tag -a v0.3.0 <commit> -m "pxlspool 0.3.0"`
    followed by `git push origin refs/tags/v0.3.0`.
 
+A tag run needs the [signing key for updates](docs/releasing.md#signing-key-for-updates).
+Without its public half in `src-tauri/tauri.conf.json` or its secret half in the
+environment `release` on GitHub, the run stops and publishes nothing.
+
 The tag must be `vMAJOR.MINOR.PATCH` and point to a commit on `main`'s
 history. The tag run rebuilds and verifies the Windows MSI and NSIS installer,
-the Linux x64 archive and `ffmpeg-source.zip`. It generates release notes
-and uploads those four files with a shared `SHA256SUMS`.
+the Windows update archive, the Linux x64 archive and `ffmpeg-source.zip`. It
+generates release notes and uploads those five files with a shared `SHA256SUMS`
+and `latest.json`, seven files in all. `latest.json` names the version and holds
+the download addresses and signatures of the two archives for the app's update check.
 The workflow stops if a draft or release
 already exists for the tag. If a failed upload left an incomplete draft,
 review and discard that draft before retrying the failed job. Use a new
@@ -834,11 +881,11 @@ version for corrections to an already published release.
 
 ### Redistributing binaries
 
-When distributing either Windows installer or a portable Windows copy, offer the matching
+When distributing either Windows installer, the Windows update archive or a portable Windows copy, offer the matching
 **ffmpeg-source.zip** alongside the download at no extra charge. Keep the
 source available while distributing the binaries. Use the ZIP and
 `SHA256SUMS` from the same run. GitHub Actions artifacts expire.
 
-Adding to PATH, code signing, and automatic updates are not set up yet.
+Adding to PATH and code signing of the Windows programs are not set up yet.
 
 TAURI is a trademark of The Tauri Programme within the Commons Conservancy.

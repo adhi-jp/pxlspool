@@ -65,12 +65,17 @@ const selections = {
   "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT": "MIT",
   "(MIT OR Apache-2.0) AND Unicode-3.0": "MIT AND Unicode-3.0",
   "MIT OR Apache-2.0 OR Zlib": "MIT",
+  "MIT OR Zlib OR Apache-2.0": "MIT",
+  "0BSD OR MIT OR Apache-2.0": "MIT",
+  "Apache-2.0 OR ISC OR MIT": "MIT",
   "Unlicense OR MIT": "MIT",
   "BSD-3-Clause OR MIT": "BSD-3-Clause",
   "BSD-3-Clause": "BSD-3-Clause",
   "BSD-3-Clause AND MIT": "BSD-3-Clause AND MIT",
   "Apache-2.0 AND MIT": "Apache-2.0 AND MIT",
   "Apache-2.0": "Apache-2.0",
+  "Apache-2.0 AND ISC": "Apache-2.0 AND ISC",
+  "ISC": "ISC",
   "CC0-1.0 OR MIT-0 OR Apache-2.0": "CC0-1.0",
   "Unicode-3.0": "Unicode-3.0",
   "MPL-2.0": "MPL-2.0",
@@ -83,6 +88,7 @@ function addPackage(label, dir, license, extra = []) {
     "MIT": /permission\s+is\s+hereby\s+granted/i,
     "BSD-3-Clause": /redistribution and use in source and binary/i,
     "Apache-2.0": /apache license\s+version 2/i,
+    "ISC": /permission to use, copy, modify, and\/or distribute this software/i,
     "MPL-2.0": /mozilla public license version 2/i,
     "CC0-1.0": /CC0 1\.0/,
     "Unicode-3.0": /Unicode License V3/i,
@@ -118,6 +124,11 @@ for (const id of [...ids].sort()) {
   }
   // COPYING in this crate contains the copyright and a link to the MIT text.
   if (id === "siphasher v1.0.3") extra.push(read(join(extras, "MIT.txt")));
+  if (pkg.name === "ring") {
+    check(id === "ring v0.17.14", "copyright notices in the source files of " + id);
+    extra.push(read(join(extras, "ring.txt")));
+    for (const file of ["third_party/fiat/LICENSE", "src/polyfill/once_cell/LICENSE-MIT"]) extra.push(read(join(dir, file)));
+  }
   const notices = read(pkg.targets.find((t) => t.kind.includes("lib")).src_path).split(/\r?\n/).filter((line) => /^\/\/[!/]?\s*copyright/i.test(line));
   if (notices.length) extra.push(notices.join("\n"));
   addPackage("Rust " + id, dir, pkg.license, extra);

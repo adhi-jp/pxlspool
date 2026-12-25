@@ -22,6 +22,7 @@ mod region;
 mod settings;
 #[cfg(windows)]
 mod tray;
+mod update;
 #[cfg(target_os = "linux")]
 mod x11;
 
@@ -380,16 +381,30 @@ fn end_before_ffmpeg() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    if let Some(text) = startup_text(std::env::args_os().skip(1)) {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(text) = startup_text(&arguments) {
         let _ = writeln!(std::io::stdout(), "{text}");
+        return;
+    }
+    if arguments.iter().any(|argument| argument == update::start::RESTARTED_ARG)
+        && !update::start::wait_for_hand_over()
+    {
         return;
     }
     #[cfg(windows)]
     end_before_ffmpeg();
-    let background = launched_in_background(std::env::args_os());
+    let background = launched_in_background(&arguments);
     // Check before starting Tauri, so that a second launch does not duplicate recordings or settings.
     let context = tauri::generate_context!();
-    let listener = claim_instance(background, &context.config().identifier);
+    let identifier = &context.config().identifier;
+    let installation =
+        update::Installation::find(context.config(), &context.package_info().version);
+    let update_lock = installation.as_ref().and_then(|installation| {
+        update::start::begin(installation, &arguments, || settings::auto_update_at_launch(identifier))
+    });
+    let listener = claim_instance(background, identifier);
+    drop(update_lock);
+    let claimed = listener.is_some();
     // A background instance without a listener could never receive a command.
     if background && listener.is_none() {
         std::process::exit(1);
@@ -398,9 +413,11 @@ pub fn run() {
     identifier_migration::run(&context.config().identifier);
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(RecordingState::default())
         .manage(hotkey::HotkeyState::default())
         .manage(region::RegionState::default())
+        .manage(update::Updates::new(installation))
         .setup(move |app| {
             let settings_path = app
                 .path()
@@ -423,6 +440,7 @@ pub fn run() {
             if let Some(listener) = listener {
                 ipc::spawn_server(app.handle().clone(), listener);
             }
+            update::spawn(app.handle(), claimed);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -440,7 +458,10 @@ pub fn run() {
             i18n::system_locale,
             hotkey::begin_hotkey_capture,
             hotkey::end_hotkey_capture,
-            hotkey::apply_hotkey
+            hotkey::apply_hotkey,
+            update::update_status,
+            update::restart_for_update,
+            update::open_release_page
         ])
         .on_window_event(|window, event| match event {
             // Only closing the main window finalizes the recording and then exits.

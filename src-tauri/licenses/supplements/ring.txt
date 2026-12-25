@@ -1,0 +1,45 @@
+Copyright notices from source files of ring 0.17.14 that its license
+files do not repeat. Each file states whether the ISC license or the
+Apache License 2.0 applies.
+
+Copyright (c) 2002, Oracle and/or its affiliates. All rights reserved.
+Copyright (c) 2014, 2015, Google Inc.
+Copyright (c) 2014, Google Inc.
+Copyright (c) 2014, Intel Corporation.
+Copyright (c) 2014, Intel Corporation. All Rights Reserved.
+Copyright (c) 2015 CloudFlare, Inc.
+Copyright (c) 2015, CloudFlare Ltd.
+Copyright (c) 2015, Google Inc.
+Copyright (c) 2015, Intel Inc.
+Copyright (c) 2016, Google Inc.
+Copyright (c) 2019, Google Inc.
+Copyright (c) 2020, CloudFlare Ltd.
+Copyright (c) 2022, ARM Inc.
+Copyright 1995-2016 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 1995-2018 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 1999-2016 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 1999-2018 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 2001-2016 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 2002-2016 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 2005-2016 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 2007-2016 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 2009-2016 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 2010-2016 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 2010-2018 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 2011-2016 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 2012-2016 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 2013-2016 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 2014 The BoringSSL Authors
+Copyright 2014-2016 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 2014-2020 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 2015 The BoringSSL Authors
+Copyright 2015-2016 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 2015-2020 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 2015-2020 the fiat-crypto authors (see the AUTHORS file)
+Copyright 2016 David Judd.
+Copyright 2016 Simon Sapin.
+Copyright 2016 The OpenSSL Project Authors. All Rights Reserved.
+Copyright 2018 Trent Clarke.
+Copyright 2020 The BoringSSL Authors
+Copyright 2023 The BoringSSL Authors
+Copyright 2024 The BoringSSL Authors

@@ -40,6 +40,19 @@ fn listen_at(endpoint: Endpoint) -> Result<Listener, ListenError> {
     Ok(Listener { endpoint, socket })
 }
 
+// Whether a pxlspool of this user runs. The socket never listens, so no client can connect to it.
+pub fn name_is_held() -> std::io::Result<bool> {
+    is_held(&Endpoint::current()?)
+}
+
+fn is_held(endpoint: &Endpoint) -> std::io::Result<bool> {
+    match net::bind(&Endpoint::socket()?, &endpoint.addr) {
+        Ok(()) => Ok(false),
+        Err(rustix::io::Errno::ADDRINUSE) => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn spawn_server(app: AppHandle, listener: Listener) {
     tauri::async_runtime::spawn(async move {
         serve(&app, listener).await;
@@ -214,6 +227,15 @@ mod tests {
                 Err(ListenError::Failed(error)) => panic!("could not rebind address: {error}"),
             }
         }
+    }
+
+    #[test]
+    fn a_name_is_held_only_while_somebody_listens_and_asking_leaves_it_free() {
+        let endpoint = test_endpoint();
+        assert!(!is_held(&endpoint).unwrap());
+        let address = Endpoint { addr: endpoint.addr.clone(), uid: endpoint.uid };
+        let _listener = listen_at(endpoint).ok().expect("the question left the name taken");
+        assert!(is_held(&address).unwrap());
     }
 
     #[test]

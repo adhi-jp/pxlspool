@@ -5,13 +5,17 @@ use std::ptr;
 use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, FALSE};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, FALSE,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
-use windows_sys::Win32::System::Pipes::{GetNamedPipeServerProcessId, GetNamedPipeServerSessionId};
+use windows_sys::Win32::System::Pipes::{
+    GetNamedPipeServerProcessId, GetNamedPipeServerSessionId, WaitNamedPipeW,
+};
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
@@ -114,6 +118,25 @@ pub fn listen() -> Result<Listener, ListenError> {
 // Whether the error is the one for creating a first instance when a pipe with the same name already exists.
 fn is_name_taken(error: &std::io::Error) -> bool {
     error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+}
+
+// Whether a pxlspool of this user runs. Asks without connecting to it.
+pub fn name_is_held() -> std::io::Result<bool> {
+    is_held(&PipeEndpoint::current()?.name)
+}
+
+fn is_held(name: &str) -> std::io::Result<bool> {
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: name is NUL-terminated UTF-16. The wait ends after 1 ms.
+    if unsafe { WaitNamedPipeW(name.as_ptr(), 1) } != FALSE {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error().map(|code| code as u32) {
+        Some(ERROR_FILE_NOT_FOUND) => Ok(false),
+        Some(ERROR_SEM_TIMEOUT) => Ok(true),
+        _ => Err(error),
+    }
 }
 
 pub fn spawn_server(app: AppHandle, listener: Listener) {
@@ -296,6 +319,18 @@ mod tests {
             let system = UserSid::parse("S-1-5-18").unwrap();
             assert!(!pipe_owned_by(&client, &system).unwrap());
             drop((client, first, next));
+        });
+    }
+
+    #[test]
+    fn a_name_is_held_by_a_free_and_by_a_busy_pipe_and_asking_leaves_it_free() {
+        tauri::async_runtime::block_on(async {
+            let endpoint = test_endpoint();
+            assert!(!is_held(&endpoint.name).unwrap());
+            let _server = endpoint.create(true).expect("the question left the name taken");
+            assert!(is_held(&endpoint.name).unwrap());
+            let _client = ClientOptions::new().open(&endpoint.name).unwrap();
+            assert!(is_held(&endpoint.name).unwrap());
         });
     }
 

@@ -10,6 +10,7 @@ use tauri::{AppHandle, State};
 use crate::hotkey::{self, HotkeyState, PluginRegistrar};
 use crate::i18n::LanguagePreference;
 use crate::ipc_protocol::{AUDIO_BITRATES_KBPS, VIDEO_BITRATE_KBPS};
+use crate::update::Updates;
 
 // Defined in the protocol module in order to use the same types as the CLI overrides.
 pub use crate::ipc_protocol::{Audio, Codec, Preset, Quality};
@@ -49,6 +50,8 @@ pub struct Settings {
     pub hotkey: String,
     #[serde(default)]
     pub(crate) language: LanguagePreference,
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_bitrate_kbps: Option<u32>,
     // The AAC bitrate override applies to one recording and never reaches settings.json or the GUI.
@@ -72,6 +75,7 @@ impl Default for Settings {
             hotkey_enabled: default_true(),
             hotkey: default_hotkey(),
             language: LanguagePreference::System,
+            auto_update: default_true(),
             video_bitrate_kbps: None,
             audio_bitrate_kbps: None,
         }
@@ -248,6 +252,12 @@ pub fn load(path: &Path) -> Settings {
         .unwrap_or_default()
 }
 
+// Before setup has installed SettingsState.
+pub(crate) fn auto_update_at_launch(identifier: &str) -> bool {
+    dirs::config_dir()
+        .is_none_or(|dir| load(&dir.join(identifier).join(SETTINGS_FILE_NAME)).auto_update)
+}
+
 fn read_object(path: &Path) -> Option<Map<String, Value>> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
@@ -306,17 +316,23 @@ pub fn update_settings(
     app: AppHandle,
     state: State<'_, SettingsState>,
     hotkeys: State<'_, HotkeyState>,
+    updates: State<'_, Updates>,
 ) -> Result<(), String> {
     let mut lifecycle = hotkeys.lock();
     let mut stored = state.lock();
     settings.hotkey.clone_from(&stored.hotkey);
     validate(&settings)?;
+    let auto_update = stored.auto_update;
     lifecycle.update_settings(
         &mut stored,
         settings,
         &mut PluginRegistrar(&app),
         |settings| state.persist(settings),
-    )
+    )?;
+    if stored.auto_update != auto_update {
+        updates.setting_changed();
+    }
+    Ok(())
 }
 
 fn validate(settings: &Settings) -> Result<(), String> {
@@ -418,6 +434,7 @@ mod tests {
             hotkey_enabled: false,
             hotkey: "Ctrl+Alt+R".to_string(),
             language: LanguagePreference::System,
+            auto_update: false,
             video_bitrate_kbps: None,
             audio_bitrate_kbps: None,
         };
@@ -473,6 +490,7 @@ mod tests {
         assert_eq!(settings.hotkey_enabled, defaults.hotkey_enabled);
         assert_eq!(settings.hotkey, defaults.hotkey);
         assert_eq!(settings.language, LanguagePreference::System);
+        assert!(settings.auto_update);
     }
 
     #[test]
@@ -500,6 +518,7 @@ mod tests {
                 hotkey_enabled: false,
                 hotkey: HOTKEY.to_string(),
                 language: LanguagePreference::System,
+                auto_update: true,
                 video_bitrate_kbps: None,
                 audio_bitrate_kbps: None,
             }
@@ -524,6 +543,7 @@ mod tests {
             hotkey_enabled: false,
             hotkey: "Ctrl+Alt+R".to_string(),
             language: LanguagePreference::System,
+            auto_update: false,
             video_bitrate_kbps: None,
             audio_bitrate_kbps: None,
         };
@@ -562,6 +582,7 @@ mod tests {
             hotkey_enabled: false,
             hotkey: "Ctrl+Alt+R".to_string(),
             language: LanguagePreference::Ja,
+            auto_update: false,
             video_bitrate_kbps: Some(12_000),
             audio_bitrate_kbps: None,
         };
@@ -658,6 +679,7 @@ mod tests {
                 hotkey_enabled: false,
                 hotkey: hotkey.to_string(),
                 language: LanguagePreference::En,
+                auto_update: false,
                 video_bitrate_kbps: None,
                 audio_bitrate_kbps: None,
             };
@@ -701,6 +723,7 @@ mod tests {
             hotkey_enabled: false,
             hotkey: "Ctrl+Alt+R".to_string(),
             language: LanguagePreference::Ja,
+            auto_update: false,
             video_bitrate_kbps: None,
             audio_bitrate_kbps: None,
         };

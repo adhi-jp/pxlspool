@@ -1,5 +1,9 @@
-# Run after a verified Tauri build. Inspect both installers without running them.
+# Run after a verified Tauri build, only on a disposable machine. Both installers are inspected first.
+# Then the NSIS installer runs, which ends a running pxlspool.
 $ErrorActionPreference = 'Stop'
+if (Test-Path -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\pxlspool') {
+    throw 'pxlspool is installed here. The installer would take over that installation.'
+}
 $binaries = 'src-tauri/binaries'
 $release = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release'
 $msi = @(Get-ChildItem -LiteralPath "$release/bundle/msi" -File -Filter '*.msi')
@@ -38,24 +42,29 @@ $offset = [Text.Encoding]::ASCII.GetString($gui).IndexOf($prefix + 'UNK', [Strin
 if ($offset -lt 0) { throw 'Missing Tauri bundle type marker in pxlspool.exe.' }
 
 $application = 'src-tauri/licenses/application'
-$expectedFiles = @(
-    "$release/pxlspool-cli.exe"
-    "$application/Dependencies.txt"
-    "$application/Rust.html"
-    "$application/SOURCES.txt"
-    "$application/WebView2-LICENSE.txt"
-    "$application/WebView2-NOTICE.txt"
-    "$application/NSIS.txt"
-    "$application/WiX.txt"
-    "$binaries/ffmpeg-notices.txt"
-    'src-tauri/licenses/ffmpeg/NOTICE.txt'
-    'src-tauri/licenses/ffmpeg/COPYING.GPLv3'
-    'src-tauri/licenses/ffmpeg/COPYING.LGPLv3'
-    'LICENSE'
-    'src-tauri/vendor/windows-capture/LICENCE'
-    'src/lib/LICENSE-fluentui-system-icons.txt'
-)
-$expectedHashes = Get-FileHash -LiteralPath $expectedFiles
+# Paths in the installation folder. The MSI names some of these files differently.
+$expectedFiles = [ordered]@{
+    'pxlspool-cli.exe' = "$release/pxlspool-cli.exe"
+    'licenses/application/Dependencies.txt' = "$application/Dependencies.txt"
+    'licenses/application/Rust.html' = "$application/Rust.html"
+    'licenses/application/SOURCES.txt' = "$application/SOURCES.txt"
+    'licenses/application/WebView2-LICENSE.txt' = "$application/WebView2-LICENSE.txt"
+    'licenses/application/WebView2-NOTICE.txt' = "$application/WebView2-NOTICE.txt"
+    'licenses/application/NSIS.txt' = "$application/NSIS.txt"
+    'licenses/application/WiX.txt' = "$application/WiX.txt"
+    'licenses/ffmpeg/ffmpeg-notices.txt' = "$binaries/ffmpeg-notices.txt"
+    'licenses/ffmpeg/NOTICE.txt' = 'src-tauri/licenses/ffmpeg/NOTICE.txt'
+    'licenses/ffmpeg/COPYING.GPLv3' = 'src-tauri/licenses/ffmpeg/COPYING.GPLv3'
+    'licenses/ffmpeg/COPYING.LGPLv3' = 'src-tauri/licenses/ffmpeg/COPYING.LGPLv3'
+    'licenses/pxlspool/LICENSE' = 'LICENSE'
+    'licenses/windows-capture/LICENCE' = 'src-tauri/vendor/windows-capture/LICENCE'
+    'licenses/fluentui-system-icons/LICENSE.txt' = 'src/lib/LICENSE-fluentui-system-icons.txt'
+}
+$installedHashes = @{ 'ffmpeg.exe' = $hash }
+foreach ($file in $expectedFiles.GetEnumerator()) {
+    $installedHashes[$file.Key] = (Get-FileHash -LiteralPath $file.Value).Hash
+}
+$expectedHashes = Get-FileHash -LiteralPath @($expectedFiles.Values)
 foreach ($installer in ($msi + $nsis)) {
     $dir = Join-Path $work $installer.BaseName
     Expand-Payload $installer.FullName $dir
@@ -74,6 +83,7 @@ foreach ($installer in ($msi + $nsis)) {
     if ((Get-FileHash -LiteralPath "$dir/$guiName").Hash -ne $guiHash) {
         throw "Wrong pxlspool.exe in $installer"
     }
+    if (-not $isMsi) { $installedHashes['pxlspool.exe'] = $guiHash }
     $payloadHashes = (Get-ChildItem -LiteralPath $dir -File -Recurse | Get-FileHash).Hash
     foreach ($expected in $expectedHashes) {
         if ($payloadHashes -notcontains $expected.Hash) {
@@ -88,6 +98,7 @@ $base = "pxlspool-${version}-windows-x64"
 Copy-Item -LiteralPath $msi[0].FullName -Destination "$output/$base.msi"
 Copy-Item -LiteralPath $nsis[0].FullName -Destination "$output/$base.exe"
 Copy-Item -LiteralPath "$binaries/ffmpeg-source.zip" -Destination $output
+& "$PSScriptRoot/../windows/update-archive.ps1" -Installer $nsis[0].FullName -Hashes $installedHashes -Name $base -Output $output
 $checksums = Get-ChildItem -LiteralPath $output -File | ForEach-Object {
     (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant() + '  ' + $_.Name
 }
