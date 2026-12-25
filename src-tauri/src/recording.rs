@@ -1369,9 +1369,19 @@ impl RecordingState {
 
     // Hold the lock through begin_closing so a start cannot slip in after the idle check.
     pub(crate) fn begin_closing_if_idle(&self) -> Result<bool, String> {
-        let lifecycle = self.lifecycle();
-        // Even an ended capture still needs its result collected by the caller.
-        if lifecycle.session.is_some() {
+        // An existing exit may hold the lock while finalizing the recording.
+        if self.is_closing() {
+            return Ok(false);
+        }
+        self.begin_closing_if_idle_locked(self.lifecycle())
+    }
+
+    fn begin_closing_if_idle_locked(
+        &self,
+        lifecycle: MutexGuard<'_, RecordingLifecycle>,
+    ) -> Result<bool, String> {
+        // An ended capture still needs stop unless the app began closing while we waited.
+        if lifecycle.session.is_some() && !self.is_closing() {
             return Err("A recording is still open. Run stop first, then quit".to_string());
         }
         Ok(self.begin_closing().is_some())
@@ -3335,6 +3345,11 @@ pub(crate) mod tests {
         claim_explicit_output(codec, output, false)
     }
 
+    pub(crate) fn with_lifecycle_locked(state: &RecordingState, run: impl FnOnce()) {
+        let _lifecycle = state.lifecycle();
+        run();
+    }
+
     #[cfg(windows)]
     #[test]
     fn system_awake_guard_can_be_created_and_dropped() {
@@ -3684,6 +3699,8 @@ pub(crate) mod tests {
             }
         }
         refused();
+        assert_eq!(state.begin_closing(), Some(0));
+        assert_eq!(state.begin_closing_if_idle(), Ok(false));
         let session = state.lifecycle().session.take().unwrap();
         let ActiveCapture::Lossy {
             control, keep_alive, ..
@@ -3693,6 +3710,32 @@ pub(crate) mod tests {
         };
         control.wait().unwrap();
         assert_eq!(keep_alive.join(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quit_joins_an_exit_without_finalizing_its_active_session() {
+        let state = RecordingState::default();
+        let handler = idle_handler(EndBoundary::default());
+        let session = stand_in_session(handler, Path::new("demo.mp4"), false);
+        assert!(!session.capture.is_finished());
+        let mut lifecycle = state.lifecycle();
+        lifecycle.session = Some(session);
+
+        // Quit saw an open app, then the GUI began closing while a start held the lock.
+        assert!(!state.is_closing());
+        assert_eq!(state.begin_closing(), Some(0));
+        assert_eq!(state.begin_closing_if_idle_locked(lifecycle), Ok(false));
+        assert_eq!(state.begin_closing_if_idle(), Ok(false));
+        assert!(state.lifecycle().session.is_some());
+        assert_eq!(state.completions.load(Ordering::SeqCst), 0);
+
+        for _ in 0..2 {
+            let error = "Failed to record: Could not receive any frames";
+            assert_eq!(finalize_on_exit(&state), Err(error.to_string()));
+            assert!(state.lifecycle().session.is_none());
+            assert_eq!(state.completions.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[test]

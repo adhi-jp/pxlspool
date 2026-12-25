@@ -455,8 +455,10 @@ pxlspool-cli --help
   {"error":null,"ok":true,"recording":false,"saved_by_hotkey":false,"saved_path":"C:\\...\\pxlspool_20261017_103000.mp4","settings":{"audio_bitrate_kbps":192,"codec":"h264","fps":60,"video_bitrate_kbps":15000,"with_audio":true,"with_cursor":true,"with_input_log":false},"stopped_by_time_limit":false,"warning":null}
   ```
 - `quit` closes the app and returns `{"ok":true}` once the app process has exited.
-  If a recording is running or has ended but has yet to be finalized, the app
-  refuses to quit and leaves the recording alone. Run `stop` first, then `quit`.
+  If the app is already closing, `quit` waits for that exit. Use `stop` to get
+  the recording's save result.
+  If the app has yet to begin closing and a recording is running or still needs
+  to be finalized, `quit` is refused. Run `stop` first, then `quit`.
   If the app accepts the request but has not exited after 10 seconds, the CLI
   returns `ok:false` with exit code 1. The app may still be closing.
   `quit` never launches the app. If it is closed, the CLI returns

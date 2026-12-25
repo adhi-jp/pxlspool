@@ -618,6 +618,38 @@ mod tests {
     }
 
     #[test]
+    fn quit_replies_while_an_existing_exit_holds_the_recording_lock() {
+        let state = Arc::new(recording::RecordingState::default());
+        assert_eq!(state.begin_closing(), Some(0));
+        recording::tests::with_lifecycle_locked(&state, || {
+            let state = Arc::clone(&state);
+            tauri::async_runtime::block_on(async move {
+                let (server, mut client) = duplex(1024);
+                client.write_all(QUIT).await.unwrap();
+                client.shutdown().await.unwrap();
+                tokio::time::timeout(
+                    GUARD,
+                    exchange_with_exit(
+                        server,
+                        &short(),
+                        move |request| {
+                            assert_eq!(request, Request::Quit);
+                            quit(&state)
+                        },
+                        || panic!("quit started another exit"),
+                    ),
+                )
+                .await
+                .expect("quit waited for recording finalization")
+                .unwrap();
+                let mut reply = String::new();
+                client.read_to_string(&mut reply).await.unwrap();
+                assert_eq!(reply, "{\"ok\":true}\n");
+            });
+        });
+    }
+
+    #[test]
     fn quit_still_exits_once_if_the_client_disconnects_or_stalls() {
         use std::io::ErrorKind;
 
