@@ -407,7 +407,7 @@ fn start(
                     // Matroska is readable without its trailer.
                     status.is_ok_and(|status| status.code().is_some())
                 } else {
-                    has_moov(&claim.file).unwrap_or(false)
+                    has_index_and_media(&claim.file).unwrap_or(false)
                 };
                 let detail = if external {
                     detail
@@ -507,13 +507,14 @@ fn conclude(child: &mut Child, progress: &mut Progress, timeout: Duration) {
     }
 }
 
-// Whether the MP4 has an index and the footage of it. FFmpeg writes the index last, or before
-// the first second of footage if the MP4 is recoverable. Exit codes cannot tell: after SIGTERM
-// the code is the same even if the disk was full.
-fn has_moov(file: &fs::File) -> io::Result<bool> {
+// FFmpeg writes the index last for a regular MP4. A recoverable MP4 can have an index
+// and a fragment header before it holds any media. Check the top-level box sizes in
+// either order, since the exit code after SIGTERM is the same even if the disk was full.
+fn has_index_and_media(file: &fs::File) -> io::Result<bool> {
     let len = file.metadata()?.len();
     let mut at = 0;
     let mut indexed = false;
+    let mut media = false;
     while len - at >= 8 {
         let mut header = [0; 8];
         file.read_exact_at(&mut header, at)?;
@@ -523,6 +524,9 @@ fn has_moov(file: &fs::File) -> io::Result<bool> {
             // or moov it is still writing, so even a moov does not count.
             0 => return Ok(false),
             1 => {
+                if len - at < 16 {
+                    return Ok(false);
+                }
                 let mut large = [0; 8];
                 file.read_exact_at(&mut large, at + 8)?;
                 (u64::from_be_bytes(large), 16)
@@ -532,13 +536,15 @@ fn has_moov(file: &fs::File) -> io::Result<bool> {
         if size < smallest || size > len - at {
             return Ok(false);
         }
-        if indexed {
+        indexed |= kind == *b"moov" && size > smallest;
+        media |= kind == *b"mdat" && size > smallest;
+        // An incomplete later fragment does not invalidate earlier footage.
+        if indexed && media {
             return Ok(true);
         }
-        indexed = kind == *b"moov";
         at += size;
     }
-    Ok(indexed)
+    Ok(false)
 }
 
 // FFmpeg stamps frames with the wall clock, so a suspend, a pause and a clock set
@@ -1247,17 +1253,17 @@ mod tests {
         let fixture = Fixture::new();
         let path = fixture.0.path.display();
         let error = ends_by_itself(&fixture, Codec::H264, r"
-            trap 'printf \\000\\000\\000\\010moov; exit 255' TERM
-            printf '\000\000\000\010ftyp'; printf 'frame=1\n' >&2
+            trap 'printf \\000\\000\\000\\011moovX; exit 255' TERM
+            printf '\000\000\000\010ftyp\000\000\000\011mdatX'; printf 'frame=1\n' >&2
             while :; do sleep 0.05 & wait; done");
         assert!(error.contains("FFmpeg stopped adding video frames"), "{error}");
         assert!(error.ends_with(&format!(" / Video saved: {path}")), "{error}");
-        assert_eq!(fs::read(&fixture.0.path).unwrap(), b"\0\0\0\x08ftyp\0\0\0\x08moov");
+        assert_eq!(fs::read(&fixture.0.path).unwrap(), b"\0\0\0\x08ftyp\0\0\0\x09mdatX\0\0\0\x09moovX");
     }
 
     #[test]
     fn the_file_decides_whether_a_failed_recording_is_saved() {
-        const MOOV: &str = "printf '\\000\\000\\000\\010moov'";
+        const MOOV: &str = "printf '\\000\\000\\000\\011moovX'";
         for (codec, end, saved) in [
             (Codec::H264, "exit 255".into(), false),
             (Codec::Hevc, "exit 1".into(), false),
@@ -1270,7 +1276,7 @@ mod tests {
             for script in [format!("sleep 0.2; {end}"), format!("trap \"{end}\" TERM; while :; do sleep 0.05 & wait; done")] {
                 let fixture = Fixture::new();
                 let error = ends_by_itself(&fixture, codec,
-                    &format!("printf '\\000\\000\\000\\010ftyp'; printf 'frame=1\\n' >&2; {script}"));
+                    &format!("printf '\\000\\000\\000\\010ftyp\\000\\000\\000\\011mdatX'; printf 'frame=1\\n' >&2; {script}"));
                 assert_eq!(error.contains("Video saved"), saved, "{codec:?} {script}: {error}");
                 assert_eq!(error.contains("Output reserved"), !saved, "{codec:?} {script}: {error}");
             }
@@ -1278,24 +1284,34 @@ mod tests {
     }
 
     #[test]
-    fn only_a_complete_moov_makes_an_mp4_readable() {
+    fn only_a_complete_moov_and_media_data_count_as_saved() {
         let fixture = Fixture::new();
         let file = &fixture.0.file;
         let boxed = |size: u32, kind: &[u8; 4], body: &[u8]| [&size.to_be_bytes(), &kind[..], body].concat();
         let start = [boxed(16, b"ftyp", &[7; 8]), boxed(8, b"free", b"")].concat();
         let large = |size: u64| boxed(1, b"mdat", &[&size.to_be_bytes()[..], &[7; 5]].concat());
         let moov = boxed(20, b"moov", &[7; 12]);
+        let moof = boxed(16, b"moof", &[7; 8]);
+        let mdat = boxed(13, b"mdat", &[7; 5]);
         for (name, rest, complete) in [
-            ("complete", [boxed(13, b"mdat", &[7; 5]), moov.clone()].concat(), true),
-            ("box after moov", [moov.clone(), boxed(8, b"free", b"")].concat(), true),
+            ("complete", [mdat.clone(), moov.clone()].concat(), true),
+            ("moov alone", moov.clone(), false),
+            ("padding after moov", [moov.clone(), boxed(8, b"free", b"")].concat(), false),
+            ("empty moov", [mdat.clone(), boxed(8, b"moov", b"")].concat(), false),
+            ("empty mdat", [moov.clone(), boxed(8, b"mdat", b"")].concat(), false),
+            ("index first", [moov.clone(), mdat.clone()].concat(), true),
             ("64-bit mdat", [large(21), moov.clone()].concat(), true),
+            ("empty 64-bit mdat", [moov.clone(), large(16)[..16].to_vec()].concat(), false),
+            ("truncated 64-bit size", [moov.clone(), large(21)[..15].to_vec()].concat(), false),
             ("64-bit mdat cut off", large(u64::MAX), false),
             ("64-bit size below its header", [large(15), moov.clone()].concat(), false),
-            ("cut off in moov", [boxed(13, b"mdat", &[7; 5]), moov[..19].to_vec()].concat(), false),
-            ("moov without its size", [boxed(13, b"mdat", &[7; 5]), boxed(0, b"moov", &[7; 12])].concat(), false),
-            ("without moov", boxed(13, b"mdat", &[7; 5]), false),
+            ("cut off in moov", [mdat.clone(), moov[..19].to_vec()].concat(), false),
+            ("moov without its size", [mdat.clone(), boxed(0, b"moov", &[7; 12])].concat(), false),
+            ("without moov", mdat.clone(), false),
             ("recoverable, cut off in the first second", [moov.clone(), boxed(99, b"mdat", &[7; 5])].concat(), false),
-            ("recoverable, cut off later", [moov.clone(), boxed(13, b"mdat", &[7; 5]), boxed(99, b"moof", b"")].concat(), true),
+            ("first fragment header only", [moov.clone(), moof.clone()].concat(), false),
+            ("first fragment cut off", [moov.clone(), moof.clone(), mdat[..12].to_vec()].concat(), false),
+            ("recoverable, cut off later", [moov.clone(), moof, mdat, boxed(99, b"moof", b"")].concat(), true),
             ("mdat still open", [boxed(0, b"mdat", b""), moov.clone()].concat(), false),
             ("cut off in mdat", boxed(99, b"mdat", &moov), false),
             ("size below the header", [boxed(7, b"mdat", b""), moov.clone()].concat(), false),
@@ -1303,10 +1319,10 @@ mod tests {
         ] {
             file.set_len(0).unwrap();
             file.write_all_at(&[start.clone(), rest].concat(), 0).unwrap();
-            assert_eq!(has_moov(file).unwrap(), complete, "{name}");
+            assert_eq!(has_index_and_media(file).unwrap(), complete, "{name}");
         }
         file.set_len(0).unwrap();
-        assert!(!has_moov(file).unwrap());
+        assert!(!has_index_and_media(file).unwrap());
     }
 
     #[test]
@@ -1347,8 +1363,8 @@ mod tests {
         let fixture = Fixture::new();
         // Every wait between two polls is longer than this limit.
         let capture = fixture.run_until(Codec::H264, r"
-            trap 'printf \\000\\000\\000\\010moov; exit 255' TERM
-            printf '\000\000\000\010ftyp'; printf 'frame=1\n' >&2
+            trap 'printf \\000\\000\\000\\011moovX; exit 255' TERM
+            printf '\000\000\000\010ftyp\000\000\000\011mdatX'; printf 'frame=1\n' >&2
             while :; do sleep 0.05 & wait; done", STALL, Duration::from_millis(1)).unwrap();
         assert_eq!(
             failure(&fixture, capture),
@@ -1373,8 +1389,8 @@ mod tests {
         let fixture = Fixture::new();
         let mut command = Command::new("/bin/sh");
         command.args(["-c", r"
-            trap 'printf \\000\\000\\000\\010moov; exit 255' TERM
-            printf '\000\000\000\010ftyp'; printf 'frame=1\n' >&2
+            trap 'printf \\000\\000\\000\\011moovX; exit 255' TERM
+            printf '\000\000\000\010ftyp\000\000\000\011mdatX'; printf 'frame=1\n' >&2
             while :; do sleep 0.05 & wait; done"]);
         let capture = start(command, &fixture.0, (320, 240), None, Codec::H264, true, Timing {
             start_deadline: None, timeout: Duration::from_millis(500), stall: STALL, jump: JUMP, clock: None,

@@ -603,11 +603,12 @@ $r.saved_path
   If capture fails before muxing, `Check for temporary files` lists possible
   recovery paths. A failure on the first frame can leave no video file.
   Even on `ok:false`, check whether a file exists at this path.
-- **On Linux**, `error` ends with `Video saved: <path>` if a failed recording left a
-  readable file, even when FFmpeg itself failed. It holds the footage up to that
-  point. If `error` ends with `Output reserved` and a path instead, that file can be
-  empty, partial or, as an MP4, unplayable. The app checks that an MP4 has its
-  index, not the footage itself.
+- **On Linux**, `error` can end with `Video saved: <path>` even when FFmpeg
+  itself failed. For MP4, the app checks for a complete, nonempty index
+  (`moov`) and at least one complete, nonempty media data box (`mdat`).
+  A later fragment may be incomplete. The app does not decode the footage
+  to verify playback. If `error` ends with `Output reserved` and a path,
+  the file can be empty, partial or unplayable.
 - **When a recording ends on its own**, the first operation to finalize it reports
   any error. If that operation is `start`, it returns the failure once. If the GUI,
   `status`, or `stop` already finalized the recording, the next `start` can proceed.
@@ -702,8 +703,8 @@ the new layout may be captured before the change is detected.
 If the target is lost, or no new video frames arrive for about 30 seconds,
 the recorder ends with an error and gives FFmpeg up to 10 seconds to finish
 the file. The system clock being set back or a stalled audio server can stop
-the frames. If the file is readable afterwards, the error ends with
-`Video saved: <path>`. The same applies when FFmpeg itself fails.
+the frames. Check the path reported in the error and try playing the file
+before relying on it, even if the message says `Video saved`.
 
 Closing the GUI waits for FFmpeg to finish. A failed recording can also leave
 a partial file. With FFmpeg 7.1 or later, an MP4 that FFmpeg could not
