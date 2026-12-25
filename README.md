@@ -324,9 +324,9 @@ pxlspool-cli --help
     It cannot be combined with `--preset` or with `--codec lossless` (exit code 2).
     When the saved codec is lossless, give `--codec h264` or `--codec hevc` as well;
     otherwise `start` returns `ok:false` and nothing is recorded.
-    An encoder can still refuse a value inside the range. On Linux, `start` then
-    fails. On Windows, the failure appears in `status` or `stop` after `start`
-    has succeeded.
+    An encoder can still refuse a value inside the range. `start` then fails. On
+    Windows, `start` can reply before the encoder has started (see **Choosing the
+    output file** below). The failure then appears in `status` or `stop`.
   - **Audio bitrate** for H.264 and HEVC only. Use `--audio on:96`, `on:128`,
     `on:160` or `on:192` to record system audio at the chosen AAC target in kbps.
     The measured bitrate can differ. `--audio on` keeps 192 kbps. The bitrate form
