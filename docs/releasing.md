@@ -9,19 +9,20 @@ packages yourself, see [Redistributing binaries](#redistributing-binaries).
 ## Publishing a release
 
 [Build and release Windows and Linux](../.github/workflows/release.yml) runs on every
-push to `main`. You can also run it manually on `main`. Both paths build
+push to `main`, except when only Markdown files or `.vscode/` change.
+You can also run it manually on `main`. Both paths build
 and test the app and [Windows FFmpeg sidecar](../tools/ffmpeg/README.md), verify
 both installers and the extracted Linux archive, and save a `release-prep`
 artifact without publishing.
 
 **Pushing a new stable tag such as `v0.4.0` publishes a GitHub Release
-automatically after all checks pass.** Restrict who can create `v*` tags
-and block tag updates and deletions in the repository rulesets. Only
-the publish job requests `contents: write`.
+automatically after all checks pass.** If one fails, nothing is published.
+Restrict who can create `v*` tags and block tag updates and deletions in the
+repository rulesets. Only the publish job requests `contents: write`.
 
 1. Match the version in `package.json`, `src-tauri/tauri.conf.json`,
    `src-tauri/Cargo.toml` and the pxlspool entry in `src-tauri/Cargo.lock`.
-2. Push to `main` and check both installers and the Linux archive for that commit.
+2. Push to `main`.
 3. When ready to publish, tag that commit and push just the new tag.
    For example, use `git tag -a v0.4.0 <commit> -m "pxlspool 0.4.0"`
    followed by `git push origin refs/tags/v0.4.0`.
@@ -34,7 +35,8 @@ The tag must be `vMAJOR.MINOR.PATCH` and point to a commit on `main`'s
 history. The workflow stops if a draft or release already exists for the tag.
 If a failed upload left an incomplete draft, review and discard that draft
 before retrying the failed job. Use a new version for corrections to an already
-published release.
+published release, and also when a tag run failed because of the code, since the
+tag cannot be moved.
 
 The tag run rebuilds and verifies the packages, generates release notes and
 uploads seven files. Releases after `v0.1.1` use hyphens in the download names.
