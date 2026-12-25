@@ -563,8 +563,9 @@ $r.saved_path
   cannot return the result, so keep the `output` path from `start`. Each request
   resets the idle timer. After exit, list windows again for fresh handles.
   `stop`, `status`, and `quit` require a running app.
-- On **Linux**, use the same `DISPLAY` as the running app. A different
-  supplied value prevents listing targets, starting a recording or bringing
+- On **Linux**, use the same `DISPLAY` as the running app. A local display
+  such as `:0` can also be written `:0.0` for its default screen. Supplying a
+  different display prevents listing targets, starting a recording or bringing
   the GUI to the front. You can still use `status`, `stop`, and `quit`.
 - On **Windows**, when the GUI is open and a recording starts from the CLI,
   if "Minimize when recording starts" is ON, the window is minimized without activating another

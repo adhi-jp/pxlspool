@@ -114,12 +114,28 @@ pub(super) fn request_for_display(
 ) -> Result<Request, String> {
     if let Some(display) = envelope.display {
         if !display_independent(&envelope.request)
-            && Some(OsStr::new(&display)) != current_display
+            && !current_display.is_some_and(|current| same_display(&display, current))
         {
             return Err("pxlspool is running on a different X11 display".to_string());
         }
     }
     Ok(envelope.request)
+}
+
+fn same_display(display: &str, current: &OsStr) -> bool {
+    if OsStr::new(display) == current {
+        return true;
+    }
+    let Some(number) = local_default_screen_number(display) else { return false };
+    current.to_str().and_then(local_default_screen_number) == Some(number)
+}
+
+fn local_default_screen_number(display: &str) -> Option<&str> {
+    let number = display.strip_prefix(':')?;
+    let number = number.strip_suffix(".0").unwrap_or(number);
+    // x11rb parses the number as u16. Keep its spelling when comparing displays.
+    (number.bytes().all(|byte| byte.is_ascii_digit()) && number.parse::<u16>().is_ok())
+        .then_some(number)
 }
 
 pub(super) async fn request_show(endpoint: &Endpoint) -> Handoff {
@@ -322,6 +338,57 @@ mod tests {
             );
         }
         assert_eq!(parse_request(br#"{"cmd":"status"}"#), Ok(Request::Status));
+    }
+
+    #[test]
+    fn only_local_default_screen_spellings_are_display_aliases() {
+        for (display, current, matches_display) in [
+            (":31", ":31.0", true),
+            (":31.0", ":31", true),
+            (":031", ":031.0", true),
+            (":65535", ":65535.0", true),
+            (":031", ":31.0", false),
+            (":31.0", ":031", false),
+            (":31", ":32.0", false),
+            (":31", ":31.1", false),
+            (":31", ":31.00", false),
+            (":31", "localhost:31.0", false),
+            ("host:31", "host:31.0", false),
+            ("unix/:31", ":31.0", false),
+            (":+31", ":+31.0", false),
+            (":", ":.0", false),
+            (":x", ":x.0", false),
+            (":65536", ":65536.0", false),
+            ("host:31", "host:31", true),
+            (":31.1", ":31.1", true),
+            (":31.00", ":31.00", true),
+            (":+31", ":+31", true),
+            (":x", ":x", true),
+            (":65536", ":65536", true),
+        ] {
+            let envelope = RequestWithDisplay {
+                request: Request::ListMonitors,
+                display: Some(display.to_string()),
+            };
+            assert_eq!(
+                request_for_display(envelope, Some(OsStr::new(current))).is_ok(),
+                matches_display,
+                "{display:?} with {current:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn old_requests_work_with_missing_or_non_utf8_display() {
+        use std::os::unix::ffi::OsStrExt;
+
+        for current in [None, Some(OsStr::from_bytes(b":31.\xff"))] {
+            let old = serde_json::from_str(r#"{"cmd":"list_monitors"}"#).unwrap();
+            assert_eq!(request_for_display(old, current), Ok(Request::ListMonitors));
+            let explicit =
+                serde_json::from_str(r#"{"cmd":"list_monitors","display":":31"}"#).unwrap();
+            assert!(request_for_display(explicit, current).is_err());
+        }
     }
 
     #[test]
