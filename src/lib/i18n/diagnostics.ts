@@ -94,6 +94,7 @@ const detailLabels = new Map([
   ["Could not get the primary monitor", "メインモニターを取得できませんでした"],
   ["Could not get the position of the selected monitor", "選択したモニターの位置を取得できませんでした"],
   ["Could not get the main window handle", "メインウィンドウのハンドルを取得できませんでした"],
+  ["Could not get recording status", "録画状態を取得できませんでした"],
   ["Could not open the region selection", "範囲選択を開けませんでした"],
   ["Could not create the save folder", "保存先フォルダーを作成できませんでした"],
   ["Could not start the new version", "新しいバージョンを起動できませんでした"],
@@ -245,6 +246,10 @@ function parseRecordingFailure(message: string): RecordingFailure | null {
     recovery: { label, path: path.slice(0, audio.index) },
     audio: { label: audio[1], path: audio[2] },
   };
+}
+
+export function hasRecordingRecovery(message: string): boolean {
+  return parseRecordingFailure(message)?.recovery !== undefined;
 }
 
 // The path of a video that was saved although its recording reported an error.

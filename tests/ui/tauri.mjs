@@ -42,6 +42,12 @@ export function startMockRecording(expected) {
   return { ...mock.status };
 }
 
+export function failMockStart(error) {
+  const { session_serial, failure_serial } = mock.status;
+  mock.status = { ...idle, session_serial, failure_serial: failure_serial + 1, error };
+  return { ...mock.status };
+}
+
 export function completeMockRecording(result) {
   mock.status = {
     ...idle,

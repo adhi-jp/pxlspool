@@ -1235,7 +1235,13 @@ impl RecordingLifecycle {
         start: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Result<StatusSnapshot, String> {
         if expected.is_none_or(|expected| expected == self.revision()) {
-            start(self)?;
+            let failure_serial = self.failure_serial;
+            if let Err(error) = start(self) {
+                // Retained failures travel with their identity and recovery details.
+                if self.failure_serial == failure_serial {
+                    return Err(error);
+                }
+            }
         }
         Ok(self.snapshot())
     }
@@ -3481,6 +3487,39 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert!(snapshot.status.recording);
+    }
+
+    #[test]
+    fn gui_start_returns_recorded_failures_with_their_snapshot() {
+        let mut lifecycle = RecordingLifecycle::default();
+        let error = "Same start failure";
+        for serial in [1, 2] {
+            let snapshot = lifecycle
+                .start_if_current(None, |lifecycle| {
+                    lifecycle.record_start_error(error.into());
+                    Err(error.into())
+                })
+                .unwrap();
+            assert_eq!(snapshot.revision.failure_serial, serial);
+            assert_eq!(snapshot.status.error.as_deref(), Some(error));
+        }
+
+        let targets = lifecycle.mark_started(&AppSettings::default());
+        let error = "Could not finalize";
+        let snapshot = lifecycle
+            .start_if_current(None, |lifecycle| {
+                lifecycle.retain_completion(&Err(error.into()), StopCause::Manual);
+                Err(error.into())
+            })
+            .unwrap();
+        assert_eq!(snapshot.revision.failure_serial, 3);
+        assert_eq!(snapshot.status.settings, Some(targets));
+        assert_eq!(snapshot.status.error.as_deref(), Some(error));
+        assert!(!snapshot.status.recording);
+
+        let refusal = lifecycle.start_if_current(None, |_| Err("App is closing".into()));
+        assert!(matches!(refusal, Err(error) if error == "App is closing"));
+        assert_eq!(lifecycle.failure_serial, 3);
     }
 
     #[test]

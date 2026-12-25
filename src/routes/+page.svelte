@@ -4,7 +4,7 @@
   import Icon from "$lib/Icon.svelte";
   import TitleBar from "$lib/TitleBar.svelte";
   import { catalogs, resolveLocale, type LanguagePreference, type Locale } from "$lib/i18n";
-  import { localizeDiagnostic, savedVideoPath } from "$lib/i18n/diagnostics";
+  import { hasRecordingRecovery, localizeDiagnostic, savedVideoPath } from "$lib/i18n/diagnostics";
   import { blockReloadMenu, isReloadKey } from "$lib/reload";
 
   type MonitorInfo = {
@@ -166,9 +166,11 @@
   let savedPath = $state("");
   let savedByHotkey = $state(false);
   let savedByTimeLimit = $state(false);
-  let errorMessage = $state<
-    string | { selectTarget: CaptureMode } | { recordingError: string; revealError: string }
-  >("");
+  let errorMessage = $state<string | { selectTarget: CaptureMode }>("");
+  let completionError = $state("");
+  let revealError = $state("");
+  let recordingStatusError = $state("");
+  let failureAnnouncement = $state(0);
   let warningMessage = $state("");
   let update = $state.raw<UpdateStatus | null>(null);
   let updateMessage = $derived(update ? messages.updateStatus[update.state](update.version) : "");
@@ -183,16 +185,12 @@
   let displayedError = $derived(
     typeof errorMessage === "string"
       ? localizeDiagnostic(errorMessage, locale)
-      : "selectTarget" in errorMessage
-        ? messages.selectTarget[errorMessage.selectTarget]
-        : `${localizeDiagnostic(errorMessage.recordingError, locale)} / ${localizeDiagnostic(errorMessage.revealError, locale)}`,
+      : messages.selectTarget[errorMessage.selectTarget],
   );
-  let recordingError = $derived(
-    typeof errorMessage === "string"
-      ? errorMessage
-      : "recordingError" in errorMessage ? errorMessage.recordingError : "",
-  );
-  let errorVideoPath = $derived(savedVideoPath(recordingError));
+  let displayedCompletionError = $derived(localizeDiagnostic(completionError, locale));
+  let displayedRevealError = $derived(localizeDiagnostic(revealError, locale));
+  let displayedRecordingStatusError = $derived(localizeDiagnostic(recordingStatusError, locale));
+  let errorVideoPath = $derived(savedVideoPath(completionError));
   let displayedWarning = $derived(localizeDiagnostic(warningMessage, locale));
   let displayedHotkeyError = $derived(
     hotkeyError === (typeof settingsError === "string" ? settingsError : settingsError.saveError)
@@ -294,7 +292,7 @@
     [
       countdown ? messages.countingDown(countdown)
         : recording ? messages.recording
-        : savedPath ? `${savedPrefix} ${savedPath}` : "",
+        : savedPath && !completionError ? `${savedPrefix} ${savedPath}` : "",
       displayedWarning,
     ]
       .filter(Boolean)
@@ -348,7 +346,6 @@
   // already belong to a newer action, such as a failed region selection.
   let lastStatusError: string | null = null;
   let lastFailureSerial = 0;
-  let commandError: string | null = null;
 
   onMount(() => {
     startStatusPolling();
@@ -441,7 +438,7 @@
       const status = await invoke<RecordingStatus>("recording_status");
       if (operation === recordingOperation) applyRecordingStatus(status);
     } catch (error) {
-      if (operation === recordingOperation) errorMessage = formatError(error);
+      if (operation === recordingOperation) reportRecordingStatusError(error);
     } finally {
       busy = false;
       initialized = true;
@@ -536,22 +533,18 @@
     busy = true;
     errorMessage = "";
     updateError = "";
+    completionError = "";
+    revealError = "";
     savedPath = "";
     savedByHotkey = false;
     savedByTimeLimit = false;
 
     try {
       const status = await invoke<RecordingStatus>("start_recording", { target, expected });
-      applyRecordingStatus(status);
+      if (applyRecordingStatus(status)) returnFocus = null;
     } catch (error) {
-      commandError = formatError(error);
-      errorMessage = commandError;
-      if (page === "settings") {
-        // If the user moved to the settings page, showMainPage decides the focus.
-        returnFocus = null;
-        const focusInside = settingsPage?.contains(document.activeElement) ?? false;
-        void showMainPage(focusInside);
-      }
+      errorMessage = formatError(error);
+      if (showRecordingResult()) returnFocus = null;
     } finally {
       busy = false;
     }
@@ -560,21 +553,17 @@
 
   async function stopRecording() {
     recordingOperation++;
-    const returnFocus = focusedOrNull(recordButton);
+    let returnFocus = focusedOrNull(recordButton);
     busy = true;
     errorMessage = "";
     stopElapsedTimer();
 
     try {
       const status = await invoke<RecordingStatus>("stop_recording", { sessionSerial });
-      applyRecordingStatus(status);
+      if (applyRecordingStatus(status)) returnFocus = null;
     } catch (error) {
-      commandError = formatError(error);
-      errorMessage = commandError;
-      if (page === "settings") {
-        const focusInside = settingsPage?.contains(document.activeElement) ?? false;
-        void showMainPage(focusInside);
-      }
+      errorMessage = formatError(error);
+      if (showRecordingResult()) returnFocus = null;
     } finally {
       busy = false;
     }
@@ -807,15 +796,12 @@
 
   async function revealFile(path: string, button: HTMLButtonElement) {
     const returnFocus = focusedOrNull(button);
-    // An error that names a saved video stays visible.
-    const keptError = errorVideoPath === null ? "" : recordingError;
     busy = true;
-    errorMessage = keptError;
+    revealError = "";
     try {
       await invoke("reveal_in_folder", { path });
     } catch (error) {
-      const revealError = formatError(error);
-      errorMessage = keptError ? { recordingError: keptError, revealError } : revealError;
+      revealError = formatError(error);
     } finally {
       busy = false;
     }
@@ -899,11 +885,15 @@
       applyRecordingStatus(status);
     } catch (error) {
       if (operation === recordingOperation && !busy) {
-        errorMessage = formatError(error);
+        reportRecordingStatusError(error);
       }
     } finally {
       polling = false;
     }
+  }
+
+  function reportRecordingStatusError(error: unknown) {
+    recordingStatusError = `Could not get recording status: ${formatError(error)}`;
   }
 
   function setUpdatesEnabled(enabled: boolean) {
@@ -939,49 +929,49 @@
   }
 
   function applyRecordingStatus(status: RecordingStatus) {
+    recordingStatusError = "";
     const changedSession = status.session_serial !== sessionSerial;
     sessionSerial = status.session_serial;
     sessionSettings = status.recording ? status.settings : null;
-    const repeated = status.error === lastStatusError && status.failure_serial === lastFailureSerial;
-    const newError = !repeated && status.error !== commandError
-      ? status.error
-      : null;
+    const newFailure = status.error !== null &&
+      (status.error !== lastStatusError || status.failure_serial !== lastFailureSerial);
     lastStatusError = status.error;
     lastFailureSerial = status.failure_serial;
-    commandError = null;
+    const ended = recording && !status.recording;
+    const newSave = !status.recording && status.saved_path !== null && status.session_serial !== lastSavedSessionSerial;
+    const nextSavedPath = status.recording ? "" : status.saved_path ?? "";
+    const nextCompletionError = !status.recording && status.error !== null &&
+      (status.settings !== null || hasRecordingRecovery(status.error)) ? status.error : "";
+    if (changedSession || newFailure || newSave || nextSavedPath !== savedPath || nextCompletionError !== completionError) {
+      revealError = "";
+    }
+    savedPath = nextSavedPath;
+    completionError = nextCompletionError;
+    savedByHotkey = !status.recording && status.saved_by_hotkey;
+    savedByTimeLimit = !status.recording && status.stopped_by_time_limit;
+
+    if (countdown && (status.recording || newSave || newFailure)) cancelCountdown();
     if (status.recording) {
-      if (countdown) cancelCountdown();
       syncElapsedTimer(status.elapsed_ms);
       if (!recording || changedSession) {
         errorMessage = "";
         updateError = "";
       }
-      recording = true;
       fromCli = status.from_cli;
-      savedPath = "";
-      savedByHotkey = false;
-      savedByTimeLimit = false;
-    } else {
-      const ended = recording;
-      if (ended) stopElapsedTimer();
-      recording = false;
-      const newSave = status.saved_path !== null && status.session_serial !== lastSavedSessionSerial;
-      if (countdown && (newSave || newError)) cancelCountdown();
-      if (newSave) {
-        lastSavedSessionSerial = status.session_serial;
-        errorMessage = "";
-      }
-      savedPath = status.saved_path ?? "";
-      savedByHotkey = status.saved_by_hotkey;
-      savedByTimeLimit = status.stopped_by_time_limit;
-      // Show the result even if a whole recording happened between polls.
-      if ((ended || newSave || newError) && page === "settings") {
-        const focusInside = settingsPage?.contains(document.activeElement) ?? false;
-        void showMainPage(focusInside);
-      }
     }
-    if (newError) errorMessage = newError;
+    if (ended) stopElapsedTimer();
+    recording = status.recording;
+    if (newSave) {
+      lastSavedSessionSerial = status.session_serial;
+      errorMessage = "";
+    }
+    if (newFailure) {
+      failureAnnouncement++;
+      errorMessage = nextCompletionError ? "" : status.error ?? "";
+    }
     warningMessage = status.warning ?? "";
+    // Show the result even if a whole recording happened between polls.
+    return (ended || newSave || newFailure) && showRecordingResult();
   }
 
   function formatElapsed(seconds: number) {
@@ -1011,6 +1001,12 @@
       await tick();
       settingsButton?.focus();
     }
+  }
+
+  function showRecordingResult() {
+    if (page !== "settings") return false;
+    void showMainPage(settingsPage?.contains(document.activeElement) ?? false);
+    return true;
   }
 
   function toggleSettingsPage() {
@@ -1391,9 +1387,18 @@
           {/if}
         </fieldset>
 
-        {#if savedPath || displayedWarning || displayedError || displayedUpdateError}
+        {#if savedPath || displayedCompletionError || displayedWarning || displayedError || displayedRevealError || displayedRecordingStatusError || displayedUpdateError}
           <div class="status">
-            {#if savedPath}
+            {#if displayedCompletionError}
+              <div class="error error-row">
+                {#key failureAnnouncement}
+                  <p role="alert">{displayedCompletionError}</p>
+                {/key}
+                {#if errorVideoPath !== null}
+                  {@render openFolder(errorVideoPath)}
+                {/if}
+              </div>
+            {:else if savedPath}
               <div class="saved-row">
                 <p class="saved" title={savedPath}>
                   {savedPrefix}
@@ -1408,12 +1413,17 @@
             {/if}
 
             {#if displayedError}
-              <div class="error error-row">
-                <p role="alert">{displayedError}</p>
-                {#if errorVideoPath !== null}
-                  {@render openFolder(errorVideoPath)}
-                {/if}
-              </div>
+              {#key failureAnnouncement}
+                <p class="error" role="alert">{displayedError}</p>
+              {/key}
+            {/if}
+
+            {#if displayedRevealError}
+              <p class="error" role="alert">{displayedRevealError}</p>
+            {/if}
+
+            {#if displayedRecordingStatusError}
+              <p class="error" role="alert">{displayedRecordingStatusError}</p>
             {/if}
 
             {#if displayedUpdateError}
@@ -1760,13 +1770,16 @@
           : messages.startRecording}
       </button>
     </div>
-  {:else if displayedHotkeyError || displayedSettingsError}
+  {:else if displayedHotkeyError || displayedSettingsError || displayedRecordingStatusError}
     <div class="settings-errors">
       {#if displayedHotkeyError}
         <p class="error" role="alert">{displayedHotkeyError}</p>
       {/if}
       {#if displayedSettingsError}
         <p class="error" role="alert">{displayedSettingsError}</p>
+      {/if}
+      {#if displayedRecordingStatusError}
+        <p class="error" role="alert">{displayedRecordingStatusError}</p>
       {/if}
     </div>
   {/if}

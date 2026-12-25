@@ -1,7 +1,7 @@
 import { mount, unmount, tick } from "svelte";
 import Page from "../../src/routes/+page.svelte";
 import RegionPage from "../../src/routes/region/+page.svelte";
-import { completeMockRecording, hotkeyStatus, idle, mock, reset, savedFile, startMockRecording } from "./tauri.mjs";
+import { completeMockRecording, failMockStart, hotkeyStatus, idle, mock, reset, savedFile, startMockRecording } from "./tauri.mjs";
 import { checkDiagnostics, checkSavedVideoPaths } from "./diagnostics.mjs";
 
 // Control the page's real interval callbacks without waiting for wall-clock polls.
@@ -15,6 +15,7 @@ window.clearInterval = (id) => timers.delete(id);
 const settle = async () => { await tick(); await new Promise((r) => setTimeout(r, 0)); await tick(); };
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
 const find = (selector) => document.querySelector(selector);
+const alerts = () => [...document.querySelectorAll('[role="alert"]')].map((alert) => alert.textContent);
 const gear = (language = "en") => find(language === "ja" ? 'button[aria-label="設定"]' : 'button[aria-label="Settings"]');
 const click = async (element) => { assert(element, "Missing control"); element.focus(); element.click(); await settle(); };
 const deferred = () => {
@@ -63,27 +64,28 @@ async function test(name, run, {
   }
 }
 
-for (const focusInside of [true, false]) {
-  await test(`delayed start failure visible; focus ${focusInside ? "inside settings" : "on caption"}`, async () => {
-    const start = deferred();
-    mock.handlers.set("start_recording", () => start.promise);
-    await click(find(".record-button"));
-    assert(!gear().disabled, "Navigation disabled during start");
-    await click(gear());
-    assert(find("fieldset.settings").disabled, "Settings enabled during start");
-    const caption = find('button[aria-label="Minimize"]');
-    if (!focusInside) caption.focus();
-    mock.status = { ...idle, error: "Start failed" };
-    start.reject("Start failed");
-    await settle();
-    await poll(); // The backend repeats the same failure after the direct rejection.
-    assert(find(".main-view"), "Start failure stayed hidden on settings after matching status");
-    assert(find('[role="alert"]')?.textContent === "Start failed", "Start failure missing");
-    assert(document.activeElement === (focusInside ? gear() : caption), "Incorrect focus after start failure");
-    await click(gear());
-    await poll();
-    assert(find(".settings-page"), "Repeated failure forced main page again");
-  });
+for (const result of ["failure snapshot", "invoke rejection"]) {
+  for (const focusInside of [true, false]) {
+    await test(`start ${result} shows immediately with focus ${focusInside ? "inside settings" : "on caption"}`, async () => {
+      const start = deferred();
+      mock.handlers.set("start_recording", () => start.promise);
+      await click(find(".record-button"));
+      assert(!gear().disabled, "Navigation disabled during start");
+      await click(gear());
+      assert(find("fieldset.settings").disabled, "Settings enabled during start");
+      const caption = find('button[aria-label="Minimize"]');
+      if (!focusInside) caption.focus();
+      if (result === "failure snapshot") start.resolve(failMockStart("Start failed"));
+      else start.reject("Start failed");
+      await settle();
+      assert(find(".main-view"), "Start failure stayed hidden on settings");
+      assert(same(alerts(), ["Start failed"]), "Start failure missing or duplicated");
+      assert(document.activeElement === (focusInside ? gear() : caption), "Incorrect focus after start failure");
+      await click(gear());
+      await poll();
+      assert(find(".settings-page"), "Repeated failure forced main page again");
+    });
+  }
 }
 
 await test("pre-start status response cannot undo successful start", async () => {
@@ -95,6 +97,20 @@ await test("pre-start status response cannot undo successful start", async () =>
   status.resolve({ ...idle });
   await settle();
   assert(find(".record-button").textContent.includes("Stop recording"), "Stale poll undid start");
+});
+
+await test("a backend failure matching an invoke rejection still returns from settings", async () => {
+  mock.handlers.set("start_recording", () => Promise.reject("Start failed"));
+  await click(find(".record-button"));
+  assert(same(alerts(), ["Start failed"]), "Rejection missing");
+  await click(gear());
+  failMockStart("Start failed");
+  await poll();
+  assert(find(".main-view") && same(alerts(), ["Start failed"]), "A distinct failure was suppressed");
+  assert(document.activeElement === gear(), "Failure did not restore navigation focus");
+  await click(gear());
+  await poll();
+  assert(find(".settings-page"), "The same failure closed settings twice");
 });
 
 // Focus fixup for a control that became disabled runs when a frame is rendered.
@@ -191,6 +207,19 @@ await test("a successful stop returns from settings to show the result just once
   assert(find(".settings-page"), "A retained save closed settings again");
 });
 
+await test("a stop result leaves focus alone after focus leaves settings", async () => {
+  await click(find(".record-button"));
+  const stop = deferred();
+  mock.handlers.set("stop_recording", () => stop.promise);
+  await click(find(".record-button"));
+  await click(gear());
+  document.activeElement.blur();
+  assert(document.activeElement === document.body, "Settings still has focus");
+  stop.resolve(completeMockRecording({ saved_path: savedFile }));
+  await settle();
+  assert(find(".saved") && document.activeElement === document.body, "Stop moved focus to Record from settings");
+});
+
 await test("a failed stop returns from settings to show the recording error", async () => {
   await click(find(".record-button"));
   const stop = deferred();
@@ -270,6 +299,9 @@ for (const [platform, path, note] of [
     assert(alert() === error && revealButton(), "Stop result did not report the recording error");
     await poll();
     assert(alert() === error && revealButton(), "Error or folder action missing");
+    mock.handlers.set("list_monitors", () => Promise.reject("Refresh failed"));
+    await click(find('button[aria-label="Refresh monitor list"]'));
+    assert(same(alerts(), [error, "Refresh failed"]) && revealButton(), "Failed refresh removed the recovery result");
     const reveal = deferred();
     mock.handlers.set("reveal_in_folder", () => reveal.promise);
     await click(revealButton());
@@ -278,11 +310,13 @@ for (const [platform, path, note] of [
     await frame();
     reveal.reject("Could not open the save folder: denied");
     await settle();
-    assert(alert() === `${error} / Could not open the save folder: denied`, `Reveal failure replaced the error: ${alert()}`);
+    assert(same(alerts(), [error, "Refresh failed", "Could not open the save folder: denied"]),
+      `Reveal failure replaced the error: ${alerts()}`);
     assert(document.activeElement === revealButton(), "Reveal lost keyboard focus");
     mock.handlers.set("reveal_in_folder", () => {});
     await click(revealButton());
-    assert(argsOf("reveal_in_folder")[1].path === path && alert() === error, "Retry lost the path or the error");
+    assert(argsOf("reveal_in_folder")[1].path === path && same(alerts(), [error, "Refresh failed"]),
+      "Retry lost the result or retained its reveal error");
   });
 }
 
@@ -292,6 +326,72 @@ await test("an error without a saved video offers no folder action", async () =>
   await poll();
   assert(find('[role="alert"]')?.textContent === error && !revealButton(), "Folder action offered for temporary files");
 });
+
+for (const [recovery, error] of [
+  ["saved video", `Recording failed: Recording ended during startup / Video saved: ${savedFile}`],
+  ["temporary files", "Recording failed: Encoder stopped / Temporary files kept: C:\\Videos\\out.mkv.video.tmp.mkv"],
+  ["reserved output", `Recording failed: Encoder stopped / Output reserved. Check the file and retry with another name: ${savedFile}`],
+]) {
+  await test(`a startup failure with ${recovery} survives refresh until a new attempt fails`, async () => {
+    mock.handlers.set("start_recording", () => failMockStart(error));
+    await click(find(".record-button"));
+    assert(same(alerts(), [error]), "Startup recovery result missing");
+    assert(Boolean(revealButton()) === (recovery === "saved video"), "Wrong recovery action");
+
+    mock.handlers.set("list_monitors", () => Promise.reject("Refresh failed"));
+    await click(find('button[aria-label="Refresh monitor list"]'));
+    assert(same(alerts(), [error, "Refresh failed"]), "Refresh hid the startup recovery result");
+    await poll();
+    assert(same(alerts(), [error, "Refresh failed"]), "A repeated snapshot changed the alerts");
+
+    mock.handlers.set("start_recording", () => failMockStart("Target unavailable"));
+    await click(find(".record-button"));
+    assert(same(alerts(), ["Target unavailable"]) && !revealButton(), "Old recovery survived a new failed start");
+  });
+}
+
+for (const [previous, result] of [
+  ["saved recording", { saved_path: savedFile }],
+  ["failed recording with a saved video", { error: `Recording failed: Device removed / Video saved: ${savedFile}` }],
+]) {
+  await test(`an unchanged status restores the ${previous} after a rejected Start`, async () => {
+    startMockRecording();
+    completeMockRecording(result);
+    const status = mock.status;
+    await poll();
+    assert(revealButton(), "Previous recording result missing");
+
+    const start = deferred();
+    const rejection = "Start request lost";
+    mock.handlers.set("start_recording", () => start.promise);
+    await click(find(".record-button"));
+    assert(!revealButton() && !alerts().length, "Previous result stayed visible during Start");
+    start.reject(rejection);
+    await settle();
+    assert(mock.status === status && same(alerts(), [rejection]) && !revealButton(), "Rejection changed the backend result");
+
+    await click(gear());
+    const settingsFocus = document.activeElement;
+    await poll();
+    assert(find(".settings-page") && document.activeElement === settingsFocus, "An unchanged result interrupted settings");
+    await click(gear());
+    const expected = result.error ? [result.error, rejection] : [rejection];
+    assert(revealButton() && same(alerts(), expected), "The recording result or Start rejection was lost");
+
+    const caption = find('button[aria-label="Minimize"]');
+    caption.focus();
+    const originalAlerts = [...document.querySelectorAll('[role="alert"]')];
+    await poll();
+    const currentAlerts = [...document.querySelectorAll('[role="alert"]')];
+    assert(document.activeElement === caption && same(alerts(), expected) &&
+      currentAlerts.every((alert, index) => alert === originalAlerts[index]), "A repeated poll reannounced the result or moved focus");
+
+    const hotkeyError = "Select a recording target before using the hotkey";
+    failMockStart(hotkeyError);
+    await poll();
+    assert(!revealButton() && same(alerts(), [hotkeyError]), "A new hotkey failure did not replace the old result and rejection");
+  });
+}
 
 await test("record button leaves focus alone when the user moved it during start", async () => {
   const start = deferred();
@@ -395,8 +495,28 @@ for (const [result, status, visible] of [
 await test("an expired countdown starts when the last result was already shown", async () => {
   mock.status = { ...idle, saved_path: savedFile };
   await poll();
+  assert(announced().includes(savedFile), "The previous saved result was missing");
+  const start = deferred();
+  mock.handlers.set("start_recording", () => start.promise);
   await expireCountdown();
   assert(argsOf("start_recording").length === 1, "The requested recording did not start");
+  assert(!announced().includes(savedFile) && !find(".saved"), "The committed start brought back an old save");
+  start.resolve(startMockRecording());
+  await settle();
+}, withCountdown);
+
+await test("a new failure with the same text cancels the countdown and creates a fresh alert", async () => {
+  failMockStart("Capture failed");
+  await poll();
+  const previous = find('[role="alert"]');
+  failMockStart("Capture failed");
+  await expireCountdown();
+  const current = find('[role="alert"]');
+  assert(!argsOf("start_recording").length && !countdownTimer(), "A new failure did not cancel the countdown");
+  assert(current?.textContent === "Capture failed" && current !== previous, "No new alert for the repeated text");
+  assert(document.activeElement === find(".record-button"), "The failure moved focus away from Record");
+  await poll();
+  assert(find('[role="alert"]') === current, "An unchanged snapshot announced the failure again");
 }, withCountdown);
 
 await test("a new recording saved to the same path cancels a countdown", async () => {
@@ -435,10 +555,16 @@ for (const change of ["save", "failure"]) {
 }
 
 await test("a failed status check at countdown expiry reports that recording did not start", async () => {
+  mock.handlers.set("recording_status", () => Promise.reject("Polling failed"));
+  await poll();
   mock.handlers.set("recording_status", () => Promise.reject("IPC failed"));
   await expireCountdown();
   assert(!argsOf("start_recording").length, "Recording started without a status");
-  assert(find('[role="alert"]')?.textContent === "Could not start recording: IPC failed", "The lost start was not reported");
+  assert(same(alerts(), ["Could not start recording: IPC failed", "Could not get recording status: Polling failed"]),
+    "The lost start or earlier polling failure was not reported");
+  mock.handlers.delete("recording_status");
+  await poll();
+  assert(same(alerts(), ["Could not start recording: IPC failed"]), "A recovered status kept the polling failure or hid the lost start");
   assert(find(".record-button").textContent.includes("Start in 3s"), "The start cannot be retried");
 }, withCountdown);
 
@@ -713,14 +839,36 @@ await test("an unavailable system locale falls back to English", () => {
   assert(getComputedStyle(find(".app")).visibility === "visible", "Page stayed hidden");
 }, { setup: () => mock.handlers.set("system_locale", () => Promise.reject("Unavailable")) });
 
-await test("a settings load failure leaves the page visible in the system language", () => {
+await test("a settings load failure and a status failure remain visible in the system language", async () => {
   assert(document.documentElement.lang === "ja" && find('[aria-label="設定"]'), "System language ignored");
   assert(getComputedStyle(find(".app")).visibility === "visible", "Page stayed hidden");
-  assert(find('[role="alert"]')?.textContent.includes("read failed"), "Load failure hidden");
+  assert(same(alerts(), ["read failed", "録画状態を取得できませんでした: connection lost"]), "An initialization failure is hidden");
+  mock.handlers.delete("recording_status");
+  await poll();
+  assert(same(alerts(), ["read failed"]), "A successful poll did not clear only the status error");
 }, { setup: () => {
   mock.handlers.set("system_locale", () => "ja");
   mock.handlers.set("get_settings", () => Promise.reject("read failed"));
+  mock.handlers.set("recording_status", () => Promise.reject("connection lost"));
 } });
+
+await test("only a status snapshot clears a polling error during recording controls", async () => {
+  const statusError = "Could not get recording status: Connection lost";
+  mock.handlers.set("recording_status", () => Promise.reject("Connection lost"));
+  await poll();
+  await click(gear());
+  assert(find(".settings-page") && same(alerts(), [statusError]), "Status error missing in settings");
+  await click(gear());
+  await click(find('button[aria-label="Refresh monitor list"]'));
+  assert(same(alerts(), [statusError]), "Refresh cleared the polling error");
+  mock.handlers.set("start_recording", () => Promise.reject("Start request lost"));
+  await click(find(".record-button"));
+  assert(same(alerts(), ["Start request lost", statusError]), "A rejected operation cleared the polling error");
+  mock.handlers.delete("start_recording");
+  await click(find(".record-button"));
+  assert(find(".record-button").textContent.includes("Stop recording") && !alerts().length,
+    "The accepted Start snapshot did not clear the polling error");
+});
 
 async function changeSelect(selector, value) {
   const control = find(selector);
@@ -896,10 +1044,31 @@ await test("region selection failure shows the error and returns focus", async (
   assert(document.activeElement === regionButton(), "Focus did not return after failure");
 });
 
+await test("a completion without a recovery path survives a later region error", async () => {
+  const error = "Recording failed: Device removed";
+  const settings = {
+    codec: "h264", fps: 60, video_bitrate_kbps: 15000, audio_bitrate_kbps: null,
+    with_audio: false, with_cursor: true, with_input_log: false,
+  };
+  await click(find(".record-button"));
+  completeMockRecording({ error, settings });
+  await poll();
+  await click(modeRadio("region"));
+  mock.handlers.set("select_region", () => Promise.reject("Selection failed"));
+  await click(regionButton());
+  assert(same(alerts(), [error, "Selection failed"]) && !revealButton(), "The region error hid the completion");
+  mock.handlers.set("recording_status", () => Promise.reject("Connection lost"));
+  await poll();
+  assert(same(alerts(), [error, "Selection failed", "Could not get recording status: Connection lost"]),
+    "A polling failure hid the completion or the region error");
+  mock.handlers.delete("recording_status");
+  await poll();
+  assert(same(alerts(), [error, "Selection failed"]), "A recovered snapshot cleared the wrong alert");
+});
+
 await test("a retained recording failure cannot replace a later selection error or close settings", async () => {
   const startError = "Start failed";
-  mock.status = { ...idle, error: startError };
-  mock.handlers.set("start_recording", () => Promise.reject(startError));
+  mock.handlers.set("start_recording", () => failMockStart(startError));
   await click(find(".record-button"));
   await click(modeRadio("region"));
   mock.handlers.set("select_region", () => Promise.reject("Selection failed"));
@@ -910,16 +1079,16 @@ await test("a retained recording failure cannot replace a later selection error 
   await poll();
   assert(find(".settings-page"), "Old recording error closed settings");
 
-  mock.status = { ...idle, error: startError, failure_serial: 1 };
+  failMockStart(startError);
   await poll();
   assert(find('[role="alert"]')?.textContent === startError, "A new failure with the same text was ignored");
-  mock.status = { ...idle, error: "New failure" };
+  failMockStart("New failure");
   await poll();
   assert(find('[role="alert"]')?.textContent === "New failure", "New recording error was lost");
-  mock.status = { ...idle, recording: true };
+  startMockRecording();
   await poll();
   assert(!find('[role="alert"]'), "Recording did not clear the failure");
-  mock.status = { ...idle, error: "New failure" };
+  completeMockRecording({ error: "New failure" });
   await poll();
   assert(find('[role="alert"]')?.textContent === "New failure", "Recurring failure was lost");
 });
@@ -2075,7 +2244,6 @@ const updateRow = () => find(".update-row");
 const updateButton = () => updateRow()?.querySelector("button");
 const updateAnnouncer = () => announcers()[1];
 const autoUpdateCheckbox = () => find('.auto-update input[type="checkbox"]');
-const alerts = () => [...document.querySelectorAll('[role="alert"]')].map((alert) => alert.textContent);
 const withUpdate = (state, language = "en") => ({ setup: () => {
   mock.update = { state, version: "0.5.0" };
   mock.settings.language = language;
@@ -2455,10 +2623,9 @@ await test("Japanese recording status preserves the warning values, save path an
 
 await test("translated errors retain raw identity across polls and language changes", async () => {
   const error = "Already recording";
-  mock.handlers.set("start_recording", () => Promise.reject(error));
+  mock.handlers.set("start_recording", () => failMockStart(error));
   await click(find(".record-button"));
   assert(find('[role="alert"]')?.textContent === "すでに録画中です。", "Start error not translated");
-  mock.status = { ...idle, error };
   await click(find('button[aria-label="設定"]'));
   await poll();
   assert(find(".settings-page"), "Repeated translated error stole focus");
