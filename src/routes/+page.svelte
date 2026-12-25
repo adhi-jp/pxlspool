@@ -67,6 +67,8 @@
     "codec" | "fps" | "with_audio" | "with_cursor" | "with_input_log"
   > & { video_bitrate_kbps: number | null; audio_bitrate_kbps: number | null };
 
+  type HotkeyStatus = Pick<AppSettings, "hotkey" | "hotkey_enabled"> & { registered: boolean };
+
   type RecordingStatus = {
     elapsed_ms: number;
     session_serial: number;
@@ -177,6 +179,7 @@
   let settingsError = $state<string | { saveError: string; reloadError: string }>("");
   // Separate from settingsError so that saving another setting does not hide it.
   let hotkeyError = $state("");
+  let registeredHotkey = $state<string | null>(null);
   let displayedError = $derived(
     typeof errorMessage === "string"
       ? localizeDiagnostic(errorMessage, locale)
@@ -191,7 +194,11 @@
   );
   let errorVideoPath = $derived(savedVideoPath(recordingError));
   let displayedWarning = $derived(localizeDiagnostic(warningMessage, locale));
-  let displayedHotkeyError = $derived(localizeDiagnostic(hotkeyError, locale));
+  let displayedHotkeyError = $derived(
+    hotkeyError === (typeof settingsError === "string" ? settingsError : settingsError.saveError)
+      ? ""
+      : localizeDiagnostic(hotkeyError, locale),
+  );
   let displayedSettingsError = $derived(
     typeof settingsError === "string"
       ? localizeDiagnostic(settingsError, locale)
@@ -271,7 +278,9 @@
     "MEDIATRACKPREVIOUS",
   ]);
   let hotkeyDisplay = $derived(formatHotkey(settings.hotkey));
-  let hotkeyWorks = $derived(settingsLoaded && initialized && settings.hotkey_enabled && !hotkeyError);
+  let hotkeyWorks = $derived(
+    settingsLoaded && initialized && settings.hotkey_enabled && registeredHotkey === settings.hotkey,
+  );
   let savedPrefix = $derived(
     savedByTimeLimit
       ? messages.savedByTimeLimit
@@ -416,7 +425,7 @@
 
     // Clear any capture state left over from before the reload.
     try {
-      await queueHotkey(() => invoke("end_hotkey_capture"));
+      await invokeHotkey("end_hotkey_capture");
     } catch (error) {
       hotkeyError = formatError(error);
     }
@@ -746,6 +755,7 @@
     const changingLanguage = changed === "language";
     const keepDrafts = changingLanguage || changed === "save_dir";
     const previous = settings;
+    const switchingHotkey = next.hotkey_enabled !== previous.hotkey_enabled;
     replaceSettings(next);
     const returnFocus = document.activeElement instanceof HTMLElement
       ? document.activeElement
@@ -755,15 +765,22 @@
     settingsError = "";
 
     try {
-      await invoke("update_settings", { settings: { ...settings } });
+      const status = await queueHotkey(() =>
+        invoke<HotkeyStatus>("update_settings", { settings: { ...next } }),
+      );
+      applyHotkeyStatus(status);
       setUpdatesEnabled(next.auto_update);
-      if (next.hotkey_enabled !== previous.hotkey_enabled) hotkeyError = "";
+      if (switchingHotkey) hotkeyError = "";
     } catch (error) {
       const saveError = formatError(error);
       settingsError = saveError;
       if (changed === "save_dir") focusTarget = saveDirInput;
       // Do not carry a refused change into a later save if reload also fails.
       replaceSettings(previous, !keepDrafts);
+      const status = hotkeyStatusFromError(error);
+      if (status) applyHotkeyStatus(status);
+      else if (switchingHotkey) registeredHotkey = null;
+      if (switchingHotkey && status?.hotkey_enabled) hotkeyError = status.registered ? "" : saveError;
       try {
         const savedSettings = await invoke<AppSettings>("get_settings");
         if (!changingLanguage) {
@@ -975,7 +992,9 @@
   }
 
   function formatError(error: unknown) {
-    return error instanceof Error ? error.message : String(error);
+    return error && typeof error === "object" && "message" in error && typeof error.message === "string"
+      ? error.message
+      : String(error);
   }
 
   async function openSettingsPage() {
@@ -1048,8 +1067,44 @@
     return result;
   }
 
+  function applyHotkeyStatus(status: HotkeyStatus) {
+    if (disposed) return;
+    const { hotkey, hotkey_enabled, registered } = status;
+    registeredHotkey = registered ? hotkey : null;
+    if (hotkey !== settings.hotkey || hotkey_enabled !== settings.hotkey_enabled) {
+      settings = { ...settings, hotkey, hotkey_enabled };
+    }
+  }
+
+  function hotkeyStatusFromError(error: unknown): HotkeyStatus | undefined {
+    if (!error || typeof error !== "object" || !("status" in error)) return;
+    const { status } = error;
+    if (!status || typeof status !== "object") return;
+    if ("hotkey" in status && typeof status.hotkey === "string" &&
+        "hotkey_enabled" in status && typeof status.hotkey_enabled === "boolean" &&
+        "registered" in status && typeof status.registered === "boolean") {
+      return status as HotkeyStatus;
+    }
+  }
+
+  function invokeHotkey(
+    command: "begin_hotkey_capture" | "end_hotkey_capture" | "apply_hotkey",
+    args?: { hotkey: string },
+  ) {
+    return queueHotkey(async () => {
+      try {
+        applyHotkeyStatus(await invoke<HotkeyStatus>(command, args));
+      } catch (error) {
+        const status = hotkeyStatusFromError(error);
+        if (status) applyHotkeyStatus(status);
+        else if (!disposed) registeredHotkey = null;
+        throw error;
+      }
+    });
+  }
+
   function isCurrentAttempt(attempt: number) {
-    return attempt === hotkeyAttempt && hotkeyCapture === "starting";
+    return !disposed && attempt === hotkeyAttempt && hotkeyCapture === "starting";
   }
 
   // Accept key input only after the current hotkey has been stopped.
@@ -1061,7 +1116,7 @@
     settingsError = "";
     hotkeyError = "";
     try {
-      await queueHotkey(() => invoke("begin_hotkey_capture"));
+      await invokeHotkey("begin_hotkey_capture");
       if (isCurrentAttempt(attempt)) hotkeyCapture = "capturing";
     } catch (error) {
       if (isCurrentAttempt(attempt)) {
@@ -1074,13 +1129,13 @@
   // Canceling a pending start also queues an end request behind it, so the backend always reverts.
   async function cancelHotkeyCapture() {
     if (hotkeyCapture !== "starting" && hotkeyCapture !== "capturing") return;
-    hotkeyAttempt++;
+    const attempt = ++hotkeyAttempt;
     hotkeyCapture = "idle";
     hotkeyRuleError = "";
     try {
-      await queueHotkey(() => invoke("end_hotkey_capture"));
+      await invokeHotkey("end_hotkey_capture");
     } catch (error) {
-      hotkeyError = formatError(error);
+      if (!disposed && attempt === hotkeyAttempt) hotkeyError = formatError(error);
     }
   }
 
@@ -1092,10 +1147,7 @@
     hotkeyError = "";
     busy = true;
     try {
-      const savedSettings = await queueHotkey(() =>
-        invoke<AppSettings>("apply_hotkey", { hotkey }),
-      );
-      replaceSettings(savedSettings);
+      await invokeHotkey("apply_hotkey", { hotkey });
     } catch (error) {
       hotkeyError = formatError(error);
     } finally {

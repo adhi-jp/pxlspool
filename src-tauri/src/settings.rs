@@ -317,22 +317,20 @@ pub fn update_settings(
     state: State<'_, SettingsState>,
     hotkeys: State<'_, HotkeyState>,
     updates: State<'_, Updates>,
-) -> Result<(), String> {
+) -> Result<hotkey::Status, hotkey::CommandError> {
     let mut lifecycle = hotkeys.lock();
     let mut stored = state.lock();
     settings.hotkey.clone_from(&stored.hotkey);
-    validate(&settings)?;
     let auto_update = stored.auto_update;
-    lifecycle.update_settings(
-        &mut stored,
-        settings,
-        &mut PluginRegistrar(&app),
-        |settings| state.persist(settings),
-    )?;
-    if stored.auto_update != auto_update {
+    let result = validate(&settings).and_then(|()| {
+        lifecycle.update_settings(&mut stored, settings, &mut PluginRegistrar(&app), |settings| {
+            state.persist(settings)
+        })
+    });
+    if result.is_ok() && stored.auto_update != auto_update {
         updates.setting_changed();
     }
-    Ok(())
+    lifecycle.command_result(&stored, result)
 }
 
 fn validate(settings: &Settings) -> Result<(), String> {

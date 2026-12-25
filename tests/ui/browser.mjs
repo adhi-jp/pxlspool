@@ -1,7 +1,7 @@
 import { mount, unmount, tick } from "svelte";
 import Page from "../../src/routes/+page.svelte";
 import RegionPage from "../../src/routes/region/+page.svelte";
-import { completeMockRecording, idle, mock, reset, savedFile, startMockRecording } from "./tauri.mjs";
+import { completeMockRecording, hotkeyStatus, idle, mock, reset, savedFile, startMockRecording } from "./tauri.mjs";
 import { checkDiagnostics, checkSavedVideoPaths } from "./diagnostics.mjs";
 
 // Control the page's real interval callbacks without waiting for wall-clock polls.
@@ -575,7 +575,8 @@ await test("hotkey cancellation queues restoration after pending capture", async
   button.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   await settle();
   assert(mock.calls.filter((c) => c === "end_hotkey_capture").length === initialEnds, "Restoration overtook pending capture");
-  begin.resolve();
+  mock.hotkeyRegistered = false;
+  begin.resolve(hotkeyStatus());
   await settle();
   assert(mock.calls.filter((c) => c === "end_hotkey_capture").length === initialEnds + 1, "Cancellation did not restore hotkey");
   assert(button.textContent.includes("Ctrl+Shift+F9"), "Stale begin result revived capture");
@@ -604,7 +605,8 @@ await test("unmount restores hotkey after pending capture", async () => {
   const before = mock.calls.length;
   await unmount(component);
   component = undefined;
-  begin.resolve();
+  mock.hotkeyRegistered = false;
+  begin.resolve(hotkeyStatus());
   await settle();
   assert(mock.calls.slice(before).includes("end_hotkey_capture"), "Disposal did not restore hotkey");
 });
@@ -670,14 +672,17 @@ await test("ordinary settings save preserves control focus", async () => {
   const checkbox = find('.checkbox input[type="checkbox"]');
   await click(checkbox);
   assert(find("fieldset.settings").disabled, "Save did not disable settings");
-  save.resolve();
+  save.resolve(hotkeyStatus());
   await settle();
   assert(document.activeElement === checkbox, "Ordinary save lost keyboard focus");
 });
 
 const settingsAlerts = () => [...document.querySelectorAll('.settings-errors > [role="alert"]')].map((alert) => alert.textContent);
 const hotkeyFailure = "Could not register the hotkey: in use";
-const failedHotkey = { setup: () => mock.handlers.set("end_hotkey_capture", () => Promise.reject(hotkeyFailure)) };
+const failedHotkey = {
+  setup: () => mock.handlers.set("end_hotkey_capture", () =>
+    Promise.reject({ message: hotkeyFailure, status: hotkeyStatus() })),
+};
 const settingsCheckbox = (label) => [...document.querySelectorAll(".checkbox")]
   .find((item) => item.textContent.trim().startsWith(label)).querySelector("input");
 
@@ -803,7 +808,7 @@ for (const via of ["form submission", "apply button click"]) {
     }
     assert(find("fieldset.settings").disabled, "Save did not disable settings");
     await frame();
-    save.resolve();
+    save.resolve(hotkeyStatus());
     await settle();
     const applied = saveDirApplied().slice(before);
     assert(applied.length === 1 && applied[0] === "D:\\Clips", `Wrong saves: ${JSON.stringify(applied)}`);
@@ -819,7 +824,7 @@ for (const destination of ["main", "caption"]) {
     await click(find('.checkbox input[type="checkbox"]'));
     const target = destination === "main" ? gear() : find('button[aria-label="Minimize"]');
     await click(target);
-    save.resolve();
+    save.resolve(hotkeyStatus());
     await settle();
     assert(find(destination === "main" ? ".main-view" : ".settings-page"), "Save changed page after navigation");
     assert(document.activeElement === target, "Save stole deliberately moved focus");
@@ -1450,7 +1455,7 @@ async function checkBitrateDraft(language) {
   await changeSelect("#fps", "30");
   assert(bitrate().matches(":disabled") && bitrateApply().matches(":disabled"), "Pending save left bitrate enabled");
   await submitBitrate();
-  save.resolve();
+  save.resolve(hotkeyStatus());
   await settle();
   assert(updates().length === 2 && bitrate().value === "30000", "Disabled form committed the draft");
 }
@@ -1837,6 +1842,132 @@ await test("the action bar names no hotkey that could not be registered", async 
   assert(hotkeyHint() === "Ctrl+Shift+F9 to start", "The registered hotkey is missing");
 }, failedHotkey);
 
+for (const command of ["begin_hotkey_capture", "apply_hotkey"]) {
+  await test(`a failed ${command} keeps showing the registered shortcut`, async () => {
+    await click(gear());
+    mock.handlers.set(command, () => Promise.reject({ message: hotkeyFailure, status: hotkeyStatus() }));
+    await click(command === "begin_hotkey_capture" ? find(".hotkey-capture") : resetHotkeyButton());
+    assert(same(settingsAlerts(), [hotkeyFailure]), "Hotkey error missing");
+    await click(gear());
+    assert(hotkeyHint() === "Ctrl+Shift+F9 to start", "A rejected edit hid the working hotkey");
+  });
+}
+
+function resetHotkeyButton() {
+  return [...document.querySelectorAll("button")].find((button) => button.textContent.trim() === "Reset to default");
+}
+
+await test("a failed apply can report the newly saved and registered shortcut", async () => {
+  await click(gear());
+  const previous = mock.settings.hotkey;
+  const message = "Could not unregister the hotkey: old key / Could not roll back the settings: save failed";
+  mock.handlers.set("apply_hotkey", ({ hotkey }) => {
+    mock.settings.hotkey = hotkey;
+    mock.hotkeyRegistered = true;
+    return Promise.reject({ message, status: hotkeyStatus() });
+  });
+  await click(resetHotkeyButton());
+  assert(same(settingsAlerts(), [message]), "Rollback error missing");
+  assert(mock.settings.hotkey !== previous, "The fixture did not save a new key");
+  assert(find(".hotkey-capture").textContent.includes("Ctrl+Shift+F9"), "Settings retained the old key");
+  await click(settingsCheckbox("Include cursor"));
+  assert(argsOf("update_settings").at(-1).settings.hotkey === mock.settings.hotkey, "The next save sent the old key");
+  await click(gear());
+  assert(hotkeyHint() === "Ctrl+Shift+F9 to start", "The newly registered key was not shown");
+}, { setup: () => { mock.settings.hotkey = "Ctrl+Alt+KeyR"; } });
+
+await test("failed enabling leaves the shortcut off, and another saved key can be enabled", async () => {
+  await click(gear());
+  const message = "Could not save the settings: denied / Could not unregister the hotkey: old key / The system may keep this shortcut reserved until pxlspool restarts";
+  const enabled = settingsCheckbox("Enable hotkey");
+  mock.handlers.set("update_settings", () => Promise.reject({ message, status: hotkeyStatus() }));
+  mock.handlers.set("get_settings", () => Promise.reject("Reload failed"));
+  await click(enabled);
+  assert(!enabled.checked && settingsAlerts().join(" ").includes(message), "Failed enable did not restore the off setting or show the error");
+  await click(gear());
+  assert(!hotkeyHint(), "Disabled shortcut was advertised");
+  mock.handlers.delete("update_settings");
+  await click(gear());
+  await click(find(".hotkey-capture"));
+  await press("F13", { code: "F13" });
+  assert(mock.settings.hotkey === "F13" && !mock.settings.hotkey_enabled, "Changing a disabled key enabled it");
+  await click(settingsCheckbox("Enable hotkey"));
+  await click(gear());
+  assert(hotkeyHint() === "F13 to start", "A different key did not become available");
+}, { setup: () => { mock.settings.hotkey_enabled = false; } });
+
+await test("a failed disable can leave an enabled shortcut unavailable across an unrelated save", async () => {
+  await click(gear());
+  mock.handlers.set("update_settings", () => {
+    mock.hotkeyRegistered = false;
+    return Promise.reject({ message: hotkeyFailure, status: hotkeyStatus() });
+  });
+  const enabled = settingsCheckbox("Enable hotkey");
+  await click(enabled);
+  assert(enabled.checked && same(settingsAlerts(), [hotkeyFailure]), "Failed disable did not restore the saved setting");
+  mock.handlers.delete("update_settings");
+  await click(settingsCheckbox("Include cursor"));
+  assert(same(settingsAlerts(), [hotkeyFailure]), "An unrelated save hid the failed registration");
+  await click(gear());
+  assert(!hotkeyHint(), "An unrelated save advertised an unregistered key");
+});
+
+await test("a failed disable can restore a shortcut that was unavailable at launch", async () => {
+  await click(gear());
+  assert(same(settingsAlerts(), [hotkeyFailure]), "Launch error missing");
+  mock.handlers.set("update_settings", () => {
+    mock.hotkeyRegistered = true;
+    return Promise.reject({ message: "Save failed", status: hotkeyStatus() });
+  });
+  await click(settingsCheckbox("Enable hotkey"));
+  assert(same(settingsAlerts(), ["Save failed"]), "Registration error survived a successful restoration");
+  await click(gear());
+  assert(hotkeyHint() === "Ctrl+Shift+F9 to start", "The recovered shortcut was not shown");
+}, failedHotkey);
+
+await test("disabling a shortcut while leaving capture saves the requested state", async () => {
+  await click(gear());
+  await click(find(".hotkey-capture"));
+  const end = deferred();
+  mock.handlers.set("end_hotkey_capture", () => end.promise);
+  const enabled = settingsCheckbox("Enable hotkey");
+  await click(enabled);
+  assert(!enabled.checked && !argsOf("update_settings").length, "The save overtook restoration");
+  mock.hotkeyRegistered = true;
+  end.resolve(hotkeyStatus());
+  await settle();
+  assert(argsOf("update_settings").at(-1).settings.hotkey_enabled === false, "Restoration discarded the disable");
+  assert(!enabled.checked && !mock.hotkeyRegistered, "The shortcut stayed enabled");
+  await click(gear());
+  assert(!hotkeyHint(), "The restored key stayed in the hint after disabling it");
+});
+
+await test("a failed restoration cannot report an error for a newer capture", async () => {
+  await click(gear());
+  const button = find(".hotkey-capture");
+  await click(button);
+  const end = deferred();
+  mock.handlers.set("end_hotkey_capture", () => end.promise);
+  await press("Escape", { code: "Escape" });
+  await click(button);
+  end.reject({ message: hotkeyFailure, status: hotkeyStatus() });
+  await settle();
+  assert(button.classList.contains("capturing") && !settingsAlerts().length,
+    "An earlier restoration error replaced the new capture feedback");
+  mock.handlers.delete("end_hotkey_capture");
+  await click(gear());
+  assert(hotkeyHint() === "Ctrl+Shift+F9 to start", "Canceling the new capture did not restore the key");
+});
+
+await test("an apply transport error leaves the shortcut unconfirmed", async () => {
+  await click(gear());
+  mock.handlers.set("apply_hotkey", () => Promise.reject("Connection lost"));
+  await click(resetHotkeyButton());
+  assert(same(settingsAlerts(), ["Connection lost"]), "Transport error missing");
+  await click(gear());
+  assert(!hotkeyHint(), "An unconfirmed shortcut was advertised");
+});
+
 for (const [key, modifiers] of [["F5", {}], ["r", { ctrlKey: true }], ["R", { ctrlKey: true, shiftKey: true }]]) {
   await test(`${modifiers.ctrlKey ? "Ctrl+" : ""}${key} refreshes the targets instead of the page`, async () => {
     await click(modeRadio("region"));
@@ -2206,7 +2337,7 @@ await test("saving automatic updates off clears the update and stops its polls u
   const checkbox = autoUpdateCheckbox();
   await click(checkbox);
   assert(updateAnnouncer().textContent === updateText.en.ready[0], "The pending save cleared the update prematurely");
-  save.resolve();
+  save.resolve(hotkeyStatus());
   await settle();
   assert(document.activeElement === checkbox, "Disabling updates lost keyboard focus");
   assert(updateAnnouncer().textContent === "", "The successful save did not clear the announcement");

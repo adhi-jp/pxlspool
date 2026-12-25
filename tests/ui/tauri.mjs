@@ -13,7 +13,7 @@ export const savedFile = "C:\\Videos\\out.mp4";
 // calls keeps command names; invocations also keeps each call's arguments.
 export const mock = {
   calls: [], invocations: [], handlers: new Map(), settings: { ...defaults }, status: { ...idle },
-  platform: "Win32", update: null,
+  platform: "Win32", update: null, hotkeyRegistered: false,
 };
 export function reset() {
   mock.calls.length = 0;
@@ -23,6 +23,12 @@ export function reset() {
   mock.status = { ...idle };
   mock.platform = "Win32";
   mock.update = null;
+  mock.hotkeyRegistered = false;
+}
+
+export function hotkeyStatus() {
+  const { hotkey, hotkey_enabled } = mock.settings;
+  return { hotkey, hotkey_enabled, registered: mock.hotkeyRegistered };
 }
 
 export function startMockRecording(expected) {
@@ -65,15 +71,29 @@ export async function invoke(command, args) {
       }
       return { ...mock.status };
     case "update_status": return mock.update && { ...mock.update };
-    case "update_settings": mock.settings = { ...args.settings }; return;
-    case "apply_hotkey": mock.settings.hotkey = args.hotkey; return { ...mock.settings };
+    case "update_settings": {
+      const { hotkey, hotkey_enabled } = mock.settings;
+      mock.settings = { ...args.settings, hotkey };
+      if (hotkey_enabled !== mock.settings.hotkey_enabled) {
+        mock.hotkeyRegistered = mock.settings.hotkey_enabled;
+      }
+      return hotkeyStatus();
+    }
+    case "apply_hotkey":
+      mock.settings.hotkey = args.hotkey;
+      mock.hotkeyRegistered = mock.settings.hotkey_enabled;
+      return hotkeyStatus();
+    case "begin_hotkey_capture":
+      mock.hotkeyRegistered = false;
+      return hotkeyStatus();
+    case "end_hotkey_capture":
+      mock.hotkeyRegistered = mock.settings.hotkey_enabled;
+      return hotkeyStatus();
     case "select_region": return null;
     case "restart_for_update":
     case "open_release_page":
     case "finish_region_select":
-    case "set_hotkey_target":
-    case "begin_hotkey_capture":
-    case "end_hotkey_capture": return;
+    case "set_hotkey_target": return;
     default: throw new Error(`Unexpected Tauri command: ${command}`);
   }
 }

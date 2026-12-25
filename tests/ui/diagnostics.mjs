@@ -30,6 +30,10 @@ export function checkDiagnostics(assert) {
   const hotkeyRecovery = fromRust(
     hotkey, "{error} / {rollback} / No hotkey is currently registered", unregister, register,
   );
+  const failedEnableRollback = fromRust(
+    hotkey, "{error} / {rollback} / The system may keep this shortcut reserved until pxlspool restarts",
+    failedSave, unregister,
+  );
   const warning = fromRust(
     recording,
     "The recording is expected to exceed 4 GiB (about {gibibytes:.1} GiB at the limit of {max_duration_secs} seconds). Review --max-duration",
@@ -142,6 +146,7 @@ export function checkDiagnostics(assert) {
     [failedSave, `設定を保存できませんでした: ${errorDetail}`],
     [fromRust(hotkey, "A hotkey must include Ctrl, Alt, Shift, or Win (F13 to F24 can be used alone)"), "Ctrl、Alt、Shift、Win のいずれかが必要です（F13～F24 は単独で使用できます）"],
     [hotkeyRecovery, "ホットキーの登録を解除できませんでした: Ctrl+Alt+R / ホットキーを登録できませんでした: Ctrl+Shift+F9 / 現在ホットキーは登録されていません。"],
+    [failedEnableRollback, `設定を保存できませんでした: ${errorDetail} / ホットキーの登録を解除できませんでした: Ctrl+Alt+R / pxlspool を再起動するまで、このショートカットはシステムに予約されたままになる場合があります。`],
     [warning, "録画ファイルが 4 GiB を超える見込みです（上限の 3600 秒で約 5.2 GiB）。--max-duration を見直してください。"],
     [lag("", ""), "ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。映像と音声がずれている可能性があります。"],
     [lag(lagEarly, ""), "ロスレスエンコードが録画に追いつきませんでした（停止時点で 2.3 秒の遅れ）。画面の変化が最大 3.4 秒早く記録されました。映像と音声がずれている可能性があります。"],

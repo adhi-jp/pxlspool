@@ -1,9 +1,23 @@
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
+use serde::Serialize;
 use tauri::{AppHandle, State};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut};
 
 use crate::settings::{Settings, SettingsState};
+
+#[derive(Debug, Serialize)]
+pub struct Status {
+    hotkey: String,
+    hotkey_enabled: bool,
+    registered: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CommandError {
+    message: String,
+    status: Status,
+}
 
 pub(crate) fn parse(value: &str) -> Result<Shortcut, String> {
     let shortcut = value
@@ -80,6 +94,22 @@ pub(crate) struct Lifecycle {
 }
 
 impl Lifecycle {
+    pub(crate) fn command_result(
+        &self,
+        settings: &Settings,
+        result: Result<(), String>,
+    ) -> Result<Status, CommandError> {
+        let status = Status {
+            hotkey: settings.hotkey.clone(),
+            hotkey_enabled: settings.hotkey_enabled,
+            registered: settings.hotkey_enabled && !self.capturing && self.registered.is_some(),
+        };
+        match result {
+            Ok(()) => Ok(status),
+            Err(message) => Err(CommandError { message, status }),
+        }
+    }
+
     pub(crate) fn register_stored(
         &mut self,
         settings: &Settings,
@@ -109,27 +139,15 @@ impl Lifecycle {
         Ok(())
     }
 
-    fn end_capture(
-        &mut self,
-        settings: &Settings,
-        registrar: &mut impl Registrar,
-    ) -> Result<(), String> {
-        if !self.capturing {
-            return Ok(());
-        }
-        self.capturing = false;
-        self.register_stored(settings, registrar)
-            .map_err(|error| format!("{error} / No hotkey is currently registered"))
-    }
-
     // End any capture, then retry a registration that failed earlier, such as at launch.
     fn restore(
         &mut self,
         settings: &Settings,
         registrar: &mut impl Registrar,
     ) -> Result<(), String> {
-        self.end_capture(settings, registrar)?;
+        self.capturing = false;
         self.register_stored(settings, registrar)
+            .map_err(|error| format!("{error} / No hotkey is currently registered"))
     }
 
     fn recover(
@@ -153,14 +171,13 @@ impl Lifecycle {
         hotkey: String,
         registrar: &mut impl Registrar,
         mut save: impl FnMut(&Settings) -> Result<(), String>,
-    ) -> Result<Settings, String> {
+    ) -> Result<(), String> {
         let candidate = match parse(&hotkey) {
             Ok(candidate) => candidate,
             Err(error) => return Err(self.recover(stored, registrar, error)),
         };
         if parse(&stored.hotkey).ok() == Some(candidate) {
-            self.restore(stored, registrar)?;
-            return Ok(stored.clone());
+            return self.restore(stored, registrar);
         }
         self.capturing = false;
         let mut updated = stored.clone();
@@ -168,7 +185,7 @@ impl Lifecycle {
         if !stored.hotkey_enabled {
             save(&updated)?;
             *stored = updated;
-            return Ok(stored.clone());
+            return Ok(());
         }
 
         if let Err(error) = registrar.register(candidate) {
@@ -196,7 +213,7 @@ impl Lifecycle {
         }
         *stored = updated;
         self.registered = Some(candidate);
-        Ok(stored.clone())
+        Ok(())
     }
 
     pub(crate) fn update_settings(
@@ -221,7 +238,9 @@ impl Lifecycle {
             if changed {
                 if updated.hotkey_enabled {
                     if let Err(rollback) = self.unregister_current(registrar) {
-                        error = format!("{error} / {rollback}");
+                        // The OS may keep the key, but the saved setting is still disabled.
+                        self.registered = None;
+                        error = format!("{error} / {rollback} / The system may keep this shortcut reserved until pxlspool restarts");
                     }
                 } else if !was_capturing {
                     error = self.recover(stored, registrar, error);
@@ -238,9 +257,12 @@ impl Lifecycle {
 #[tauri::command(async)]
 pub fn begin_hotkey_capture(
     app: AppHandle,
+    state: State<'_, SettingsState>,
     hotkeys: State<'_, HotkeyState>,
-) -> Result<(), String> {
-    hotkeys.lock().begin_capture(&mut PluginRegistrar(&app))
+) -> Result<Status, CommandError> {
+    let mut lifecycle = hotkeys.lock();
+    let result = lifecycle.begin_capture(&mut PluginRegistrar(&app));
+    lifecycle.command_result(&state.lock(), result)
 }
 
 #[tauri::command(async)]
@@ -248,9 +270,13 @@ pub fn end_hotkey_capture(
     app: AppHandle,
     state: State<'_, SettingsState>,
     hotkeys: State<'_, HotkeyState>,
-) -> Result<(), String> {
+) -> Result<Status, CommandError> {
     let mut lifecycle = hotkeys.lock();
-    lifecycle.restore(&state.get(), &mut PluginRegistrar(&app))
+    // The lifecycle lock serializes settings changes. Release the settings
+    // lock before the plugin waits for the main thread.
+    let stored = state.get();
+    let result = lifecycle.restore(&stored, &mut PluginRegistrar(&app));
+    lifecycle.command_result(&stored, result)
 }
 
 #[tauri::command(async)]
@@ -259,12 +285,13 @@ pub fn apply_hotkey(
     app: AppHandle,
     state: State<'_, SettingsState>,
     hotkeys: State<'_, HotkeyState>,
-) -> Result<Settings, String> {
+) -> Result<Status, CommandError> {
     let mut lifecycle = hotkeys.lock();
     let mut stored = state.lock();
-    lifecycle.apply(&mut stored, hotkey, &mut PluginRegistrar(&app), |settings| {
+    let result = lifecycle.apply(&mut stored, hotkey, &mut PluginRegistrar(&app), |settings| {
         state.persist(settings)
-    })
+    });
+    lifecycle.command_result(&stored, result)
 }
 
 #[cfg(test)]
@@ -332,7 +359,7 @@ mod tests {
             if capturing {
                 lifecycle.begin_capture(&mut registrar).unwrap();
             }
-            let result = lifecycle
+            lifecycle
                 .apply(
                     &mut settings,
                     "ctrl+shift+f9".to_string(),
@@ -340,7 +367,6 @@ mod tests {
                     |_| panic!("equivalent hotkeys must not save settings"),
                 )
                 .unwrap();
-            assert_eq!(result, previous);
             assert_eq!(settings, previous);
             assert_registered(&lifecycle, &registrar, &previous.hotkey);
             assert_eq!(registrar.registrations, if capturing { 2 } else { 1 });
@@ -418,7 +444,7 @@ mod tests {
             let previous = parse(&settings.hotkey).unwrap();
             registrar.operations.clear();
             let mut saved = None;
-            let result = lifecycle
+            lifecycle
                 .apply(
                     &mut settings,
                     "Ctrl+Alt+R".to_string(),
@@ -429,8 +455,8 @@ mod tests {
                     },
                 )
                 .unwrap();
-            assert_eq!(saved, Some(result.clone()));
-            assert_eq!(settings, result);
+            assert_eq!(saved, Some(settings.clone()));
+            assert_eq!(settings.hotkey, "Ctrl+Alt+R");
             assert_registered(&lifecycle, &registrar, "Ctrl+Alt+R");
             let mut expected = vec![Operation::Register(parse("Ctrl+Alt+R").unwrap())];
             if !capturing {
@@ -483,6 +509,37 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_apply_reports_the_new_key_if_the_saved_change_cannot_be_rolled_back() {
+        let mut registrar = FakeRegistrar::default();
+        let mut settings = Settings::default();
+        let old = parse(&settings.hotkey).unwrap();
+        let new_key = "Ctrl+Alt+R";
+        let new = parse(new_key).unwrap();
+        let state = HotkeyState::default();
+        let mut lifecycle = state.lock();
+        lifecycle.register_stored(&settings, &mut registrar).unwrap();
+        registrar.fail_unregistration = Some(old);
+        let mut saved = settings.clone();
+        let result = lifecycle.apply(&mut settings, new_key.to_string(), &mut registrar, |next| {
+            if next.hotkey != new_key {
+                return Err("Save failed".to_string());
+            }
+            saved = next.clone();
+            Ok(())
+        });
+
+        let error = lifecycle.command_result(&settings, result).unwrap_err();
+        assert!(error.message.contains("Could not roll back the settings"));
+        assert_eq!(saved, settings);
+        assert_eq!(error.status.hotkey, new_key);
+        assert!(error.status.hotkey_enabled && error.status.registered);
+        drop(lifecycle);
+        assert_eq!(registrar.registered, HashSet::from([old, new]));
+        assert!(!state.accepts(&old));
+        assert!(state.accepts(&new));
+    }
+
+    #[test]
     fn equivalent_apply_retries_failed_startup_registration() {
         for retry_fails in [false, true] {
             let mut lifecycle = Lifecycle::default();
@@ -509,12 +566,14 @@ mod tests {
             assert_eq!(settings, previous);
             assert_eq!(registrar.operations, vec![Operation::Register(shortcut)]);
             if retry_fails {
-                assert_eq!(result, Err("Registration failed".to_string()));
+                let error = result.unwrap_err();
+                assert!(error.contains("Registration failed"));
+                assert!(error.contains("No hotkey is currently registered"));
                 assert!(!lifecycle.capturing);
                 assert!(lifecycle.registered.is_none());
                 assert!(registrar.registered.is_empty());
             } else {
-                assert_eq!(result, Ok(previous.clone()));
+                assert_eq!(result, Ok(()));
                 assert_registered(&lifecycle, &registrar, &previous.hotkey);
             }
         }
@@ -529,8 +588,8 @@ mod tests {
         assert!(lifecycle.registered.is_none());
         assert!(registrar.registered.is_empty());
         assert_eq!(registrar.unregistrations, 1);
-        lifecycle.end_capture(&settings, &mut registrar).unwrap();
-        lifecycle.end_capture(&settings, &mut registrar).unwrap();
+        lifecycle.restore(&settings, &mut registrar).unwrap();
+        lifecycle.restore(&settings, &mut registrar).unwrap();
         assert_registered(&lifecycle, &registrar, &settings.hotkey);
         assert_eq!(registrar.registrations, 2);
     }
@@ -546,8 +605,8 @@ mod tests {
         lifecycle
             .update_settings(&mut settings, disabled, &mut registrar, |_| Ok(()))
             .unwrap();
-        lifecycle.end_capture(&settings, &mut registrar).unwrap();
-        lifecycle.end_capture(&settings, &mut registrar).unwrap();
+        lifecycle.restore(&settings, &mut registrar).unwrap();
+        lifecycle.restore(&settings, &mut registrar).unwrap();
         assert!(!lifecycle.capturing);
         assert!(lifecycle.registered.is_none());
         assert!(registrar.registered.is_empty());
@@ -580,7 +639,7 @@ mod tests {
         assert_eq!(saved, Some(enabled.clone()));
         assert_eq!(settings, enabled);
         assert_registered(&lifecycle, &registrar, &settings.hotkey);
-        lifecycle.end_capture(&settings, &mut registrar).unwrap();
+        lifecycle.restore(&settings, &mut registrar).unwrap();
         assert_registered(&lifecycle, &registrar, &settings.hotkey);
         assert_eq!(
             registrar.operations,
@@ -604,7 +663,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        lifecycle.end_capture(&settings, &mut registrar).unwrap();
+        lifecycle.restore(&settings, &mut registrar).unwrap();
         assert!(saved);
         assert_eq!(settings.hotkey, "F13");
         assert!(!lifecycle.capturing);
@@ -631,12 +690,14 @@ mod tests {
         let (mut lifecycle, settings, mut registrar) = fixture();
         lifecycle.begin_capture(&mut registrar).unwrap();
         registrar.fail_registration = Some(parse(&settings.hotkey).unwrap());
-        let error = lifecycle.end_capture(&settings, &mut registrar).unwrap_err();
+        let error = lifecycle.restore(&settings, &mut registrar).unwrap_err();
         assert!(error.contains("No hotkey is currently registered"));
         assert!(!lifecycle.capturing);
         assert!(lifecycle.registered.is_none());
         assert!(registrar.registered.is_empty());
-        lifecycle.end_capture(&settings, &mut registrar).unwrap();
+        registrar.fail_registration = None;
+        lifecycle.restore(&settings, &mut registrar).unwrap();
+        assert_registered(&lifecycle, &registrar, &settings.hotkey);
     }
 
     #[test]
@@ -649,10 +710,9 @@ mod tests {
             ..FakeRegistrar::default()
         };
         assert!(lifecycle.register_stored(&settings, &mut registrar).is_err());
-        assert_eq!(
-            lifecycle.restore(&settings, &mut registrar),
-            Err("Registration failed".to_string())
-        );
+        let error = lifecycle.restore(&settings, &mut registrar).unwrap_err();
+        assert!(error.contains("Registration failed"));
+        assert!(error.contains("No hotkey is currently registered"));
         assert!(lifecycle.registered.is_none());
 
         // A failed restoration after capture is reported once, without a second attempt.
@@ -743,7 +803,7 @@ mod tests {
 
     #[test]
     fn settings_save_failure_rolls_back_enabling_and_disabling() {
-        for enabled in [false, true] {
+        for (enabled, capturing) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut lifecycle = Lifecycle::default();
             let mut settings = Settings {
                 hotkey_enabled: enabled,
@@ -751,6 +811,9 @@ mod tests {
             };
             let mut registrar = FakeRegistrar::default();
             lifecycle.register_stored(&settings, &mut registrar).unwrap();
+            if capturing {
+                lifecycle.begin_capture(&mut registrar).unwrap();
+            }
             let previous = settings.clone();
             let updated = Settings {
                 hotkey_enabled: !enabled,
@@ -761,13 +824,51 @@ mod tests {
             });
             assert_eq!(result, Err("Save failed".to_string()));
             assert_eq!(settings, previous);
-            if enabled {
+            assert_eq!(lifecycle.capturing, capturing);
+            if enabled && !capturing {
                 assert_registered(&lifecycle, &registrar, &settings.hotkey);
             } else {
                 assert!(lifecycle.registered.is_none());
                 assert!(registrar.registered.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn failed_enable_ignores_a_shortcut_the_os_kept_and_can_enable_another_key() {
+        let state = HotkeyState::default();
+        let mut settings = Settings { hotkey_enabled: false, ..Settings::default() };
+        let old = parse(&settings.hotkey).unwrap();
+        let mut registrar = FakeRegistrar {
+            fail_unregistration: Some(old),
+            ..FakeRegistrar::default()
+        };
+        let enabled = Settings { hotkey_enabled: true, ..settings.clone() };
+        let mut lifecycle = state.lock();
+        let result = lifecycle.update_settings(&mut settings, enabled, &mut registrar, |_| {
+            Err("Save failed".to_string())
+        });
+        let error = lifecycle.command_result(&settings, result).unwrap_err();
+        assert!(error.message.contains("until pxlspool restarts"));
+        assert_eq!(error.status.hotkey, settings.hotkey);
+        assert!(!error.status.hotkey_enabled && !error.status.registered);
+        assert!(!settings.hotkey_enabled);
+        assert_eq!(registrar.registered, HashSet::from([old]));
+        drop(lifecycle);
+        assert!(!state.accepts(&old));
+
+        let mut lifecycle = state.lock();
+        lifecycle.apply(&mut settings, "F13".to_string(), &mut registrar, |_| Ok(())).unwrap();
+        let enabled = Settings { hotkey_enabled: true, ..settings.clone() };
+        let result = lifecycle.update_settings(&mut settings, enabled, &mut registrar, |_| Ok(()));
+        let status = lifecycle.command_result(&settings, result).unwrap();
+        assert_eq!(status.hotkey, "F13");
+        assert!(status.hotkey_enabled && status.registered);
+        let new = parse(&settings.hotkey).unwrap();
+        drop(lifecycle);
+        assert_eq!(registrar.registered, HashSet::from([old, new]));
+        assert!(!state.accepts(&old));
+        assert!(state.accepts(&new));
     }
 
     #[test]
@@ -786,7 +887,7 @@ mod tests {
         }
         state.lock().begin_capture(&mut registrar).unwrap();
         assert!(!state.accepts(&shortcut));
-        state.lock().end_capture(&settings, &mut registrar).unwrap();
+        state.lock().restore(&settings, &mut registrar).unwrap();
         assert!(state.accepts(&shortcut));
     }
 }

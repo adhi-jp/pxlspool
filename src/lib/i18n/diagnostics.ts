@@ -31,6 +31,7 @@ const exactMessages = new Map([
   ["Could not get the position of the selected monitor", "選択したモニターの位置を取得できませんでした。"],
   [en.hotkeyModifierRule, ja.hotkeyModifierRule],
   ["No hotkey is currently registered", "現在ホットキーは登録されていません。"],
+  ["The system may keep this shortcut reserved until pxlspool restarts", "pxlspool を再起動するまで、このショートカットはシステムに予約されたままになる場合があります。"],
   ["The save folder must be an absolute path", "保存先フォルダーを絶対パスで指定してください。"],
   ["The frame rate must be 30 or 60", "フレームレートは 30 または 60 にしてください。"],
   ["The video bitrate must be from 500 to 200000 kbps", "映像ビットレートは 500～200000 kbps にしてください。"],
@@ -255,7 +256,7 @@ function localizeRecordingFailure({ causes, recovery, audio }: RecordingFailure)
 }
 
 // Hotkey operations can append registration and rollback failures to the primary error.
-const hotkeyContinuations = / \/ (?=Could not (?:unregister the hotkey|register the hotkey|roll back the settings): |No hotkey is currently registered$)/;
+const hotkeyContinuations = / \/ (?=Could not (?:unregister the hotkey|register the hotkey|roll back the settings): |No hotkey is currently registered$|The system may keep this shortcut reserved until pxlspool restarts$)/;
 const hotkeyFailure = /^(?:Invalid hotkey format: |Could not (?:register the hotkey|unregister the hotkey|save the settings|create the settings folder|convert the settings to JSON): )/;
 
 export function localizeDiagnostic(message: string, locale: "en" | "ja"): string {
