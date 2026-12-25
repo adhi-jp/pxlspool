@@ -119,6 +119,9 @@ struct Host<'a> {
     installs: bool,
     auto_update: &'a dyn Fn() -> bool,
     idle: &'a dyn Fn() -> bool,
+    // Changes the list of installed apps. The tests must not reach the real one.
+    #[cfg(windows)]
+    set_display_version: &'a dyn Fn(&Version) -> std::io::Result<()>,
 }
 
 impl Updates {
@@ -181,7 +184,7 @@ impl Updates {
             return Ok(());
         }
         #[cfg(windows)]
-        if let Err(error) = registry::set_display_version(&installation.version) {
+        if let Err(error) = (host.set_display_version)(&installation.version) {
             log_error!("Could not set the version in the list of installed apps: {error}");
         }
         let mut tries = 30;
@@ -399,6 +402,8 @@ pub fn spawn(app: &AppHandle, claimed: bool) {
             installs: claimed && installation.updates_itself(),
             auto_update: &|| app.state::<SettingsState>().lock().auto_update,
             idle: &|| app.state::<RecordingState>().is_idle(),
+            #[cfg(windows)]
+            set_display_version: &registry::set_display_version,
         };
         loop {
             let wait = updates.round(installation, &host, &updater);

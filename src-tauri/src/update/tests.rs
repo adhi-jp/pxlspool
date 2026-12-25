@@ -573,7 +573,13 @@ fn a_build_without_a_public_key_never_looks_for_updates() {
     assert!(!has_public_key(&config));
 }
 
-const ON: Host = Host { installs: true, auto_update: &|| true, idle: &|| true };
+const ON: Host = Host {
+    installs: true,
+    auto_update: &|| true,
+    idle: &|| true,
+    #[cfg(windows)]
+    set_display_version: &|_| Ok(()),
+};
 
 fn status(state: Progress, version: &str) -> Option<Status> {
     Some(Status { state, version: version.to_string() })
@@ -705,6 +711,24 @@ fn a_new_version_that_was_set_up_is_never_taken_back() {
     Updates::new(None).finish(&new, &only_told).unwrap();
     assert!(!installation.area.has_old_program());
     assert!(folder.0.join(".update/old").join(CLI).exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn only_an_installation_that_updates_itself_changes_the_list_of_installed_apps() {
+    for (installs, expected) in [(true, Some(version("2.0.0"))), (false, None)] {
+        let (_folder, installation) = installation();
+        store(&installation).install(&stage(&installation), &mut no_stop).unwrap();
+        let new = Installation::at(installation.program.clone(), &version("2.0.0")).unwrap();
+        let shown = Cell::new(None);
+        let set_display_version = |version: &Version| {
+            shown.set(Some(version.clone()));
+            Ok(())
+        };
+        let host = Host { installs, set_display_version: &set_display_version, ..ON };
+        Updates::new(None).finish(&new, &host).unwrap();
+        assert_eq!(shown.take(), expected);
+    }
 }
 
 #[test]
