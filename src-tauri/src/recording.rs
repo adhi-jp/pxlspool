@@ -1465,7 +1465,7 @@ pub fn list_windows(_app: AppHandle) -> Result<Vec<WindowInfo>, String> {
 }
 
 #[cfg(windows)]
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
     let primary = Monitor::primary().ok();
     Monitor::enumerate()
@@ -1516,7 +1516,7 @@ fn is_empty_shell_window(window: *mut std::ffi::c_void) -> bool {
 }
 
 #[cfg(windows)]
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_windows(_app: AppHandle) -> Result<Vec<WindowInfo>, String> {
     // Exclude our windows without a round trip to the main thread.
     let own_pid = std::process::id();

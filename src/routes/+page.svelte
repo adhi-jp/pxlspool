@@ -427,12 +427,7 @@
       hotkeyError = formatError(error);
     }
 
-    try {
-      await loadMonitors();
-      await loadWindows();
-    } catch (error) {
-      errorMessage = formatError(error);
-    }
+    await loadTargetLists(true);
 
     try {
       const status = await invoke<RecordingStatus>("recording_status");
@@ -577,11 +572,7 @@
     errorMessage = "";
 
     try {
-      // A window-only session shows no monitor controls, so look for monitors here too.
-      if (captureMode !== "window" || windowOnly) await loadMonitors();
-      if (captureMode === "window") await loadWindows();
-    } catch (error) {
-      errorMessage = formatError(error);
+      await loadTargetLists(false);
     } finally {
       busy = false;
     }
@@ -590,6 +581,29 @@
       () => fromButton ? refreshButton : returnFocus instanceof HTMLElement ? returnFocus : undefined,
       returnFocus,
     );
+  }
+
+  async function loadTargetLists(initial: boolean) {
+    let monitorError: string | undefined;
+    let windowError: string | undefined;
+    // A window-only session shows no monitor controls, so look for monitors here too.
+    if (initial || captureMode !== "window" || windowOnly) {
+      try {
+        await loadMonitors();
+      } catch (error) {
+        monitorError = formatError(error);
+      }
+    }
+    // A successful monitor query can switch this refresh to window-only mode.
+    if (initial || captureMode === "window") {
+      try {
+        await loadWindows();
+      } catch (error) {
+        windowError = formatError(error);
+      }
+    }
+    const error = captureMode === "window" ? windowError ?? monitorError : monitorError ?? windowError;
+    if (error !== undefined) errorMessage = error;
   }
 
   async function loadMonitors() {

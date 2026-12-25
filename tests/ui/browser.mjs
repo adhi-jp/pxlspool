@@ -1310,6 +1310,48 @@ const windowOnlySession = () => {
   mock.handlers.set("list_monitors", () => []);
 };
 
+const monitorListError = "Could not get the monitor list: denied";
+const windowListError = "Could not get the window list: denied";
+const failMonitorList = () => Promise.reject(monitorListError);
+const failWindowList = () => Promise.reject(windowListError);
+const targetListCalls = () => mock.calls.filter((command) => command === "list_monitors" || command === "list_windows");
+
+await test("startup finds usable windows after a failed Linux monitor query", async () => {
+  assert(same(targetListCalls(), ["list_monitors", "list_windows"]), "Startup skipped a list or changed request order");
+  assert(modeRadio("monitor")?.checked && !find(".target-hint"), "A monitor error triggered window-only mode");
+  assert(same(alerts(), [monitorListError]) && hotkeyTarget() === null, "Missing monitor error or unexpected target");
+
+  // The switch normally reloads the windows. Reject it to check that startup loaded them.
+  mock.handlers.set("list_windows", failWindowList);
+  await click(modeRadio("window"));
+  const target = { kind: "window", hwnd: 42 };
+  assert(same(hotkeyTarget(), target), "Startup did not load a selectable window");
+  await click(find(".record-button"));
+  assert(same(argsOf("start_recording")[0]?.target, target), "Recording did not use the window found at startup");
+}, {
+  setup: () => {
+    mock.platform = "Linux x86_64";
+    mock.handlers.set("list_monitors", failMonitorList);
+  },
+  ready: () => find("fieldset.target")?.disabled === false,
+});
+
+await test("startup prefers the monitor error when both target queries fail", async () => {
+  assert(same(targetListCalls(), ["list_monitors", "list_windows"]), "Startup did not try both lists");
+  assert(same(alerts(), [monitorListError]), `Wrong startup errors: ${alerts()}`);
+  assert(find(".record-button").disabled && hotkeyTarget() === null, "A failed list supplied a target");
+  mock.handlers.delete("list_monitors");
+  await click(refreshMonitors());
+  assert(!alerts().length && same(hotkeyTarget(), { kind: "monitor", monitor_index: 1 }), "The monitor could not recover on its own");
+  assert(same(targetListCalls(), ["list_monitors", "list_windows", "list_monitors"]), "Monitor refresh retried an unrelated list");
+}, {
+  setup: () => {
+    mock.handlers.set("list_monitors", failMonitorList);
+    mock.handlers.set("list_windows", failWindowList);
+  },
+  ready: () => find("fieldset.target")?.disabled === false,
+});
+
 await test("a window-only Linux session starts with a recordable X11 window", async () => {
   const picker = find("#window");
   assert(picker && !picker.disabled, "Window selection is unavailable");
@@ -1321,6 +1363,34 @@ await test("a window-only Linux session starts with a recordable X11 window", as
   assert(same(hotkeyTarget(), target), "The hotkey did not select the X11 window");
   await click(find(".record-button"));
   assert(same(argsOf("start_recording")[0]?.target, target), "Recording did not use the selected X11 window");
+}, { setup: windowOnlySession });
+
+await test("a window-only refresh tries both lists and keeps each until its replacement succeeds", async () => {
+  const refresh = () => find('button[aria-label="Refresh window list"]');
+  const target = { kind: "window", hwnd: 42 };
+  mock.handlers.set("list_monitors", failMonitorList);
+  mock.handlers.set("list_windows", failWindowList);
+  await click(refresh());
+  assert(same(targetListCalls().slice(-2), ["list_monitors", "list_windows"]), "Refresh did not try both lists in order");
+  assert(same(alerts(), [windowListError]), `Wrong refresh errors: ${alerts()}`);
+  assert(!modeRadio("monitor") && same(hotkeyTarget(), target) && document.activeElement === refresh(),
+    "A failed refresh changed the mode, selection or focus");
+
+  mock.handlers.set("list_windows", () => [{ hwnd: 42, title: "Renamed" }, { hwnd: 43, title: "New" }]);
+  await click(refresh());
+  assert(find("#window").options.length === 2 && find("#window").selectedOptions[0]?.textContent.trim() === "Renamed",
+    "Monitor failure hid the updated windows");
+  assert(same(alerts(), [monitorListError]) && same(hotkeyTarget(), target), "Wrong error or target after the windows recovered");
+
+  mock.handlers.set("list_monitors", monitorSizes([7, 1920, 1080]));
+  mock.handlers.set("list_windows", failWindowList);
+  await click(refresh());
+  assert(modeRadio("window")?.checked && modeRadio("monitor") && find("#window").options.length === 2,
+    "The monitor recovery changed the mode or lost the window list");
+  assert(same(alerts(), [windowListError]) && same(hotkeyTarget(), target) && document.activeElement === refresh(),
+    "Window failure changed the error, target or focus");
+  await click(modeRadio("monitor"));
+  assert(same(hotkeyTarget(), { kind: "monitor", monitor_index: 7 }), "The recovered monitor cannot be recorded");
 }, { setup: windowOnlySession });
 
 await test("a window-only Linux session offers monitors once a refresh finds one", async () => {
@@ -1340,6 +1410,16 @@ await test("Linux switches to current windows when a refresh finds no monitor", 
   assert(find("#window")?.options.length === 2 && !modeRadio("monitor"), "Window-only selection missing or stale");
   assert(document.activeElement === find('button[aria-label="Refresh window list"]'), "Refresh lost keyboard focus");
   assert(same(hotkeyTarget(), { kind: "window", hwnd: 42 }), "The removed monitor is still the hotkey target");
+}, { setup: () => { mock.platform = "Linux x86_64"; } });
+
+await test("losing all monitors keeps the previous windows if the window query fails", async () => {
+  mock.handlers.set("list_monitors", () => []);
+  mock.handlers.set("list_windows", failWindowList);
+  await click(refreshMonitors());
+  assert(!modeRadio("monitor") && find("#window")?.options.length === 1, "The last window list was lost");
+  assert(same(alerts(), [windowListError]), "The window query failure was hidden");
+  assert(same(hotkeyTarget(), { kind: "window", hwnd: 42 }), "Hotkey kept the removed monitor");
+  assert(document.activeElement === find('button[aria-label="Refresh window list"]'), "Refresh lost keyboard focus");
 }, { setup: () => { mock.platform = "Linux x86_64"; } });
 
 await test("an empty window-only session explains how to refresh and clears its hotkey", () => atAppSize(320, 200, async (app) => {
