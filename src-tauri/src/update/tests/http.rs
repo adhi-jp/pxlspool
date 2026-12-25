@@ -290,3 +290,104 @@ fn switching_updates_off_during_a_download_ends_it_and_deletes_an_older_prepared
         assert_eq!(*updates.status(), None);
     }
 }
+
+#[test]
+#[ignore = "needs its own Xvfb display"]
+fn a_failed_signature_does_not_hide_a_prepared_update() {
+    let (_folder, installation) = installation();
+    store(&installation).unpack(&version("2.0.0")).unwrap();
+    let server = Server::start(latest(SIGNED), b"wrong".to_vec(), || true);
+    let updates = Updates::new(None);
+    assert_eq!(updates.round(&installation, &ON, &server.updater), CHECK_INTERVAL);
+    assert_eq!(server.requests(), 2);
+    assert_eq!(stage(&installation).version, version("2.0.0"));
+    assert_eq!(*updates.status(), status(Progress::Ready, "2.0.0"));
+}
+
+#[test]
+#[ignore = "needs its own Xvfb display"]
+fn a_prepared_update_never_goes_back_to_an_earlier_release() {
+    let (_folder, installation) = installation();
+    store(&installation).unpack(&version("2.0.0")).unwrap();
+    let server = Server::start(latest("1.5.0"), Vec::new(), || true);
+    let updates = Updates::new(None);
+    assert_eq!(updates.round(&installation, &ON, &server.updater), CHECK_INTERVAL);
+    assert_eq!(server.requests(), 1);
+    assert_eq!(*updates.status(), status(Progress::Ready, "2.0.0"));
+}
+
+#[test]
+#[ignore = "needs its own Xvfb display"]
+fn a_successful_check_without_an_update_clears_a_manual_notice() {
+    let (_folder, installation) = installation();
+    let updates = Updates::new(None);
+    let host = Host { installs: false, ..ON };
+    updates.round(&installation, &host, &Server::signed().updater);
+    assert_eq!(*updates.status(), status(Progress::Available, SIGNED));
+    let current = Server::start(latest("1.0.0"), Vec::new(), || true);
+    assert_eq!(updates.round(&installation, &host, &current.updater), CHECK_INTERVAL);
+    assert_eq!(*updates.status(), None);
+}
+
+#[test]
+#[ignore = "needs its own Xvfb display"]
+fn a_pending_restore_keeps_the_backups_and_skips_new_downloads() {
+    let (folder, installation) = installation();
+    let lock = store(&installation);
+    lock.install(&stage(&installation), &mut no_stop).unwrap();
+    catch_unwind(AssertUnwindSafe(|| lock.put_back(&mut stop_at(1)))).unwrap_err();
+    drop(lock);
+    let updates = Updates::new(None);
+    let server = Server::signed();
+    assert_eq!(updates.round(&installation, &ON, &server.updater), CHECK_INTERVAL);
+    assert_eq!(server.requests(), 0);
+    assert_eq!(*updates.status(), status(Progress::Available, "2.0.0"));
+    assert!(starts(&folder, false, false));
+    assert_eq!(snapshot(&folder), files_of("1.0.0"));
+}
+
+#[test]
+#[ignore = "needs its own Xvfb display"]
+fn an_oversized_download_is_stopped_before_the_server_finishes_sending_it() {
+    use std::io::Read;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let updater = updater_for(&address);
+    let server = std::thread::spawn(move || {
+        let (manifest, _) = listener.accept().unwrap();
+        assert_eq!(request_path(&manifest), "/latest.json");
+        answer(manifest, latest(SIGNED)(&address).as_bytes());
+        let (mut stream, _) = listener.accept().unwrap();
+        assert_eq!(request_path(&stream), "/archive");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 268435457\r\nConnection: close\r\n\r\nx")
+            .unwrap();
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0, "client must close the response");
+    });
+    let (folder, installation) = installation();
+    let updates = Updates::new(None);
+    let wait = updates.round(&installation, &ON, &updater);
+    server.join().unwrap();
+    assert_eq!(wait, CHECK_INTERVAL);
+    assert_eq!(*updates.status(), status(Progress::Available, SIGNED));
+    assert_eq!(update_folder(&folder), ["lock"]);
+}
+
+#[test]
+#[ignore = "needs its own Xvfb display"]
+fn a_retryable_preparation_error_does_not_hide_a_later_release() {
+    let (folder, installation) = installation();
+    drop(store(&installation));
+    fs::remove_file(folder.0.join(".update/archive.tar.gz")).unwrap();
+    let updates = Updates::new(None);
+    let same = Server::start(latest("2.0.0"), Vec::new(), || true);
+    assert_eq!(updates.round(&installation, &ON, &same.updater), RETRY_INTERVAL);
+    assert_eq!(same.requests(), 1);
+    assert_eq!(*updates.status(), status(Progress::Available, "2.0.0"));
+
+    let newer = Server::signed();
+    assert_eq!(updates.round(&installation, &ON, &newer.updater), CHECK_INTERVAL);
+    assert_eq!(newer.requests(), 2);
+    assert_eq!(*updates.status(), status(Progress::Ready, SIGNED));
+}

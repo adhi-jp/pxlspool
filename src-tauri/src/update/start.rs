@@ -65,13 +65,16 @@ pub(super) fn decide(
     }
 }
 
+#[derive(Debug)]
+pub struct Busy;
+
 // Returns when this process is to go on as the version it is. The caller keeps the lock until it
 // has claimed the instance, so that no other start exchanges the files under it.
 pub fn begin(
     installation: &Installation,
     arguments: &[OsString],
     auto_update: impl Fn() -> bool,
-) -> Option<Locked> {
+) -> Result<Option<Locked>, Busy> {
     let system = System {
         auto_update: &auto_update,
         updates_itself: &|| installation.updates_itself(),
@@ -80,7 +83,8 @@ pub fn begin(
         run: &|| run_other(installation, arguments),
     };
     let updated = arguments.iter().any(|argument| argument == UPDATED_ARG);
-    begin_on(&system, installation, updated)
+    let restarted = arguments.iter().any(|argument| argument == RESTARTED_ARG);
+    begin_on(&system, installation, updated, restarted, LOCK_WAIT)
 }
 
 // What a start asks the system, and how it starts the program that is now in the installation. That
@@ -96,33 +100,68 @@ pub(super) fn begin_on(
     system: &System,
     installation: &Installation,
     updated: bool,
-) -> Option<Locked> {
+    restarted: bool,
+    wait: Duration,
+) -> Result<Option<Locked>, Busy> {
+    if !(system.updates_itself)() {
+        return Ok(None);
+    }
     let area = &installation.area;
-    let look = |locked: bool| {
-        let stage = area.stage();
-        let decision = decide(
-            stage.as_ref(),
+    let look = |stage: Option<&Stage>, locked: bool| {
+        decide(
+            stage,
             &installation.version,
             updated,
             locked.then(|| area.is_exchanged()),
-            || (system.auto_update)() && (system.updates_itself)(),
-            // Also with updates switched off: the program must start.
-            || area.has_old_program() && (system.updates_itself)(),
+            system.auto_update,
+            || area.has_old_program(),
             system.held,
-        );
-        (decision, stage)
+        )
     };
-    if look(false).0 != Decision::Lock {
-        return None;
-    }
-    let lock = match area.lock(LOCK_WAIT) {
+    // An update can appear between the first look and the claim.
+    let pending = look(area.stage().as_ref(), false) == Decision::Lock;
+    let lock = match area.lock(wait) {
         Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Err(Busy),
         Err(error) => {
-            log_error!("Could not lock the prepared update: {error}");
-            return None;
+            log_error!("Could not lock the installation for updates: {error}");
+            return Ok(None);
         }
     };
-    let result = match look(true) {
+    if restarted {
+        // The system can need a moment to free the name of a process that has ended.
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end && (system.held)() {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let stage = area.stage();
+    if stage.is_none() && !pending {
+        return Ok(Some(lock));
+    }
+    // Finish an interrupted rollback even with updates off. A newer manual installation
+    // supersedes the whole transaction, including the backups.
+    let recover = stage.as_ref().is_some_and(|stage| {
+        stage.version >= installation.version && area.restoring()
+            || stage.version > installation.version
+                && area.has_backups()
+                && !area.is_exchanged()
+                && (updated || !(system.auto_update)())
+    });
+    let decision = if recover {
+        if (system.held)() {
+            Decision::GoOn
+        } else if stage.as_ref().is_some_and(|s| s.version == installation.version)
+            && area.has_old_program()
+        {
+            Decision::TakeBack
+        } else {
+            Decision::PutBack
+        }
+    } else {
+        look(stage.as_ref(), true)
+    };
+    let result = match (decision, stage) {
         (Decision::Exchange, Some(stage)) => {
             lock.install(&stage, &mut |_| Ok(())).map_err(|error| error.to_string())
         }
@@ -131,21 +170,26 @@ pub(super) fn begin_on(
             if let Err(error) = lock.put_back(&mut |_| Ok(())) {
                 log_error!("Could not put the files of this version back: {error}");
             }
-            return Some(lock);
+            return Ok(Some(lock));
         }
         (Decision::Count, Some(stage)) => {
             if let Err(error) = lock.count_start(&stage) {
                 log_error!("Could not count the start of the new version: {error}");
             }
-            return Some(lock);
+            return Ok(Some(lock));
         }
         (Decision::TakeBack, _) => {
             // The count in the state is also what tells the old version not to try again.
-            let error = lock.put_back(&mut |_| Ok(())).err().unwrap_or_else(system.run);
-            log_error!("Could not go back to the previous version: {error}");
-            return Some(lock);
+            if let Err(error) = lock.put_back(&mut |_| Ok(())) {
+                log_error!("Could not go back to the previous version: {error}");
+            }
+            if !area.has_old_program() {
+                let error = (system.run)();
+                log_error!("Could not start the restored version: {error}");
+            }
+            return Ok(Some(lock));
         }
-        _ => return Some(lock),
+        _ => return Ok(Some(lock)),
     };
     let error = result.err().unwrap_or_else(|| {
         let error = (system.run)();
@@ -155,7 +199,7 @@ pub(super) fn begin_on(
         }
     });
     log_error!("Could not install the update: {error}");
-    Some(lock)
+    Ok(Some(lock))
 }
 
 fn new_arguments(arguments: &[OsString]) -> Vec<OsString> {
@@ -257,15 +301,7 @@ fn push_quoted(line: &mut Vec<u16>, argument: &std::ffi::OsStr) {
 // Waits until the process that started this one with a pipe as standard input has ended. Returns
 // false if this process is not to go on.
 pub fn wait_for_hand_over() -> bool {
-    if !handed_over(std::io::stdin(), Duration::from_secs(30)) {
-        return false;
-    }
-    // The system can need a moment to free the name of a process that has ended.
-    let end = Instant::now() + Duration::from_secs(2);
-    while ipc::name_is_held().unwrap_or(false) && Instant::now() < end {
-        thread::sleep(Duration::from_millis(50));
-    }
-    true
+    handed_over(std::io::stdin(), Duration::from_secs(30))
 }
 
 // One byte is the consent, the end of the input is the end of the old process.

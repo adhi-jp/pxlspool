@@ -1819,6 +1819,7 @@ const updateText = {
 const updateRow = () => find(".update-row");
 const updateButton = () => updateRow()?.querySelector("button");
 const updateAnnouncer = () => announcers()[1];
+const autoUpdateCheckbox = () => find('.auto-update input[type="checkbox"]');
 const alerts = () => [...document.querySelectorAll('[role="alert"]')].map((alert) => alert.textContent);
 const withUpdate = (state, language = "en") => ({ setup: () => {
   mock.update = { state, version: "0.5.0" };
@@ -2013,6 +2014,8 @@ for (const [state, command, message] of [
 
 for (const [state, command, message, shown] of [
   ["ready", "restart_for_update", "Cannot restart while recording", "録画中は再起動できません。"],
+  ["ready", "restart_for_update", "Could not start the new version: No update is ready", "更新の準備ができていないため、再起動できません。"],
+  ["ready", "restart_for_update", "Could not start the new version: pxlspool is closing", "pxlspool の終了処理中は再起動できません。"],
   ["ready", "restart_for_update", "Could not start the new version: os error 5", "新しいバージョンを起動できませんでした: os error 5"],
   ["available", "open_release_page", "Could not open the release page: os error 5", "ダウンロードページを開けませんでした: os error 5"],
 ]) {
@@ -2035,6 +2038,117 @@ await test("a failed update state request shows no error and changes nothing", a
   await poll();
   assert(row && updateRow() === row && !alerts().length, "A failed request changed the shown update");
 });
+
+await test("a slow update request does not overlap later polls or block recording status", async () => {
+  const update = deferred();
+  mock.handlers.set("update_status", () => update.promise);
+  const requests = argsOf("update_status").length;
+  await poll();
+  mock.status = { ...idle, recording: true };
+  await poll();
+  assert(argsOf("update_status").length === requests + 1, "Update requests overlapped");
+  assert(find(".record-button").textContent.includes("Stop recording"), "A pending update blocked recording status");
+  update.resolve({ state: "ready", version: "0.5.0" });
+  await settle();
+  assert(updateButton()?.disabled, "The completed update did not reflect the active recording");
+  mock.handlers.delete("update_status");
+  await poll();
+  assert(argsOf("update_status").length === requests + 2 && !updateRow(), "Polling did not resume after the response");
+});
+
+const localeAfterUnmount = deferred();
+await test("an update request does not start after the page is destroyed", async () => {
+  const requests = argsOf("update_status").length;
+  assert(argsOf("system_locale").length === 1, "Initial locale request is missing");
+  await unmount(component);
+  component = undefined;
+  localeAfterUnmount.resolve("en");
+  await settle();
+  assert(argsOf("update_status").length === requests, "Update requested after destruction");
+}, { setup: () => { mock.handlers.set("system_locale", () => localeAfterUnmount.promise); }, ready: () => true });
+
+await test("automatic updates that start disabled never request update status", async () => {
+  await poll();
+  assert(!argsOf("update_status").length && !updateRow(), "The disabled updater requested or showed an update");
+  assert(updateAnnouncer().textContent === "", "The disabled updater announced an update");
+}, { setup: () => { withUpdate("ready").setup(); mock.settings.auto_update = false; } });
+
+await test("saving automatic updates off clears the update and stops its polls until reenabled", async () => {
+  mock.handlers.set("restart_for_update", () => Promise.reject("Could not start the new version: denied"));
+  await click(updateButton());
+  assert(alerts().length === 1, "Restart failure was not shown");
+  await click(gear());
+  const save = deferred();
+  mock.handlers.set("update_settings", (args) => { mock.settings = { ...args.settings }; return save.promise; });
+  const checkbox = autoUpdateCheckbox();
+  await click(checkbox);
+  assert(updateAnnouncer().textContent === updateText.en.ready[0], "The pending save cleared the update prematurely");
+  save.resolve();
+  await settle();
+  assert(document.activeElement === checkbox, "Disabling updates lost keyboard focus");
+  assert(updateAnnouncer().textContent === "", "The successful save did not clear the announcement");
+  const requests = argsOf("update_status").length;
+  await click(gear());
+  assert(!updateRow() && !alerts().length, "The update button or error outlived the successful save");
+  await poll();
+  assert(argsOf("update_status").length === requests, "Update polling continued after disabling updates");
+
+  mock.handlers.delete("update_settings");
+  mock.update = { state: "ready", version: "0.5.1" };
+  await click(gear());
+  await click(autoUpdateCheckbox());
+  assert(argsOf("update_status").length === requests + 1, "Enabling updates did not request a fresh status");
+  await click(gear());
+  assert(updateButton() && updateAnnouncer().textContent.includes("0.5.1"), "The fresh update was not shown");
+}, withUpdate("ready"));
+
+await test("a refused automatic update setting change keeps the update and polling", async () => {
+  await click(gear());
+  mock.handlers.set("update_settings", () => Promise.reject("Save failed"));
+  const checkbox = autoUpdateCheckbox();
+  await click(checkbox);
+  assert(checkbox.checked && document.activeElement === checkbox, "The refusal did not restore the checkbox and focus");
+  assert(same(alerts(), ["Save failed"]), "Settings save failure was not shown");
+  assert(updateAnnouncer().textContent === updateText.en.ready[0], "The refused save cleared the update");
+  const requests = argsOf("update_status").length;
+  await click(gear());
+  await poll();
+  assert(updateButton() && argsOf("update_status").length === requests + 1, "The refused save stopped update polling");
+}, withUpdate("ready"));
+
+await test("a status reply sent before disabling updates cannot announce an old version after reenabling", async () => {
+  const oldUpdate = deferred();
+  const freshUpdate = deferred();
+  mock.handlers.set("update_status", () => oldUpdate.promise);
+  await poll();
+  const requests = argsOf("update_status").length;
+  await click(gear());
+  await click(autoUpdateCheckbox());
+  await click(autoUpdateCheckbox());
+  mock.handlers.set("update_status", () => freshUpdate.promise);
+  oldUpdate.resolve({ state: "ready", version: "0.5.0" });
+  await settle();
+  assert(updateAnnouncer().textContent === "", "The stale reply was announced after reenabling updates");
+  assert(argsOf("update_status").length === requests + 1, "A fresh request did not follow the stale reply");
+  freshUpdate.resolve({ state: "ready", version: "0.5.1" });
+  await settle();
+  await click(gear());
+  assert(updateRow()?.textContent.includes("0.5.1"), "The fresh update was lost");
+});
+
+await test("an update action failure cannot reappear after disabling and reenabling updates", async () => {
+  const open = deferred();
+  mock.handlers.set("open_release_page", () => open.promise);
+  await click(updateButton());
+  assert(argsOf("open_release_page").length === 1, "Opening the download page was not requested");
+  await click(gear());
+  await click(autoUpdateCheckbox());
+  await click(autoUpdateCheckbox());
+  await click(gear());
+  open.reject("Could not open the release page: denied");
+  await settle();
+  assert(!alerts().length, "The stale action error was shown after reenabling updates");
+}, withUpdate("available"));
 
 for (const [language, label, hint] of [
   ["en", "Update automatically", "Checks GitHub for new versions and gets them ready for the next start."],

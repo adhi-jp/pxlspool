@@ -395,6 +395,14 @@ pub enum Handoff {
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDOFF_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
+// Connect without ever taking the name, even if another start is still installing.
+pub fn show_current_instance() -> Handoff {
+    match Endpoint::current() {
+        Ok(endpoint) => show_running_instance(&endpoint),
+        Err(error) => Handoff::Failed(error.to_string()),
+    }
+}
+
 // When the same user's pxlspool is running, asks it to bring its main window to the front.
 // Waits up to HANDOFF_TIMEOUT in total. Call it outside the async runtime (at the very start of launch).
 pub fn show_running_instance(endpoint: &Endpoint) -> Handoff {

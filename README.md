@@ -130,39 +130,41 @@ the record button or the configured hotkey.
 
 ## Automatic updates
 
-pxlspool downloads and prepares a new version while you work. The next start
-puts the new files in place and opens the new version, also when the CLI starts
-the app. The window shows when a version is ready. "Restart now" opens it at once.
+pxlspool prepares updates in the background. The window shows which version
+is ready. Choose "Restart now" to install it, or wait until the next time you
+start the app. Starting it from the CLI also installs a prepared update.
 
-An update never ends or delays a recording. During a recording, "Restart now"
-is disabled and only the download is saved. The files of the installation change
-only at a start, before the app opens.
+During a recording, "Restart now" is disabled. The app can save the download,
+but waits for recording to end before it unpacks it. If you start recording
+while it unpacks, the app stops unpacking and tries again later. Only a startup
+can replace the installed files.
 
-- **Requests**: the app asks GitHub for the latest version at each start and
-  every 6 hours, or 30 minutes after a failed attempt. If there is a newer one,
-  it downloads the archive from the GitHub Release. The requests carry no
-  settings, recordings or other data about you or your computer. As with any
-  download, GitHub sees your IP address.
-- **Check of the download**: the app uses an archive only if its signature fits
-  the key built into the app. Otherwise it changes nothing and shows only the
-  link described under "Update by hand".
-- **Turning it off**: clear "Update automatically" in "Settings". The app then
-  sends no request and deletes an update that is not in use yet.
-- **Update by hand**: an MSI installation, a copied program folder and a folder
-  that you cannot write to are not changed. The window shows that a new version
-  is available, with a link to the download page. The same happens when an
-  update cannot be put in place after three starts. The old version keeps working.
-- **A new version that does not start**: if three starts of a new version end
-  before its window is ready, the next start brings the old version back. With
-  updates on, its window shows the link.
+- **Requests** go to GitHub at startup and every 6 hours, or 30 minutes after
+  a failed attempt. If a newer version is available, the app downloads it from
+  the GitHub Release. The requests carry no settings or recordings. As with
+  any download, GitHub sees your IP address.
+- **Download checks** use the signing key built into the app. If the signature
+  fails, the app keeps any version already prepared or offers a download link
+  if none is ready. The app also checks that the new program can run
+  `--version` before it replaces any files.
+- **Turning it off** in "Settings" by clearing "Update automatically" stops
+  further requests and discards unused downloads. If an update was interrupted
+  while replacing files, the next start can still restore the previous version.
+- **Update by hand** if you installed the MSI, copied the Windows program
+  folder or cannot write to the installation folder. The window links to the
+  download page. The app also offers this link if space is low, the download
+  exceeds 256 MiB or installation fails three times.
+- **Recovery** starts automatically if the new program starts three times
+  without finishing setup. The next start restores the previous version.
+  If the program cannot start at all, install it again by hand.
 - **v0.3.0 and earlier** cannot update themselves. Install a newer version by
   hand once.
 
-The app keeps the prepared files in the folder `.update` inside the installation
-folder. After the first start of the new version only a lock file remains there.
-The Windows uninstaller removes the folder. On Linux the update replaces the
-files in the folder that you extracted. That folder keeps its name, even if the
-name contains the older version. The system FFmpeg is not updated.
+The app keeps updates in `.update` inside the installation folder. After
+successful setup and cleanup, only a lock file remains there. The Windows
+uninstaller removes the folder. On Linux, a complete copy of the extracted
+archive can also update itself. The folder keeps its name, even if it contains
+the older version number. The system FFmpeg is unchanged.
 
 ## Input log
 

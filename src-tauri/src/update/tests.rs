@@ -94,6 +94,13 @@ fn installation() -> (Folder, Installation) {
         fs::write(path, contents("1.0.0", file)).unwrap();
     }
     let installation = Installation::at(folder.0.join(PROGRAM), &version("1.0.0")).unwrap();
+    // Windows cannot run the shell scripts used as stand-ins for the different versions.
+    #[cfg(windows)]
+    let installation = {
+        let mut installation = installation;
+        installation.area.skip_probe = true;
+        installation
+    };
     (folder, installation)
 }
 
@@ -285,25 +292,31 @@ fn a_way_back_that_was_stopped_anywhere_leaves_the_new_version_or_one_that_goes_
 }
 
 #[test]
-fn dropping_an_update_whose_exchange_was_stopped_restores_the_old_version() {
+fn only_a_start_restores_files_after_an_interrupted_exchange() {
     let off = Host { auto_update: &|| false, ..ON };
-    for switched_off in [true, false] {
-        let (folder, installation) = installation();
-        let lock = store(&installation);
-        catch_unwind(AssertUnwindSafe(|| {
-            lock.install(&stage(&installation), &mut stop_at(FILES.len() * 2 - 1))
-        }))
-        .unwrap_err();
-        assert_eq!(snapshot(&folder)[CLI], contents("2.0.0", CLI));
-        if switched_off {
-            drop(lock);
-            Updates::new(None).forget_if_off(&installation, &off).unwrap();
-            assert_eq!(update_folder(&folder), ["lock"]);
-        } else {
-            lock.store(&version("2.0.1"), &archive(&entries("2.0.1"))).unwrap();
-        }
-        assert_eq!(snapshot(&folder), files_of("1.0.0"));
-    }
+    let (folder, installation) = installation();
+    let lock = store(&installation);
+    catch_unwind(AssertUnwindSafe(|| {
+        lock.install(&stage(&installation), &mut stop_at(FILES.len() * 2 - 1))
+    }))
+    .unwrap_err();
+    let stopped = snapshot(&folder);
+    assert_eq!(stopped[CLI], contents("2.0.0", CLI));
+    lock.store(&version("2.0.1"), &archive(&entries("2.0.1"))).unwrap_err();
+    drop(lock);
+    let updates = Updates::new(None);
+    updates.forget_if_off(&installation, &off).unwrap_err();
+    assert_eq!(snapshot(&folder), stopped);
+    let system = System {
+        auto_update: &|| false,
+        updates_itself: &|| true,
+        held: &|| false,
+        run: &|| panic!("updates are off"),
+    };
+    drop(begin_on(&system, &installation, false, false, LOCK_WAIT).unwrap());
+    assert_eq!(snapshot(&folder), files_of("1.0.0"));
+    updates.forget_if_off(&installation, &off).unwrap();
+    assert_eq!(update_folder(&folder), ["lock"]);
 }
 
 #[test]
@@ -622,13 +635,22 @@ fn starts(folder: &Folder, updated: bool, held: bool) -> bool {
     let own = String::from_utf8(fs::read(folder.0.join(PROGRAM)).unwrap()).unwrap();
     let own = own.lines().last().unwrap().split(' ').next().unwrap();
     let installation = Installation::at(folder.0.join(PROGRAM), &version(own)).unwrap();
+    #[cfg(windows)]
+    let installation = {
+        let mut installation = installation;
+        installation.area.skip_probe = true;
+        installation
+    };
     let system = System {
         auto_update: &|| true,
         updates_itself: &|| true,
         held: &|| held,
         run: &|| panic!("stopped by the test"),
     };
-    catch_unwind(AssertUnwindSafe(|| drop(begin_on(&system, &installation, updated)))).is_ok()
+    catch_unwind(AssertUnwindSafe(|| {
+        drop(begin_on(&system, &installation, updated, false, LOCK_WAIT).unwrap())
+    }))
+    .is_ok()
 }
 
 #[test]
@@ -806,7 +828,7 @@ fn a_restart_that_is_refused_leaves_no_process_behind() {
     let path = folder.0.join("lock");
     let runs = || File::open(&path).is_ok_and(|file| file.try_lock_shared().is_err());
     for (answer, error) in [
-        (Err("A recording is still open".to_string()), "Cannot restart while recording"),
+        (Err(RECORDING.to_string()), "Cannot restart while recording"),
         (Ok(false), "Could not start the new version: pxlspool is closing"),
     ] {
         let mut command = Command::new(std::env::current_exe().unwrap());
@@ -841,4 +863,172 @@ fn a_restarted_app_goes_on_only_after_the_consent_and_the_end_of_the_old_one() {
     let (reader, mut writer) = io::pipe().unwrap();
     writer.write_all(&[1]).unwrap();
     assert!(!handed_over(reader, Duration::from_millis(300)));
+}
+
+#[test]
+fn a_failed_rollback_preserves_the_remaining_backups_until_the_next_launch() {
+    let (folder, installation) = installation();
+    let lock = store(&installation);
+    lock.install(&stage(&installation), &mut no_stop).unwrap();
+    lock.count_start(&Stage { starts: 2, ..stage(&installation) }).unwrap();
+    // Simulate a failure after restoring the GUI but before the CLI.
+    lock.put_back(&mut |file| {
+        if file == Path::new(CLI) {
+            Err(io::Error::other("busy"))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    drop(lock);
+    assert_eq!(snapshot(&folder)[PROGRAM], contents("1.0.0", PROGRAM));
+    let new = Installation::at(installation.program.clone(), &version("2.0.0")).unwrap();
+    let updates = Updates::new(None);
+    let _ = updates.finish(&new, &ON);
+    let off = Host { auto_update: &|| false, ..ON };
+    let _ = updates.forget_if_off(&new, &off);
+    assert_eq!(snapshot(&folder)[CLI], contents("2.0.0", CLI));
+    assert!(installation.area.stage().is_some());
+    let system = System {
+        auto_update: &|| false,
+        updates_itself: &|| true,
+        held: &|| false,
+        run: &|| panic!("already running the old version"),
+    };
+    drop(begin_on(&system, &installation, true, false, LOCK_WAIT).unwrap());
+    assert_eq!(snapshot(&folder), files_of("1.0.0"));
+    updates.forget_if_off(&installation, &off).unwrap();
+    assert_eq!(update_folder(&folder), ["lock"]);
+}
+
+#[test]
+fn recording_may_start_while_preparation_waits_for_the_lock() {
+    let (folder, installation) = installation();
+    drop(store(&installation));
+    let updates = Updates::new(None);
+    let checks = AtomicU32::new(0);
+    let idle = || checks.fetch_add(1, Ordering::SeqCst) == 0;
+    let on = || checks.load(Ordering::SeqCst) < 2;
+    updates.prepare(&installation, &Host { idle: &idle, auto_update: &on, ..ON }).unwrap();
+    assert_eq!(update_folder(&folder), ["archive.tar.gz", "lock", "state.json"]);
+    assert_eq!(*updates.status(), None);
+    updates.prepare(&installation, &ON).unwrap();
+    assert_eq!(*updates.status(), status(Progress::Ready, "2.0.0"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_never_follows_a_redirected_folder() {
+    use std::os::unix::fs::symlink;
+
+    let (folder, installation) = installation();
+    let other = Folder::new();
+    symlink(&other.0, folder.0.join(".update")).unwrap();
+    assert!(installation.area.lock(Duration::ZERO).is_err());
+    assert_eq!(fs::read_dir(&other.0).unwrap().count(), 0);
+    fs::remove_file(folder.0.join(".update")).unwrap();
+
+    let lock = store(&installation);
+    symlink(&other.0, folder.0.join("licenses/deep")).unwrap();
+    assert!(lock.install(&stage(&installation), &mut no_stop).is_err());
+    assert!(!other.0.join("b.txt").exists());
+    fs::remove_file(folder.0.join("licenses/deep")).unwrap();
+    assert_eq!(snapshot(&folder), files_of("1.0.0"));
+}
+
+#[test]
+fn even_a_start_without_a_stage_holds_the_lock_until_the_claim() {
+    let (_folder, installation) = installation();
+    let system = System {
+        updates_itself: &|| true,
+        auto_update: &|| panic!("no state"),
+        held: &|| panic!("probed the name"),
+        run: &|| panic!("ran the other version"),
+    };
+    let start = |restarted| begin_on(&system, &installation, false, restarted, Duration::ZERO);
+    let guard = start(false).unwrap().unwrap();
+    assert!(matches!(start(false), Err(start::Busy)));
+    assert!(matches!(start(true), Err(start::Busy)));
+    drop(guard);
+    assert!(start(false).unwrap().is_some());
+}
+
+#[test]
+fn an_interrupted_restore_never_overwrites_a_newer_manual_installation() {
+    let (folder, mut installation) = installation();
+    let lock = store(&installation);
+    lock.install(&stage(&installation), &mut no_stop).unwrap();
+    catch_unwind(AssertUnwindSafe(|| lock.put_back(&mut stop_at(1)))).unwrap_err();
+    drop(lock);
+    for (name, bytes) in files_of("3.0.0") {
+        fs::write(folder.0.join(name), bytes).unwrap();
+    }
+    assert!(starts(&folder, false, false));
+    assert_eq!(snapshot(&folder), files_of("3.0.0"));
+    installation.version = version("3.0.0");
+    Updates::new(None).finish(&installation, &ON).unwrap();
+    assert_eq!(update_folder(&folder), ["lock"]);
+}
+
+#[test]
+fn recording_can_interrupt_extraction_in_the_middle_of_a_file() {
+    let (folder, installation) = installation();
+    let lock = lock(&installation);
+    let mut files = entries("2.0.0");
+    files.last_mut().unwrap().2 = vec![42; 512 * 1024];
+    let version = version("2.0.0");
+    lock.store(&version, &archive(&files)).unwrap();
+    let idle = || {
+        !folder
+            .0
+            .join(".update/unpack/licenses/deep/b.txt")
+            .metadata()
+            .is_ok_and(|file| file.len() > 0)
+    };
+    assert!(matches!(lock.unpack_while(&version, &idle), Err(Failure::Interrupted)));
+    assert_eq!(update_folder(&folder), ["archive.tar.gz", "lock", "state.json"]);
+    lock.unpack(&version).unwrap();
+    assert!(installation.area.is_prepared());
+}
+
+#[cfg(windows)]
+#[test]
+fn the_launch_probe_can_retry_a_busy_executable_but_refuses_an_invalid_one() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::System::Diagnostics::Debug::GetThreadErrorMode;
+
+    // SAFETY: This function reads only the calling thread's mode.
+    let mode = || unsafe { GetThreadErrorMode() };
+    let before = mode();
+    files::check_start(Path::new("rustc.exe"), Duration::from_secs(10)).unwrap();
+    assert_eq!(mode(), before);
+    let (_folder, installation) = installation();
+    let program = &installation.program;
+    let busy = File::options().read(true).share_mode(0).open(program).unwrap();
+    assert!(matches!(files::check_start(program, Duration::ZERO), Err(Failure::Io(_))));
+    assert_eq!(mode(), before);
+    drop(busy);
+    assert!(matches!(files::check_start(program, Duration::ZERO), Err(Failure::Refused(_))));
+    assert_eq!(mode(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_redirected_program_stops_the_exchange_before_the_first_change() {
+    let (folder, installation) = installation();
+    let other = Folder::new();
+    let lock = store(&installation);
+    let cli = folder.0.join(CLI);
+    fs::rename(&cli, other.0.join(CLI)).unwrap();
+    std::os::unix::fs::symlink(other.0.join(CLI), &cli).unwrap();
+    let mut steps = 0;
+    assert!(lock
+        .install(&stage(&installation), &mut |_| {
+            steps += 1;
+            Ok(())
+        })
+        .is_err());
+    assert_eq!(steps, 0);
+    assert!(cli.is_symlink());
+    assert_eq!(snapshot(&folder), files_of("1.0.0"));
 }

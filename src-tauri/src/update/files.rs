@@ -40,13 +40,14 @@ const PART: &str = "part";
 const UNPACK: &str = "unpack";
 // Complete when it appears. An exchange moves its files out, so without files it is done.
 const NEW: &str = "new";
+// Renamed from NEW before restoring the first file. Its presence prevents cleanup.
+const RESTORING: &str = "restoring";
 // Links to the files that an exchange replaced.
 const OLD: &str = "old";
 // Empty files that name what an exchange added.
 const ADDED: &str = "added";
 
 const MAX_ATTEMPTS: u32 = 3;
-#[cfg(target_os = "linux")]
 const START_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -72,6 +73,7 @@ impl Stage {
 pub enum Failure {
     // The archive itself is wrong. Another attempt cannot help.
     Refused(String),
+    Interrupted,
     Io(io::Error),
 }
 
@@ -85,6 +87,7 @@ impl fmt::Display for Failure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(reason) => write!(formatter, "The archive was refused: {reason}"),
+            Self::Interrupted => formatter.write_str("Update preparation was interrupted"),
             Self::Io(error) => error.fmt(formatter),
         }
     }
@@ -94,25 +97,60 @@ fn refused(reason: impl fmt::Display) -> Failure {
     Failure::Refused(reason.to_string())
 }
 
+// A disk read can fail partway through a stream. Only format errors rule out this release.
+fn archive_error(error: io::Error) -> Failure {
+    use std::error::Error;
+    let mut cause: &(dyn Error + 'static) = &error;
+    loop {
+        if cause.downcast_ref::<io::Error>().is_some_and(|e| e.raw_os_error().is_some()) {
+            return Failure::Io(error);
+        }
+        let Some(source) = cause.source() else { return refused(error) };
+        cause = source;
+    }
+}
+
 // Tests stop an exchange before any of its steps.
 pub type Step<'a> = &'a mut dyn FnMut(&Path) -> io::Result<()>;
 
 #[derive(Clone)]
 pub struct Area {
     installation: PathBuf,
+    #[cfg(all(windows, test))]
+    pub skip_probe: bool,
 }
 
 impl Area {
     pub fn new(installation: PathBuf) -> Self {
-        Self { installation }
+        Self {
+            installation,
+            #[cfg(all(windows, test))]
+            skip_probe: false,
+        }
     }
 
     fn at(&self, name: &str) -> PathBuf {
-        self.installation.join(FOLDER).join(name)
+        // A trailing separator would make symlink_metadata follow the last link on Linux.
+        let folder = self.installation.join(FOLDER);
+        if name.is_empty() {
+            folder
+        } else {
+            folder.join(name)
+        }
     }
 
     pub fn stage(&self) -> Option<Stage> {
+        check_directory(&self.at("")).ok()?;
+        check_file(&self.at(STATE)).ok()?;
         serde_json::from_slice(&fs::read(self.at(STATE)).ok()?).ok()
+    }
+
+    pub fn restoring(&self) -> bool {
+        self.at(RESTORING).try_exists().unwrap_or(true)
+    }
+
+    pub fn has_backups(&self) -> bool {
+        [OLD, ADDED].iter().any(|name| self.at(name).try_exists().unwrap_or(true))
     }
 
     // Whether files wait for an exchange.
@@ -131,14 +169,18 @@ impl Area {
 
     pub fn lock(&self, wait: Duration) -> io::Result<Locked> {
         fs::create_dir_all(self.at(""))?;
-        let file = OpenOptions::new().create(true).truncate(false).write(true).open(self.at("lock"))?;
+        check_directory(&self.at(""))?;
+        check_file(&self.at("lock"))?;
+        let file =
+            OpenOptions::new().create(true).truncate(false).write(true).open(self.at("lock"))?;
         let end = Instant::now() + wait;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Locked { area: self.clone(), _file: file }),
+                Ok(()) => return Ok(Locked { area: self.clone(), file }),
                 Err(TryLockError::WouldBlock) if Instant::now() < end => {
                     sleep(Duration::from_millis(50));
                 }
+                Err(TryLockError::WouldBlock) => return Err(ErrorKind::WouldBlock.into()),
                 Err(error) => return Err(error.into()),
             }
         }
@@ -148,15 +190,34 @@ impl Area {
 // Whatever writes into the update folder or exchanges files needs this.
 pub struct Locked {
     area: Area,
-    _file: File,
+    #[cfg_attr(windows, allow(dead_code))]
+    file: File,
 }
 
 impl Locked {
+    pub fn check_space(&self, bytes: u64, recording: bool) -> io::Result<()> {
+        #[cfg(windows)]
+        let free = crate::disk::available(&self.area.installation)?;
+        #[cfg(target_os = "linux")]
+        let free = crate::disk::available(&self.file)?;
+        if !crate::disk::room_for_update(free, bytes, recording) {
+            return Err(io::Error::new(
+                ErrorKind::StorageFull,
+                "Too little free space to prepare the update",
+            ));
+        }
+        Ok(())
+    }
+
     // Replaces everything that was prepared before.
     pub fn store(&self, version: &Version, archive: &[u8]) -> io::Result<()> {
         self.forget()?;
         self.write(ARCHIVE, archive)?;
-        self.save(&Stage { version: version.clone(), attempts: 0, starts: 0 })
+        self.save(&Stage { version: version.clone(), attempts: 0, starts: 0 }).inspect_err(|_| {
+            if self.area.stage().is_none() {
+                let _ = remove(&self.area.at(ARCHIVE));
+            }
+        })
     }
 
     pub fn give_up(&self, version: &Version) -> io::Result<()> {
@@ -167,10 +228,19 @@ impl Locked {
         self.save(&Stage { starts: stage.starts + 1, ..stage.clone() })
     }
 
+    // Only after a later version was installed by hand.
+    pub fn discard_restore(&self) -> io::Result<()> {
+        remove(&self.area.at(RESTORING))
+    }
+
     // After this, the old version is never put back, whatever happens to its other files. A rename
     // is one step, needs no space and works while the old program still runs.
     pub fn keep_new_version(&self) -> io::Result<()> {
+        if self.area.restoring() {
+            return Err(io::Error::other("The previous version is still being restored"));
+        }
         if self.area.has_old_program() {
+            check_directory(&self.area.at(OLD))?;
             let program = Path::new(OLD).join(PROGRAM);
             replace(&self.area.at("").join(&program), &self.area.at(PART))?;
             sync_folders(&self.area.at(""), &[program])?;
@@ -185,16 +255,18 @@ impl Locked {
     fn write(&self, name: &str, contents: &[u8]) -> io::Result<()> {
         let temporary = self.area.at(PART);
         remove(&temporary)?;
-        write_synced(&temporary, contents, false)?;
-        replace(&temporary, &self.area.at(name))?;
+        write_synced(&temporary, contents)
+            .and_then(|()| replace(&temporary, &self.area.at(name)))
+            .inspect_err(|_| {
+                let _ = remove(&temporary);
+            })?;
         sync_folders(&self.area.at(""), &[PathBuf::from(name)])
     }
 
-    // Drops an update that is not installed. What a stopped exchange has replaced goes back first, so
-    // that no files of two versions stay.
+    // Only startup can restore files. A running app may still need them for a recording.
     pub fn forget(&self) -> io::Result<()> {
-        if !self.area.is_exchanged() {
-            self.put_back(&mut |_| Ok(()))?;
+        if self.area.has_backups() {
+            return Err(io::Error::other("The exchange must finish at the next start"));
         }
         self.clear()
     }
@@ -227,13 +299,35 @@ impl Locked {
     }
 
     pub fn unpack(&self, version: &Version) -> Result<(), Failure> {
+        self.unpack_while(version, &|| true)
+    }
+
+    pub fn unpack_while(&self, version: &Version, idle: &dyn Fn() -> bool) -> Result<(), Failure> {
+        if self.area.restoring() {
+            return Err(io::Error::other("The previous version is still being restored").into());
+        }
         self.discard_new()?;
-        let archive = fs::read(self.area.at(ARCHIVE))?;
+        self.unpack_archive(version, idle).inspect_err(|_| {
+            let _ = remove(&self.area.at(UNPACK));
+        })
+    }
+
+    fn unpack_archive(&self, version: &Version, idle: &dyn Fn() -> bool) -> Result<(), Failure> {
+        check_file(&self.area.at(ARCHIVE))?;
+        let archive = io::BufReader::new(File::open(self.area.at(ARCHIVE))?);
         let folder = self.area.at(UNPACK);
         fs::create_dir(&folder)?;
-        extract(&archive, &format!("pxlspool-{version}-{SYSTEM}"), &folder)?;
-        #[cfg(target_os = "linux")]
-        check_start(&folder.join(PROGRAM), START_LIMIT)?;
+        let check = || if idle() { Ok(()) } else { Err(Failure::Interrupted) };
+        self.extract(archive, &format!("pxlspool-{version}-{SYSTEM}"), &folder, &check)?;
+        check()?;
+        #[cfg(all(windows, test))]
+        let probe = !self.area.skip_probe;
+        #[cfg(not(all(windows, test)))]
+        let probe = true;
+        if probe {
+            check_start(&folder.join(PROGRAM), START_LIMIT)?;
+        }
+        check()?;
         sync_folders(&folder, &files_below(&folder)?)?;
         replace(&folder, &self.area.at(NEW))?;
         Ok(sync_folders(&self.area.at(""), &[PathBuf::from(NEW)])?)
@@ -241,6 +335,9 @@ impl Locked {
 
     // Counts the attempt, then exchanges all files or none.
     pub fn install(&self, stage: &Stage, step: Step) -> Result<(), Failure> {
+        if self.area.restoring() {
+            self.put_back(&mut |_| Ok(()))?;
+        }
         self.save(&Stage { attempts: stage.attempts + 1, ..stage.clone() })?;
         if !self.area.is_prepared() {
             self.unpack(&stage.version).inspect_err(|error| {
@@ -266,16 +363,26 @@ impl Locked {
             }
         }
         let mut files = files_below(&new)?;
+        // Refuse redirected or non-file destinations before replacing anything. A backup
+        // of a link would prevent the rollback from reading the rest of the backups.
+        for file in &files {
+            check_target(&self.area.installation, file)?;
+            check_target(&self.area.at(""), &Path::new(OLD).join(file))?;
+            check_target(&self.area.at(""), &Path::new(ADDED).join(file))?;
+        }
         files.sort_by_key(|file| order(file));
         for file in &files {
             let public = self.area.installation.join(file);
             step(file)?;
-            if public.try_exists()? {
+            let backup = if public.try_exists()? {
                 link(&public, &old.join(file))?;
+                OLD
             } else {
                 create_parent(&added.join(file))?;
                 File::create(added.join(file))?;
-            }
+                ADDED
+            };
+            sync_folders(&self.area.at(""), &[Path::new(backup).join(file)])?;
             step(file)?;
             create_parent(&public)?;
             replace(&new.join(file), &public)?;
@@ -283,18 +390,23 @@ impl Locked {
         sync_folders(&self.area.installation, &files)
     }
 
-    // The way back. A stop in between unpacks the archive again: what is left of the prepared files
-    // cannot tell which ones are back. The program goes first, because the next start must find the
-    // old one, which goes on from there. This process can be the new program itself.
+    // Restore the program first so the next launch can resume with the old version.
+    // A backup disappears only once the corresponding public file has been restored.
     pub fn put_back(&self, step: Step) -> io::Result<()> {
-        self.discard_new()?;
+        let restoring = self.area.at(RESTORING);
+        if self.area.at(NEW).try_exists()? {
+            replace(&self.area.at(NEW), &restoring)?;
+            sync_folders(&self.area.at(""), &[PathBuf::from(RESTORING)])?;
+        }
         let [old, added, unpack] = [OLD, ADDED, UNPACK].map(|name| self.area.at(name));
         let mut files = files_below(&old)?;
         files.sort_by_key(|file| std::cmp::Reverse(order(file)));
         let mut result = Ok(());
         for file in &files {
             step(file)?;
+            check_parents(&self.area.installation, file)?;
             let public = self.area.installation.join(file);
+            check_parents(&self.area.at(""), &Path::new(UNPACK).join(file))?;
             // Windows replaces the file of a running program only if it has a second link.
             let _ = link(&public, &unpack.join(file));
             let restored = replace(&old.join(file), &public);
@@ -306,69 +418,118 @@ impl Locked {
         }
         for file in files_below(&added)? {
             step(&file)?;
-            remove(&self.area.installation.join(&file))?;
+            check_parents(&self.area.installation, &file)?;
+            if let Err(error) = fs::remove_file(self.area.installation.join(&file)) {
+                if error.kind() != ErrorKind::NotFound {
+                    return Err(error);
+                }
+            }
             remove(&added.join(&file))?;
         }
         sync_folders(&self.area.installation, &files)?;
         // A file still in use goes with the next update.
         let _ = remove(&unpack);
-        result
+        result?;
+        remove(&old)?;
+        remove(&added)?;
+        remove(&restoring)
     }
-}
 
-fn extract(archive: &[u8], top: &str, folder: &Path) -> Result<(), Failure> {
-    let mut archive = tar::Archive::new(GzDecoder::new(archive));
-    for entry in archive.entries().map_err(refused)? {
-        let mut entry = entry.map_err(refused)?;
-        let name = entry.path().map_err(refused)?.into_owned();
-        let mut parts = name.components();
-        let inside = parts.next() == Some(Component::Normal(top.as_ref()));
-        // Look at the rest by itself: on Windows, C:x is a name behind a folder and a drive in front.
-        let path = parts.as_path();
-        if !inside || !path.components().all(|part| matches!(part, Component::Normal(_))) {
-            return Err(refused(format!("{} is not inside {top}", name.display())));
-        }
-        let target = folder.join(path);
-        match entry.header().entry_type() {
-            EntryType::Directory => fs::create_dir_all(target)?,
-            EntryType::Regular => {
-                let mut contents = Vec::new();
-                entry.read_to_end(&mut contents).map_err(refused)?;
-                create_parent(&target)?;
-                let program = [PROGRAM, CLI].iter().any(|name| path == Path::new(name));
-                write_synced(&target, &contents, program).map_err(|error| match error.kind() {
-                    ErrorKind::AlreadyExists => refused(format!("{} occurs twice", name.display())),
-                    _ => error.into(),
-                })?;
+    fn extract(
+        &self,
+        archive: impl Read,
+        top: &str,
+        folder: &Path,
+        check: &dyn Fn() -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let mut archive = tar::Archive::new(GzDecoder::new(archive));
+        let mut buffer = vec![0; 128 * 1024];
+        for entry in archive.entries().map_err(archive_error)? {
+            check()?;
+            let mut entry = entry.map_err(archive_error)?;
+            let name = entry.path().map_err(archive_error)?.into_owned();
+            let mut parts = name.components();
+            let inside = parts.next() == Some(Component::Normal(top.as_ref()));
+            // Look at the rest by itself: on Windows, C:x is a name behind a folder and a drive in front.
+            let path = parts.as_path();
+            if !inside || !path.components().all(|part| matches!(part, Component::Normal(_))) {
+                return Err(refused(format!("{} is not inside {top}", name.display())));
             }
-            _ => return Err(refused(format!("{} is no file and no folder", name.display()))),
+            let target = folder.join(path);
+            match entry.header().entry_type() {
+                EntryType::Directory => fs::create_dir_all(target)?,
+                EntryType::Regular => {
+                    self.check_space(entry.size(), false)?;
+                    create_parent(&target)?;
+                    let program = [PROGRAM, CLI].iter().any(|name| path == Path::new(name));
+                    let mut file =
+                        File::create_new(&target).map_err(|error| match error.kind() {
+                            ErrorKind::AlreadyExists => {
+                                refused(format!("{} occurs twice", name.display()))
+                            }
+                            _ => error.into(),
+                        })?;
+                    loop {
+                        check()?;
+                        let read = entry.read(&mut buffer).map_err(archive_error)?;
+                        if read == 0 {
+                            break;
+                        }
+                        file.write_all(&buffer[..read])?;
+                    }
+                    sync_file(file, program)?;
+                }
+                _ => return Err(refused(format!("{} is no file and no folder", name.display()))),
+            }
         }
-    }
-    // Reading to the end checks the checksum.
-    io::copy(&mut archive.into_inner(), &mut io::sink()).map_err(refused)?;
-    match REQUIRED.iter().find(|name| !folder.join(name).is_file()) {
-        Some(name) => Err(refused(format!("{name} is missing"))),
-        None => Ok(()),
+        // Reading to the end checks the checksum.
+        let mut gzip = archive.into_inner();
+        loop {
+            check()?;
+            if gzip.read(&mut buffer).map_err(archive_error)? == 0 {
+                break;
+            }
+        }
+        match REQUIRED.iter().find(|name| !folder.join(name).is_file()) {
+            Some(name) => Err(refused(format!("{name} is missing"))),
+            None => Ok(()),
+        }
     }
 }
 
-// Linux replaces the running process with the new program. By the time that fails because a library
-// is missing or too old, nothing could put the old program back.
-#[cfg(target_os = "linux")]
+// Missing libraries can stop the new program before it counts a failed start on either platform.
 pub fn check_start(program: &Path, limit: Duration) -> Result<(), Failure> {
     use std::process::{Command, Stdio};
 
     let mut command = Command::new(program);
     command.arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // Without this process nobody would end a program that hangs.
+    #[cfg(target_os = "linux")]
     crate::recording::kill_with_this_thread(&mut command);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     let end = Instant::now() + limit;
     let mut child = loop {
-        match command.spawn() {
+        #[cfg(windows)]
+        let started = start_without_dialog(&mut command);
+        #[cfg(target_os = "linux")]
+        let started = command.spawn();
+        match started {
             Ok(child) => break child,
             // Another thread is starting a process, which still holds the file open for writing.
             Err(error) if error.kind() == ErrorKind::ExecutableFileBusy && Instant::now() < end => {
                 sleep(Duration::from_millis(10));
+            }
+            #[cfg(windows)]
+            Err(error)
+                if error.kind() == ErrorKind::PermissionDenied
+                    || matches!(error.raw_os_error(), Some(32 | 33)) =>
+            {
+                return Err(error.into())
             }
             Err(error) => return Err(refused(format!("{PROGRAM} does not start here: {error}"))),
         }
@@ -383,10 +544,31 @@ pub fn check_start(program: &Path, limit: Duration) -> Result<(), Failure> {
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
+                #[cfg(windows)]
+                return Err(io::Error::new(ErrorKind::TimedOut, "Update launch timed out").into());
+                #[cfg(target_os = "linux")]
                 return Err(refused(format!("{PROGRAM} hangs here")));
             }
         }
     }
+}
+
+// CreateProcess can wait for a modal error dialog even before it returns a child handle.
+#[cfg(windows)]
+fn start_without_dialog(command: &mut std::process::Command) -> io::Result<std::process::Child> {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        GetThreadErrorMode, SetThreadErrorMode, SEM_FAILCRITICALERRORS,
+    };
+
+    // SAFETY: These calls affect only this thread and need no output pointer.
+    let previous = unsafe { GetThreadErrorMode() };
+    if unsafe { SetThreadErrorMode(previous | SEM_FAILCRITICALERRORS, std::ptr::null_mut()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let child = command.spawn();
+    // SAFETY: Restore this thread's own mode before returning to the caller.
+    unsafe { SetThreadErrorMode(previous, std::ptr::null_mut()) };
+    child
 }
 
 fn order(file: &Path) -> u8 {
@@ -399,15 +581,67 @@ fn order(file: &Path) -> u8 {
     }
 }
 
+fn check_target(root: &Path, file: &Path) -> io::Result<()> {
+    check_parents(root, file)?;
+    check_file(&root.join(file))
+}
+
+fn check_file(path: &Path) -> io::Result<()> {
+    match metadata(path) {
+        Ok(entry) if entry.is_file() => Ok(()),
+        Ok(_) => Err(io::Error::other(format!("{} is not a regular file", path.display()))),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other(format!("{} is redirected", path.display())));
+        }
+    }
+    Ok(metadata)
+}
+
+fn check_directory(path: &Path) -> io::Result<()> {
+    if metadata(path)?.is_dir() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("{} is not a directory", path.display())))
+    }
+}
+
+fn check_parents(root: &Path, file: &Path) -> io::Result<()> {
+    let mut path = root.to_owned();
+    for part in file.parent().unwrap().components() {
+        path.push(part);
+        match check_directory(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => break,
+            result => result?,
+        }
+    }
+    Ok(())
+}
+
 fn files_below(folder: &Path) -> io::Result<Vec<PathBuf>> {
     fn collect(folder: &Path, path: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
-        for entry in fs::read_dir(folder.join(path))? {
+        let dir = if path.as_os_str().is_empty() { folder.to_owned() } else { folder.join(path) };
+        check_directory(&dir)?;
+        for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = path.join(entry.file_name());
-            if entry.file_type()?.is_dir() {
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
                 collect(folder, &path, files)?;
-            } else {
+            } else if kind.is_file() {
                 files.push(path);
+            } else {
+                return Err(io::Error::other("Unexpected link in the update"));
             }
         }
         Ok(())
@@ -457,9 +691,13 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
-fn write_synced(path: &Path, contents: &[u8], program: bool) -> io::Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+fn write_synced(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut file = File::create_new(path)?;
     file.write_all(contents)?;
+    sync_file(file, false)
+}
+
+fn sync_file(file: File, program: bool) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;

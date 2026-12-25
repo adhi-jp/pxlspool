@@ -312,8 +312,12 @@ fn hotkey_handler(app: &tauri::AppHandle, shortcut: &Shortcut, event: ShortcutEv
 
 // Claims the CLI endpoint before Tauri and settings start. A second launch hands off to the owner.
 // On Windows, endpoint failures allow the existing fallback launch without CLI control.
-fn claim_instance(background: bool, identifier: &str) -> Option<ipc::Listener> {
-    let endpoint = match ipc::listen() {
+fn claim_instance(
+    background: bool,
+    identifier: &str,
+    claim: Result<ipc::Listener, ipc::ListenError>,
+) -> Option<ipc::Listener> {
+    let endpoint = match claim {
         Ok(listener) => return Some(listener),
         Err(ipc::ListenError::NameTaken(endpoint)) => endpoint,
         #[cfg(windows)]
@@ -333,7 +337,12 @@ fn claim_instance(background: bool, identifier: &str) -> Option<ipc::Listener> {
     if background {
         std::process::exit(0);
     }
-    match ipc::show_running_instance(&endpoint) {
+    handle_handoff(identifier, ipc::show_running_instance(&endpoint));
+    None
+}
+
+fn handle_handoff(identifier: &str, handoff: ipc::Handoff) {
+    match handoff {
         ipc::Handoff::Shown => std::process::exit(0),
         #[cfg(windows)]
         ipc::Handoff::OtherOwner => {
@@ -341,7 +350,6 @@ fn claim_instance(background: bool, identifier: &str) -> Option<ipc::Listener> {
                 "Did not connect because the pxlspool pipe belongs to another user. \
                  The app cannot be controlled from the CLI"
             );
-            None
         }
         #[cfg(target_os = "linux")]
         ipc::Handoff::OtherOwner => {
@@ -399,11 +407,18 @@ pub fn run() {
     let identifier = &context.config().identifier;
     let installation =
         update::Installation::find(context.config(), &context.package_info().version);
-    let update_lock = installation.as_ref().and_then(|installation| {
+    let Ok(update_lock) = installation.as_ref().map_or(Ok(None), |installation| {
         update::start::begin(installation, &arguments, || settings::auto_update_at_launch(identifier))
-    });
-    let listener = claim_instance(background, identifier);
+    }) else {
+        // A concurrent exchange still owns the installation. Never claim its name.
+        if !background {
+            handle_handoff(identifier, ipc::show_current_instance());
+        }
+        return;
+    };
+    let claim = ipc::listen();
     drop(update_lock);
+    let listener = claim_instance(background, identifier, claim);
     let claimed = listener.is_some();
     // A background instance without a listener could never receive a command.
     if background && listener.is_none() {

@@ -131,6 +131,8 @@ export function checkDiagnostics(assert) {
     ]),
     [fromRust(update, "Cannot restart while recording"), "録画中は再起動できません。"],
     [fromRust(update, "Could not start the new version: {detail}", errorDetail), `新しいバージョンを起動できませんでした: ${errorDetail}`],
+    [fromRust(update, "Could not start the new version: {detail}", fromRust(update, "No update is ready")), "更新の準備ができていないため、再起動できません。"],
+    [fromRust(update, "Could not start the new version: {detail}", fromRust(update, "pxlspool is closing")), "pxlspool の終了処理中は再起動できません。"],
     [fromRust(update, "Could not open the release page: {error}", errorDetail), `ダウンロードページを開けませんでした: ${errorDetail}`],
     [oldWindows, oldWindowsJa],
     [`Could not start recording: ${oldWindows}`, `録画を開始できませんでした: ${oldWindowsJa}`],

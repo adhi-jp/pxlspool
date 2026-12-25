@@ -11,6 +11,8 @@ const exactMessages = new Map([
   ["Resize the two-pixel window before recording lossless video", "1×2 または 2×1 ピクセルのウィンドウは、サイズを変更してからロスレスで録画してください。"],
   ["Not recording", "録画中ではありません。"],
   ["Cannot restart while recording", "録画中は再起動できません。"],
+  ["Could not start the new version: No update is ready", "更新の準備ができていないため、再起動できません。"],
+  ["Could not start the new version: pxlspool is closing", "pxlspool の終了処理中は再起動できません。"],
   ["Cannot start recording because the app is closing", "アプリの終了処理中のため、録画を開始できません。"],
   ["Select a recording target before using the hotkey", "ホットキーを使う前に録画対象を選択してください。"],
   ["The region width and height must be even numbers of 2 or more", "録画範囲の幅と高さは、2 以上の偶数にしてください。"],

@@ -5,6 +5,7 @@ mod files;
 mod registry;
 pub mod start;
 
+use std::cell::Cell;
 use std::fmt::Display;
 use std::future::{poll_fn, Future};
 use std::path::PathBuf;
@@ -164,11 +165,17 @@ impl Updates {
     // started that one, can still be ending and keep their files in use.
     fn finish(&self, installation: &Installation, host: &Host) -> Result<(), String> {
         let area = &installation.area;
-        if area.stage().is_none_or(|stage| stage.version > installation.version) {
+        let Some(stage) = area.stage() else { return Ok(()) };
+        if stage.version > installation.version {
             return Ok(());
         }
         // The setup is done, so first of all nothing may take this version back.
-        let kept = area.lock(LOCK_WAIT).and_then(|lock| lock.keep_new_version());
+        let kept = area.lock(LOCK_WAIT).and_then(|lock| {
+            if stage.version < installation.version && host.installs {
+                lock.discard_restore()?;
+            }
+            lock.keep_new_version()
+        });
         kept.map_err(|error| format!("Could not keep the new version: {error}"))?;
         if !host.installs {
             return Ok(());
@@ -204,22 +211,48 @@ impl Updates {
 
     fn check(&self, installation: &Installation, host: &Host, updater: &Updater) -> Result<(), String> {
         let area = &installation.area;
-        // An update from an earlier run needs no network.
-        self.prepare(installation, host)?;
+        // Only another start can finish a failed exchange. Keep the files it needs.
+        if host.installs && (area.restoring() || area.has_backups()) {
+            if let Some(stage) = area.stage() {
+                self.show(Progress::Available, &stage.version);
+                return Ok(());
+            }
+        }
+        // Prepare an earlier download offline. A retryable failure must not prevent
+        // discovery of a newer release that could replace it.
+        let prepared = self.prepare(installation, host);
         let Some(found) = self.unless_switched_off(host, updater.check()) else { return Ok(()) };
-        let Some(update) = found.map_err(text)? else { return Ok(()) };
+        let Some(update) = found.map_err(text)? else {
+            if !host.installs || area.stage().is_none() {
+                *self.status() = None;
+            }
+            return prepared;
+        };
         let version = Version::parse(&update.version).map_err(text)?;
-        if host.installs && area.stage().is_some_and(|stage| stage.version == version) {
+        if host.installs && area.stage().is_some_and(|stage| stage.version >= version) {
+            return prepared;
+        }
+        // A manual download must not hide the version the next launch will install.
+        let offer_download = || {
+            let mut status = self.status();
+            if status.as_ref().is_none_or(|status| status.state != Progress::Ready) {
+                *status = Some(Status { state: Progress::Available, version: version.to_string() });
+            }
+        };
+        if !host.installs
+            || area.lock(LOCK_WAIT).and_then(|lock| lock.check_space(0, !(host.idle)())).is_err()
+        {
+            offer_download();
             return Ok(());
         }
-        if !host.installs || area.lock(LOCK_WAIT).is_err() {
-            self.show(Progress::Available, &version);
-            return Ok(());
-        }
-        let download = update.download(|_, _| {}, || {});
-        let archive = match self.unless_switched_off(host, download) {
+        let archive = match self.unless_switched_off(host, download(&update)) {
             None => return Ok(()),
-            Some(Ok(archive)) => archive,
+            Some(Ok(Some(archive))) => archive,
+            Some(Ok(None)) => {
+                log_error!("The download of pxlspool {version} is too large");
+                offer_download();
+                return Ok(());
+            }
             Some(Err(
                 error @ (UpdaterError::Minisign(_)
                 | UpdaterError::Base64(_)
@@ -227,7 +260,7 @@ impl Updates {
                 | UpdaterError::SignedVersionMismatch { .. }),
             )) => {
                 log_error!("The signature of pxlspool {version} is wrong: {error}");
-                self.show(Progress::Available, &version);
+                offer_download();
                 return Ok(());
             }
             Some(Err(error)) => return Err(text(error)),
@@ -236,9 +269,14 @@ impl Updates {
         if !(host.auto_update)() {
             return Ok(());
         }
+        if lock.check_space(archive.len() as u64, !(host.idle)()).is_err() {
+            offer_download();
+            return Ok(());
+        }
         *self.status() = None;
         lock.store(&version, &archive).map_err(text)?;
         drop(lock);
+        drop(archive);
         self.prepare(installation, host)
     }
 
@@ -247,24 +285,32 @@ impl Updates {
         let area = &installation.area;
         let Some(stage) = area.stage().filter(|_| host.installs) else { return Ok(()) };
         if !stage.given_up() && !area.is_prepared() {
-            while !(host.idle)() {
+            loop {
                 if !(host.auto_update)() {
                     return Ok(());
                 }
-                self.wait(IDLE_INTERVAL);
-            }
-            let lock = area.lock(LOCK_WAIT).map_err(text)?;
-            if !(host.auto_update)() {
-                return Ok(());
-            }
-            match lock.unpack(&stage.version) {
-                Ok(()) => {}
-                Err(Failure::Io(error)) => return Err(text(error)),
-                Err(error) => {
-                    log_error!("Could not prepare pxlspool {}: {error}", stage.version);
-                    lock.give_up(&stage.version).map_err(text)?;
-                    self.show(Progress::Available, &stage.version);
-                    return Ok(());
+                if !(host.idle)() {
+                    self.wait(IDLE_INTERVAL);
+                    continue;
+                }
+                let lock = area.lock(LOCK_WAIT).map_err(text)?;
+                let idle = || (host.idle)() && (host.auto_update)();
+                if !idle() {
+                    continue;
+                }
+                match lock.unpack_while(&stage.version, &idle) {
+                    Ok(()) => break,
+                    Err(Failure::Interrupted) => continue,
+                    Err(Failure::Io(error)) => {
+                        self.show(Progress::Available, &stage.version);
+                        return Err(text(error));
+                    }
+                    Err(error) => {
+                        log_error!("Could not prepare pxlspool {}: {error}", stage.version);
+                        lock.give_up(&stage.version).map_err(text)?;
+                        self.show(Progress::Available, &stage.version);
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -296,6 +342,28 @@ impl Updates {
             None
         })
     }
+}
+
+// The plugin buffers the entire archive for verification. Its progress callback cannot
+// cancel a download, so stop at the next poll boundary. Several chunks can arrive per poll.
+async fn download(update: &tauri_plugin_updater::Update) -> Result<Option<Vec<u8>>, UpdaterError> {
+    const LIMIT: u64 = 256 * 1024 * 1024;
+    let mut received = 0u64;
+    let too_large = Cell::new(false);
+    let progress = |bytes: usize, total: Option<u64>| {
+        received = received.saturating_add(bytes as u64);
+        too_large.set(received > LIMIT || total.is_some_and(|size| size > LIMIT));
+    };
+    let mut download = pin!(update.download(progress, || {}));
+    poll_fn(|context| {
+        let result = download.as_mut().poll(context);
+        if too_large.get() {
+            Poll::Ready(Ok(None))
+        } else {
+            result.map(|result| result.map(Some))
+        }
+    })
+    .await
 }
 
 fn text(error: impl Display) -> String {
@@ -355,7 +423,8 @@ pub fn open_release_page() -> Result<(), String> {
 
 #[tauri::command(async)]
 pub fn restart_for_update(app: AppHandle, updates: State<'_, Updates>) -> Result<(), String> {
-    let Some(installation) = updates.ready() else {
+    let ready = || updates.ready().filter(|_| app.state::<SettingsState>().lock().auto_update);
+    let Some(installation) = ready() else {
         return Err(not_started("No update is ready"));
     };
     let recording = app.state::<RecordingState>();
@@ -364,7 +433,12 @@ pub fn restart_for_update(app: AppHandle, updates: State<'_, Updates>) -> Result
     }
     let mut command = Command::new(&installation.program);
     command.arg(start::RESTARTED_ARG);
-    hand_over(command, || recording.begin_closing_if_idle())?;
+    hand_over(command, || {
+        if ready().is_none() {
+            return Err(not_started("No update is ready"));
+        }
+        recording.begin_closing_if_idle().map_err(|_| RECORDING.to_string())
+    })?;
     crate::close_from_cli(&app);
     Ok(())
 }
@@ -382,22 +456,19 @@ fn hand_over(
     begin_closing: impl FnOnce() -> Result<bool, String>,
 ) -> Result<(), String> {
     let mut child = command.stdin(Stdio::piped()).spawn().map_err(not_started)?;
-    let mut pipe = child.stdin.take();
-    let refusal = match begin_closing() {
+    let mut pipe = child.stdin.take().expect("piped stdin");
+    // The child still waits for EOF. A broken pipe must leave this process usable.
+    let sent = std::io::Write::write_all(&mut pipe, &[1]).map_err(not_started);
+    let refusal = match sent.and_then(|()| begin_closing()) {
         Ok(true) => {
             #[cfg(windows)]
             allow_foreground(child.id());
-            if let Some(pipe) = &mut pipe {
-                if let Err(error) = std::io::Write::write_all(pipe, &[1]) {
-                    log_error!("Could not reach the new pxlspool: {error}");
-                }
-            }
             // Only the end of this process closes the pipe.
             std::mem::forget(pipe);
             return Ok(());
         }
         Ok(false) => not_started("pxlspool is closing"),
-        Err(_) => RECORDING.to_string(),
+        Err(error) => error,
     };
     let _ = child.kill();
     let _ = child.wait();

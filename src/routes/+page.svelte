@@ -323,6 +323,10 @@
   let elapsedTimer: ReturnType<typeof setInterval> | undefined;
   let statusTimer: ReturnType<typeof setInterval> | undefined;
   let polling = false;
+  let pollingUpdate = false;
+  // The checkbox changes before the save completes. Poll using the last saved setting.
+  let updatesEnabled = false;
+  let updateOperation = 0;
   let recordingOperation = 0;
   // A number for ignoring a window list that a newer request has replaced.
   let windowRequest = 0;
@@ -418,7 +422,7 @@
     }
     systemLocale = resolveLocale(await localeRequest);
     languageReady = true;
-    void pollUpdateStatus();
+    setUpdatesEnabled(settingsLoaded && settings.auto_update);
 
     // Clear any capture state left over from before the reload.
     try {
@@ -764,6 +768,7 @@
 
     try {
       await invoke("update_settings", { settings: { ...settings } });
+      setUpdatesEnabled(next.auto_update);
       if (next.hotkey_enabled !== previous.hotkey_enabled) hotkeyError = "";
     } catch (error) {
       const saveError = formatError(error);
@@ -778,6 +783,7 @@
         } else {
           replaceSettings({ ...savedSettings, language: previous.language });
         }
+        setUpdatesEnabled(savedSettings.auto_update);
       } catch (reloadError) {
         settingsError = { saveError, reloadError: formatError(reloadError) };
       }
@@ -812,16 +818,19 @@
   }
 
   async function restartForUpdate(button: HTMLButtonElement) {
+    if (disposed || !updatesEnabled) return;
+    const operation = updateOperation;
     const returnFocus = focusedOrNull(button);
     busy = true;
     updateError = "";
     try {
       await invoke("restart_for_update");
     } catch (error) {
-      updateError = formatError(error);
+      if (isCurrentUpdateOperation(operation)) updateError = formatError(error);
     } finally {
       busy = false;
     }
+    if (!isCurrentUpdateOperation(operation)) return;
     await restoreFocus(() => button, returnFocus);
     await tick();
     // The returned focus can scroll the error out of a small window.
@@ -830,11 +839,13 @@
 
   // This does not set busy, because a recording must stay stoppable meanwhile.
   async function openReleasePage() {
+    if (disposed || !updatesEnabled) return;
+    const operation = updateOperation;
     updateError = "";
     try {
       await invoke("open_release_page");
     } catch (error) {
-      updateError = formatError(error);
+      if (isCurrentUpdateOperation(operation)) updateError = formatError(error);
     }
   }
 
@@ -890,11 +901,35 @@
     }
   }
 
+  function setUpdatesEnabled(enabled: boolean) {
+    if (disposed || updatesEnabled === enabled) return;
+    updatesEnabled = enabled;
+    updateOperation++;
+    if (enabled) {
+      void pollUpdateStatus();
+    } else {
+      update = null;
+      updateError = "";
+    }
+  }
+
+  function isCurrentUpdateOperation(operation: number) {
+    return !disposed && operation === updateOperation;
+  }
+
   async function pollUpdateStatus() {
+    if (disposed || !updatesEnabled || pollingUpdate) return;
+    pollingUpdate = true;
+    const operation = updateOperation;
     try {
-      update = await invoke<UpdateStatus | null>("update_status");
+      const status = await invoke<UpdateStatus | null>("update_status");
+      if (isCurrentUpdateOperation(operation)) update = status;
     } catch {
       // Keep the last answer. The next poll asks again.
+    } finally {
+      pollingUpdate = false;
+      // If reenabled during this request, fetch fresh status as soon as it finishes.
+      if (operation !== updateOperation) void pollUpdateStatus();
     }
   }
 

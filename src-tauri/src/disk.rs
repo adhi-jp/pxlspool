@@ -13,6 +13,13 @@ const RESERVE_SECONDS: u64 = 5;
 // Another program can take many gigabytes at once, for example to copy a file. That is no rate.
 const FASTEST_LOSS: u64 = 200_000_000;
 
+// A background write can count towards the recording drive's measured loss for a second.
+pub(crate) fn room_for_update(free: u64, bytes: u64, recording: bool) -> bool {
+    // Even if idle now, a recording can start before the write finishes.
+    let loss = if recording { FASTEST_LOSS } else { bytes.min(FASTEST_LOSS) };
+    free.saturating_sub(bytes) >= RESERVE_BYTES + loss * RESERVE_SECONDS
+}
+
 #[derive(Default)]
 struct Space {
     last: Option<(u64, Instant)>,
@@ -98,6 +105,16 @@ mod tests {
     use std::sync::mpsc;
 
     const MB: u64 = 1_000_000;
+
+    #[test]
+    fn updates_leave_room_for_recording_and_finalization() {
+        assert!(room_for_update(1_070 * MB, 6 * MB, true));
+        assert!(!room_for_update(1_070 * MB - 1, 6 * MB, true));
+        assert!(room_for_update(100 * MB, 6 * MB, false));
+        assert!(!room_for_update(100 * MB - 1, 6 * MB, false));
+        assert!(room_for_update(1_364 * MB, 300 * MB, false));
+        assert!(!room_for_update(1_364 * MB - 1, 300 * MB, false));
+    }
 
     #[test]
     fn the_reserve_covers_five_seconds_of_the_faster_of_both_rates() {

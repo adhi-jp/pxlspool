@@ -34,7 +34,7 @@ pub struct PipeEndpoint {
 }
 
 impl PipeEndpoint {
-    fn current() -> std::io::Result<Self> {
+    pub(super) fn current() -> std::io::Result<Self> {
         let user = UserSid::current()?;
         let name = pipe_name(&user);
         Ok(Self { user, name })
