@@ -75,7 +75,8 @@ impl VideoEnd {
         let mut observed = self.advance(now);
         *self.at.get_or_init(|| {
             observed.reason = reason;
-            now
+            // Another thread may have accepted a frame since we read the clock.
+            observed.last.unwrap_or(now)
         })
     }
 
@@ -2036,6 +2037,26 @@ mod tests {
         let waiting = record(Script { first_frame: 60_000, stop: 70_000, sleep_at: Some(600), ..Script::default() });
         assert_eq!(waiting.runs, []);
         assert_eq!(waiting.errors, [""; 0]);
+    }
+
+    #[test]
+    fn a_delayed_stop_cannot_retract_an_accepted_frame() {
+        let stop = Instant::now();
+        let frame = stop + Duration::from_millis(1);
+        let later = frame + Duration::from_millis(1);
+
+        let end = VideoEnd::default();
+        assert_eq!(end.observe(frame), None);
+        assert_eq!(end.end(stop, Some("first reason")), frame);
+        assert_eq!(end.observe(later), Some(&frame));
+        assert_eq!(end.end(later, Some("later reason")), frame);
+        assert_eq!(end.reason(), Some("first reason"));
+
+        let end = VideoEnd::default();
+        assert_eq!(end.end(stop, None), stop);
+        assert_eq!(end.observe(frame), Some(&stop));
+        assert_eq!(end.end(later, Some("later reason")), stop);
+        assert_eq!(end.reason(), None);
     }
 
     #[test]

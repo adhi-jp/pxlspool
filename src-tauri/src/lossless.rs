@@ -2915,6 +2915,70 @@ pub(crate) mod tests {
         assert_eq!(pixels, first.repeat(times.len()));
     }
 
+    enum AudioSetup {
+        Off,
+        NoSamples,
+        Failed,
+    }
+
+    fn check_first_frame_at_delayed_stop(audio: AudioSetup) {
+        let with_audio = !matches!(audio, AudioSetup::Off);
+        let directory = TestDirectory::new();
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let mut tail = LosslessTail::start(
+            shared.clone(), Arc::new(AtomicBool::new(false)), directory.output(), with_audio, 30,
+        ).unwrap();
+        let wav = with_audio.then(|| {
+            let (wav, sink) = tail.create_wav(Arc::new(|e| panic!("{e}"))).unwrap();
+            drop(tail.audio_sink(sink));
+            wav
+        });
+
+        // Stop sampled its clock first, but the first callback passed its end
+        // check before the stopping thread could latch that timestamp.
+        let callback_at = Instant::now();
+        let stop_at = callback_at - Duration::from_millis(1);
+        let publishing = shared.publishing();
+        assert!(!handler(shared.clone()).ended(callback_at));
+        shared.inner.frame_received.store(true, Ordering::Release);
+        shared.end.end(stop_at, None);
+        let rgb = publish_test_frame(&shared, callback_at);
+        drop(publishing);
+
+        if let Some(wav) = wav {
+            wav.finalize().unwrap();
+        }
+        tail.stop_writer();
+        assert!(!tail.never_received());
+        assert_eq!(tail.take_error(), None);
+        let saved = if matches!(audio, AudioSetup::Failed) {
+            tail.finalize_after_audio_error()
+        } else {
+            tail.finalize_output()
+        };
+        let saved = saved.unwrap_or_else(|kept| panic!("{}", kept.error));
+        assert!(saved.unmuxed_audio.is_none());
+        assert!(!tail.paths.audio_path.exists());
+        let (decoded, times) = decode_rgb_and_timestamps(&tail.paths.final_path);
+        assert_eq!(times, [0.0]);
+        assert_eq!(decoded, rgb);
+    }
+
+    #[test]
+    fn a_delayed_stop_keeps_the_first_accepted_frame() {
+        check_first_frame_at_delayed_stop(AudioSetup::Off);
+    }
+
+    #[test]
+    fn a_delayed_stop_keeps_the_first_accepted_frame_before_audio_samples_arrive() {
+        check_first_frame_at_delayed_stop(AudioSetup::NoSamples);
+    }
+
+    #[test]
+    fn a_delayed_stop_after_audio_setup_fails_keeps_the_first_accepted_frame() {
+        check_first_frame_at_delayed_stop(AudioSetup::Failed);
+    }
+
     #[test]
     fn the_last_image_waits_for_a_callback_that_was_already_running_at_stop() {
         let directory = TestDirectory::new();
