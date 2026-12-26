@@ -212,8 +212,9 @@ the record button or the configured hotkey.
 
 ## Automatic updates
 
-pxlspool prepares updates in the background. The window shows which version
-is ready. Choose "Restart now" to install it, or wait until the next time you
+pxlspool prepares updates in the background. Select "Update ready" in the title
+bar (the circular arrow in narrow windows) to see the version. Choose
+"Restart now" to install it, or wait until the next time you
 start the app. This includes a background start, such as when the CLI
 launches the app for `start` or `list`.
 
@@ -235,8 +236,8 @@ can replace the installed files.
   while replacing files, the next start can still restore the previous version.
 - **Manual updates** are needed for Windows MSI and portable installations,
   and when the app cannot use its update folder. With update checks enabled,
-  the app offers a download link when a new version is available. It can
-  also offer the link if space is low, the download exceeds 256 MiB or
+  select "Update available" in the title bar, then "Open download page".
+  The app can also offer the link if space is low, the download exceeds 256 MiB or
   installation fails three times. Quit the app and let any CLI commands
   finish before updating.
   - For an MSI installation, run the new MSI. To update a portable copy,

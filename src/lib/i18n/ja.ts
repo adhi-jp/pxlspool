@@ -83,6 +83,12 @@ export const ja: Messages = {
   autoUpdateHint: (linux) => linux
     ? "GitHub で更新を確認し、次回の起動に向けて準備します。インストール先を更新できない場合はダウンロード先を表示します。"
     : "GitHub で更新を確認し、次回の起動に向けて準備します。MSI 版とポータブル版ではダウンロード先を表示します。",
+  updateLabel: { ready: "更新準備完了", available: "更新あり" },
+  updateDetails: {
+    ready: "次回の起動時に自動で更新されます。",
+    available: "新しいバージョンを利用できます。",
+  },
+  closeUpdate: "更新の詳細を閉じる",
   updateStatus: {
     ready: (version) => `pxlspool ${version} の準備ができました。次回の起動から使われます。`,
     available: (version) => `pxlspool ${version} を利用できます。`,

@@ -230,8 +230,8 @@ python3 -m http.server 8765 --bind 127.0.0.1
 
 Close every other pxlspool. In a second terminal, extract the archive from
 `old` in an empty folder. Set `XDG_CONFIG_HOME` to a fresh directory and
-start the extracted app. Wait for the window to show that the new version
-is ready and choose "Restart now". Compare `sha256sum` of the installed
+start the extracted app. Select "Update ready" when it appears
+in the title bar, then choose "Restart now". Compare `sha256sum` of the installed
 `pxlspool` with that of the executable extracted separately from the new
 archive. The hashes should match.
 

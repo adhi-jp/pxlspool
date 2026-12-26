@@ -1,16 +1,18 @@
 <script lang="ts">
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { onMount } from "svelte";
+  import { onMount, type Snippet } from "svelte";
   import Icon from "$lib/Icon.svelte";
   import type { Messages } from "$lib/i18n";
 
   let {
     messages,
+    children,
     onsettings,
     settingsActive = false,
     settingsButton = $bindable(),
   }: {
     messages: Messages;
+    children?: Snippet;
     onsettings?: () => void;
     settingsActive?: boolean;
     settingsButton?: HTMLButtonElement;
@@ -90,6 +92,7 @@
     <span>pxlspool</span>
   </div>
   <div class="caption-buttons">
+    {@render children?.()}
     {#if onsettings}
       <button
         type="button"

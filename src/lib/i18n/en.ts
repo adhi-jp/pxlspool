@@ -91,6 +91,12 @@ export const en = {
   autoUpdateHint: (linux: boolean): string => linux
     ? "Checks GitHub and prepares updates for the next start. If the app can't update this folder, it shows a download link."
     : "Checks GitHub and prepares updates for the next start. MSI and portable installations show a download link.",
+  updateLabel: { ready: "Update ready", available: "Update available" },
+  updateDetails: {
+    ready: "The update will install the next time you start the app.",
+    available: "A new version is available.",
+  },
+  closeUpdate: "Close update details",
   updateStatus: {
     ready: (version: string) => `pxlspool ${version} is ready. It opens at the next start.`,
     available: (version: string) => `pxlspool ${version} is available.`,

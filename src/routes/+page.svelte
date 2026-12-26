@@ -188,6 +188,8 @@
   let update = $state.raw<UpdateStatus | null>(null);
   let updateMessage = $derived(update ? messages.updateStatus[update.state](update.version) : "");
   // Separate from errorMessage so that neither hides the other.
+  let updateOpen = $state(false);
+  let updateTrigger = $state<HTMLButtonElement>();
   let updateError = $state("");
   let displayedUpdateError = $derived(localizeDiagnostic(updateError, locale));
   let updateErrorRow = $state<HTMLElement>();
@@ -896,6 +898,23 @@
     await restoreOtherOperationFocus(() => button, returnFocus);
   }
 
+  function closeUpdate() {
+    updateOpen = false;
+    updateTrigger?.focus();
+  }
+
+  function dismissOutsideUpdate(event: Event) {
+    if (updateOpen && event.target instanceof Element && !event.target.closest(".update-notice")) {
+      updateOpen = false;
+    }
+  }
+
+  async function showUpdateFailure() {
+    if (updateOpen) closeUpdate();
+    await tick();
+    updateErrorRow?.scrollIntoView({ block: "nearest" });
+  }
+
   async function restartForUpdate(button: HTMLButtonElement) {
     if (disposed || !updatesEnabled) return;
     const operation = updateOperation;
@@ -910,10 +929,10 @@
       otherBusy = false;
     }
     if (!isCurrentUpdateOperation(operation)) return;
-    const restored = await restoreOtherOperationFocus(() => button, returnFocus);
+    const restored = await restoreOtherOperationFocus(() => updateOpen ? button : updateTrigger, returnFocus);
     // The returned focus can scroll the error out of a small window.
-    if (restored && document.activeElement === restored && isCurrentUpdateOperation(operation)) {
-      updateErrorRow?.scrollIntoView({ block: "nearest" });
+    if (updateError && restored && document.activeElement === restored && isCurrentUpdateOperation(operation)) {
+      await showUpdateFailure();
     }
   }
 
@@ -926,7 +945,10 @@
     try {
       await invoke("open_release_page");
     } catch (error) {
-      if (isCurrentUpdateOperation(operation)) updateError = formatError(error);
+      if (isCurrentUpdateOperation(operation)) {
+        updateError = formatError(error);
+        if (updateOpen) await showUpdateFailure();
+      }
     } finally {
       if (pendingReleasePage === operation) pendingReleasePage = undefined;
     }
@@ -995,6 +1017,7 @@
     if (enabled) {
       void pollUpdateStatus();
     } else {
+      updateOpen = false;
       update = null;
       updateError = "";
     }
@@ -1010,7 +1033,17 @@
     const operation = updateOperation;
     try {
       const status = await invoke<UpdateStatus | null>("update_status");
-      if (isCurrentUpdateOperation(operation)) update = status;
+      if (isCurrentUpdateOperation(operation)) {
+        // Never turn a focused download action into a restart during polling.
+        if (updateOpen && status?.state !== update?.state) {
+          if (status) closeUpdate();
+          else {
+            updateOpen = false;
+            settingsButton?.focus();
+          }
+        }
+        update = status;
+      }
     } catch {
       // Keep the last answer. The next poll asks again.
     } finally {
@@ -1083,6 +1116,7 @@
 
   async function openSettingsPage() {
     cancelCountdown();
+    updateOpen = false;
     page = "settings";
     await tick();
     settingsHeading?.focus();
@@ -1299,6 +1333,10 @@
       if (enterDown && event.repeat && event.target instanceof HTMLButtonElement) event.preventDefault();
       enterDown = true;
     }
+    if (updateOpen && event.key === "Escape") {
+      closeUpdate();
+      return;
+    }
     if (countdown && event.key === "Escape") cancelCountdown();
     if (isReloadKey(event)) {
       event.preventDefault();
@@ -1308,6 +1346,8 @@
 </script>
 
 <svelte:window
+  onpointerdown={dismissOutsideUpdate}
+  onfocusin={dismissOutsideUpdate}
   onkeydown={handleWindowKeydown}
   onkeyup={(event) => { if (event.key === "Enter") enterDown = false; }}
   onblur={() => (enterDown = false)}
@@ -1359,7 +1399,46 @@
     onsettings={toggleSettingsPage}
     settingsActive={page === "settings"}
     bind:settingsButton
-  />
+  >
+    {#if update && page === "main"}
+      <div class="update-notice">
+        <button
+          type="button"
+          class="update-trigger"
+          bind:this={updateTrigger}
+          aria-expanded={updateOpen}
+          aria-controls="update-panel"
+          aria-label={messages.updateLabel[update.state]}
+          title={messages.updateLabel[update.state]}
+          onclick={() => (updateOpen = !updateOpen)}
+        >
+          <Icon name="refresh" />
+          <span>{messages.updateLabel[update.state]}</span>
+          <Icon name="chevronDown" />
+        </button>
+        <div class="update-panel" id="update-panel" data-tauri-drag-region="false" hidden={!updateOpen}>
+          <div class="update-heading">
+            <strong id="update-version">pxlspool {update.version}</strong>
+            <button type="button" class="ghost icon-button" aria-label={messages.closeUpdate} onclick={closeUpdate}>
+              <Icon name="close" />
+            </button>
+          </div>
+          <p id="update-message">{messages.updateDetails[update.state]}</p>
+          <button
+            type="button"
+            class="secondary"
+            aria-describedby="update-version update-message"
+            disabled={update.state === "ready" && targetsLocked}
+            onclick={(event) => update?.state === "ready"
+              ? void restartForUpdate(event.currentTarget)
+              : void openReleasePage()}
+          >
+            {update.state === "ready" ? messages.restartNow : messages.openDownloadPage}
+          </button>
+        </div>
+      </div>
+    {/if}
+  </TitleBar>
 
   <main class="content" bind:this={contentArea}>
     {#if page === "main"}
@@ -1543,32 +1622,6 @@
 
             {#if displayedUpdateError}
               <p class="error" role="alert" bind:this={updateErrorRow}>{displayedUpdateError}</p>
-            {/if}
-          </div>
-        {/if}
-
-        {#if update}
-          <div class="update-row">
-            <p id="update-message">{updateMessage}</p>
-            {#if update.state === "ready"}
-              <button
-                type="button"
-                class="secondary"
-                aria-describedby="update-message"
-                disabled={targetsLocked}
-                onclick={(event) => void restartForUpdate(event.currentTarget)}
-              >
-                {messages.restartNow}
-              </button>
-            {:else}
-              <button
-                type="button"
-                class="secondary"
-                aria-describedby="update-message"
-                onclick={() => void openReleasePage()}
-              >
-                {messages.openDownloadPage}
-              </button>
             {/if}
           </div>
         {/if}
@@ -1960,12 +2013,84 @@
 
   /* Keep the caption, recording action and settings errors outside the scrolling content. */
   .app {
+    position: relative;
     --gutter: clamp(12px, 4cqi, 24px);
     --control-height: 36px;
     container: recorder / size;
     height: 100%;
     display: flex;
     flex-direction: column;
+  }
+
+  .update-notice {
+    align-self: center;
+    margin-right: 4px;
+  }
+
+  button.update-trigger {
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 12px;
+    border-color: transparent;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--accent-text);
+    background: var(--accent-soft);
+  }
+
+  button.update-trigger:is(:hover, :active, [aria-expanded="true"]):not(:disabled) {
+    border-color: var(--accent-text);
+    background: var(--accent-soft);
+  }
+
+  .update-panel {
+    position: absolute;
+    z-index: 2;
+    top: 34px;
+    right: clamp(8px, 100% - 294px, 188px);
+    width: min(286px, 100% - 16px);
+    max-height: calc(100% - 42px);
+    box-sizing: border-box;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    padding: 6px 14px 12px;
+    background: var(--picker-surface);
+    border: 1px solid var(--panel-border);
+    border-radius: 10px;
+    box-shadow: var(--picker-shadow);
+  }
+
+  .update-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-right: -8px;
+  }
+
+  .update-panel p {
+    margin: 0 0 10px;
+    color: var(--text-muted);
+  }
+
+  .update-panel .secondary {
+    display: flex;
+    margin-left: auto;
+    max-width: 100%;
+    height: auto;
+    min-height: 32px;
+  }
+
+  @container recorder (width < 460px) {
+    button.update-trigger {
+      padding: 0 5px;
+    }
+
+    .update-trigger span,
+    .update-trigger :global(svg:last-child) {
+      display: none;
+    }
   }
 
   .app.localizing {
@@ -2049,8 +2174,7 @@
 
   .region-summary,
   .target-hint,
-  .locked-hint,
-  .update-row {
+  .locked-hint {
     min-width: 0;
     padding-inline: 2px;
     color: var(--text-muted);
@@ -2713,27 +2837,20 @@
     overflow-wrap: anywhere;
   }
 
-  .error-row,
-  .update-row {
+  .error-row {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
     gap: 8px 12px;
   }
 
-  .update-row {
-    padding-inline-end: 0;
-  }
-
-  .error-row p,
-  .update-row p {
+  .error-row p {
     min-width: 0;
     flex: 1 1 16rem;
   }
 
   .saved-row .secondary,
-  .error-row .secondary,
-  .update-row .secondary {
+  .error-row .secondary {
     margin-left: auto;
   }
 

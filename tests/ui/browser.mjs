@@ -2822,8 +2822,13 @@ const updateText = {
     available: ["pxlspool 0.5.0 を利用できます。", "ダウンロードページを開く"],
   },
 };
-const updateRow = () => find(".update-row");
-const updateButton = () => updateRow()?.querySelector("button");
+const updateTrigger = () => find(".titlebar .update-trigger");
+const updatePanel = () => find(".update-panel");
+const updateButton = () => updatePanel()?.querySelector(".secondary");
+async function clickUpdate() {
+  if (updatePanel()?.hidden) await click(updateTrigger());
+  await click(updateButton());
+}
 const updateAnnouncer = () => announcers()[1];
 const autoUpdateCheckbox = () => find('.auto-update input[type="checkbox"]');
 const withUpdate = (state, language = "en") => ({ setup: () => {
@@ -2836,19 +2841,22 @@ await test("the update state is requested at the start and with each poll, and n
   assert(requests() === 1, `Expected one request at the start, got ${requests()}`);
   await poll();
   assert(requests() === 2, `Expected one request per poll, got ${requests()}`);
-  assert(!updateRow() && updateAnnouncer().textContent === "", "An update is shown without one");
+  assert(!updatePanel() && updateAnnouncer().textContent === "", "An update is shown without one");
 });
 
 for (const language of ["en", "ja"]) {
   for (const state of ["ready", "available"]) {
     const [text, action] = updateText[language][state];
     await test(`the ${state} update names its version and action in ${language}`, async () => {
-      assert(updateRow().querySelector("p").textContent === text, `Wrong text: ${updateRow().textContent}`);
+      assert(updateAnnouncer().textContent === text, "Wrong announcement");
+      assert(updateTrigger() && updatePanel().hidden, "Expected a collapsed title bar notification");
+      await click(updateTrigger());
+      assert(!updatePanel().hidden && updatePanel().textContent.includes("0.5.0"), "Missing version");
       assert(updateButton().textContent.trim() === action && !updateButton().disabled, "Action missing or disabled");
-      assert(document.getElementById(updateButton().getAttribute("aria-describedby"))?.textContent === text,
+      assert(updateButton().getAttribute("aria-describedby").split(" ").every(id => document.getElementById(id)?.textContent),
         "The action is not described by the update");
       const command = state === "ready" ? "restart_for_update" : "open_release_page";
-      await click(updateButton());
+      await clickUpdate();
       assert(argsOf(command).length === 1, `${command} was not requested once`);
     }, withUpdate(state, language));
 
@@ -2861,7 +2869,14 @@ for (const language of ["en", "ja"]) {
           for (const command of ["restart_for_update", "open_release_page"]) {
             mock.handlers.set(command, () => Promise.reject("Update failed"));
           }
-          await click(updateButton());
+          const bounds = app.getBoundingClientRect();
+          const trigger = visibleBox(updateTrigger(), bounds, "Update trigger");
+          assert(!overlap(trigger, find(".brand").getBoundingClientRect()), "Trigger overlaps brand");
+          await click(updateTrigger());
+          visibleBox(updatePanel(), bounds, "Update panel");
+          visibleBox(updateButton(), updatePanel().getBoundingClientRect(), "Update action");
+          await clickUpdate();
+          assert(updatePanel().hidden, "Error covered by update panel");
           assert(same(alerts(), ["Capture failed", "Update failed"]), `Wrong errors: ${alerts()}`);
           const content = find(".content");
           for (const container of [app, content]) {
@@ -2869,7 +2884,7 @@ for (const language of ["en", "ja"]) {
           }
           const parts = [
             find("fieldset.target"), find(".saved-row"), find(".warning"),
-            ...document.querySelectorAll(".error"), updateRow().querySelector("p"), updateButton(),
+            ...document.querySelectorAll(".error"),
           ];
           for (const part of parts.slice(1)) {
             part.scrollIntoView({ block: "center" });
@@ -2909,7 +2924,7 @@ await test("each update version is announced once and never again by polls, reco
     assert(second > first && region.textContent.includes("0.5.1"), "The newer version was not announced");
     await poll();
     assert(changes === second, "The newer version was announced again");
-    assert(!updateRow().closest('[aria-live], [role="status"], [role="alert"]'), "The visible row is a second live region");
+    assert(!updatePanel().closest('[aria-live], [role="status"], [role="alert"]'), "The visible row is a second live region");
   } finally {
     observer.disconnect();
   }
@@ -2920,16 +2935,43 @@ await test("an update that appears leaves the focus and the row alone at later p
   button.focus();
   mock.update = { state: "ready", version: "0.5.0" };
   await poll();
-  assert(updateRow() && document.activeElement === button, "The appearing row moved the focus");
+  assert(updatePanel() && document.activeElement === button, "The appearing row moved the focus");
+  await click(updateTrigger());
   const action = updateButton();
   action.focus();
   await poll();
   assert(updateButton() === action && document.activeElement === action, "A poll replaced the focused action");
   mock.update = { state: "ready", version: "0.5.1" };
   await poll();
-  assert(updateRow().textContent.includes("0.5.1"), "The row kept the older version");
+  assert(updatePanel().textContent.includes("0.5.1"), "The row kept the older version");
   assert(updateButton() === action && document.activeElement === action, "A newer version replaced the focused action");
 });
+
+await test("the title bar notification dismisses without invoking the update", async () => {
+  const trigger = updateTrigger();
+  await click(trigger);
+  assert(trigger.getAttribute("aria-expanded") === "true", "Not expanded");
+  await click(find(".update-heading button"));
+  assert(updatePanel().hidden && document.activeElement === trigger, "Close did not return focus");
+  await click(trigger);
+  updateButton().focus();
+  await press("Escape");
+  assert(updatePanel().hidden && document.activeElement === trigger, "Escape did not return focus");
+  await click(trigger);
+  find(".content").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+  await settle();
+  assert(updatePanel().hidden && !argsOf("restart_for_update").length, "Outside press did not dismiss");
+}, withUpdate("ready"));
+
+await test("polling cannot turn a focused download into a restart", async () => {
+  await click(updateTrigger());
+  updateButton().focus();
+  mock.update = { state: "ready", version: "0.5.0" };
+  await poll();
+  assert(updatePanel().hidden && document.activeElement === updateTrigger(), "Changed action kept focus");
+  await click(updateTrigger());
+  assert(updateButton().textContent.trim() === "Restart now", "Restart action not available");
+}, withUpdate("available"));
 
 await test("a restart is offered only while nothing runs", async () => {
   assert(!updateButton().disabled, "Restart unavailable while idle");
@@ -2957,15 +2999,15 @@ await test("the download page can be opened during a recording, which stays stop
   const open = deferred();
   mock.handlers.set("open_release_page", () => open.promise);
   assert(!updateButton().disabled, "Download page unavailable during a recording");
-  await click(updateButton());
-  await click(updateButton());
+  await clickUpdate();
+  await clickUpdate();
   assert(argsOf("open_release_page").length === 1, "The pending download page was requested twice");
   const stop = find(".record-button");
   assert(!stop.disabled && stop.textContent.includes("Stop recording"), "Opening the page locked the recording");
   open.reject("Could not open the release page: denied");
   await settle();
   assert(same(alerts(), ["Could not open the release page: denied"]), `Wrong errors: ${alerts()}`);
-  assert(document.activeElement === updateButton(), "A failed opening moved the focus");
+  assert(document.activeElement === updateTrigger(), "Failed opening lost focus");
   await click(stop);
   assert(alerts().length === 1, "The end of the recording hid the update error");
   await click(find(".record-button"));
@@ -2978,20 +3020,20 @@ await test("a failed restart is reported beside a recording failure and returns 
   await poll();
   const restart = deferred();
   mock.handlers.set("restart_for_update", () => restart.promise);
-  await click(updateButton());
+  await clickUpdate();
   assert(updateButton().disabled && find(".record-button").disabled, "Controls stayed enabled during the restart");
   assert(same(alerts(), [failure]), "The restart hid the recording failure");
   await frame();
   assert(document.activeElement !== updateButton(), "Focus was not lost during the restart");
   restart.reject("Could not start the new version: denied");
   await settle();
-  assert(document.activeElement === updateButton(), "The failed restart lost keyboard focus");
+  assert(document.activeElement === updateTrigger(), "The failed restart lost keyboard focus");
   await poll();
   assert(same(alerts(), [failure, "Could not start the new version: denied"]), `Wrong errors: ${alerts()}`);
   assert(revealButton(), "The saved video can no longer be shown");
 
   mock.handlers.set("restart_for_update", () => Promise.reject("Cannot restart while recording"));
-  await click(updateButton());
+  await clickUpdate();
   assert(same(alerts(), [failure, "Cannot restart while recording"]), "The old restart error stayed");
   mock.status = { ...idle, recording: true };
   await poll();
@@ -3009,7 +3051,7 @@ for (const [state, command, message] of [
     content.scrollTop = content.scrollHeight;
     const request = deferred();
     mock.handlers.set(command, () => request.promise);
-    await click(updateButton());
+    await clickUpdate();
     await frame(); // A disabled button loses the focus only when a frame is rendered.
     request.reject(message);
     await settle();
@@ -3026,7 +3068,7 @@ for (const [state, command, message, shown] of [
 ]) {
   await test(`the update error "${message}" is translated`, async () => {
     mock.handlers.set(command, () => Promise.reject(message));
-    await click(updateButton());
+    await clickUpdate();
     assert(same(alerts(), [shown]), `Wrong translation: ${alerts()}`);
   }, withUpdate(state, "ja"));
 }
@@ -3034,14 +3076,14 @@ for (const [state, command, message, shown] of [
 await test("a failed update state request shows no error and changes nothing", async () => {
   mock.handlers.set("update_status", () => Promise.reject("IPC failed"));
   await poll();
-  assert(!updateRow() && !alerts().length, "A failed request became visible");
+  assert(!updatePanel() && !alerts().length, "A failed request became visible");
   mock.handlers.delete("update_status");
   mock.update = { state: "available", version: "0.5.0" };
   await poll();
-  const row = updateRow();
+  const row = updatePanel();
   mock.handlers.set("update_status", () => Promise.reject("IPC failed"));
   await poll();
-  assert(row && updateRow() === row && !alerts().length, "A failed request changed the shown update");
+  assert(row && updatePanel() === row && !alerts().length, "A failed request changed the shown update");
 });
 
 await test("a slow update request does not overlap later polls or block recording status", async () => {
@@ -3058,13 +3100,13 @@ await test("a slow update request does not overlap later polls or block recordin
   assert(updateButton()?.disabled, "The completed update did not reflect the active recording");
   mock.handlers.delete("update_status");
   await poll();
-  assert(argsOf("update_status").length === requests + 2 && !updateRow(), "Polling did not resume after the response");
+  assert(argsOf("update_status").length === requests + 2 && !updatePanel(), "Polling did not resume after the response");
 });
 
 await test("a restart refused during a CLI recording leaves Stop available without focusing it", async () => {
   const request = deferred();
   mock.handlers.set("restart_for_update", () => request.promise);
-  await click(updateButton());
+  await clickUpdate();
   await frame();
   mock.status = { ...startMockRecording(), from_cli: true };
   await poll();
@@ -3105,7 +3147,7 @@ for (const task of ["settings", "reveal", "restart"]) {
       await click(revealButton());
     } else {
       mock.handlers.set("restart_for_update", () => hold.promise);
-      await click(updateButton());
+      await clickUpdate();
     }
     await frame();
     assert(document.activeElement === document.body, `${task} did not lose focus when disabled`);
@@ -3118,7 +3160,7 @@ for (const task of ["settings", "reveal", "restart"]) {
     await settle();
     assert(find(".saved")?.title === path, "The newer save was not displayed");
     if (task === "reveal") assert(!alerts().length, "An older reveal reported its error");
-    const target = task === "settings" ? gear() : task === "restart" ? updateButton() : revealButton();
+    const target = task === "settings" ? gear() : task === "restart" ? updateTrigger() : revealButton();
     assert(target && document.activeElement === target, `${task} lost focus to ${document.activeElement.tagName}`);
   }, withUpdate("ready"));
 }
@@ -3127,7 +3169,7 @@ await test("a late restart failure does not scroll after focus moves to the capt
   atAppSize(320, 200, async () => {
     const request = deferred();
     mock.handlers.set("restart_for_update", () => request.promise);
-    await click(updateButton());
+    await clickUpdate();
     await frame();
     assert(document.activeElement === document.body, "Restart did not lose focus");
     const caption = find('button[aria-label="Minimize"]');
@@ -3153,13 +3195,13 @@ await test("an update request does not start after the page is destroyed", async
 
 await test("automatic updates that start disabled never request update status", async () => {
   await poll();
-  assert(!argsOf("update_status").length && !updateRow(), "The disabled updater requested or showed an update");
+  assert(!argsOf("update_status").length && !updatePanel(), "The disabled updater requested or showed an update");
   assert(updateAnnouncer().textContent === "", "The disabled updater announced an update");
 }, { setup: () => { withUpdate("ready").setup(); mock.settings.auto_update = false; } });
 
 await test("saving automatic updates off clears the update and stops its polls until reenabled", async () => {
   mock.handlers.set("restart_for_update", () => Promise.reject("Could not start the new version: denied"));
-  await click(updateButton());
+  await clickUpdate();
   assert(alerts().length === 1, "Restart failure was not shown");
   await click(gear());
   const save = deferred();
@@ -3173,7 +3215,7 @@ await test("saving automatic updates off clears the update and stops its polls u
   assert(updateAnnouncer().textContent === "", "The successful save did not clear the announcement");
   const requests = argsOf("update_status").length;
   await click(gear());
-  assert(!updateRow() && !alerts().length, "The update button or error outlived the successful save");
+  assert(!updatePanel() && !alerts().length, "The update button or error outlived the successful save");
   await poll();
   assert(argsOf("update_status").length === requests, "Update polling continued after disabling updates");
 
@@ -3217,14 +3259,14 @@ await test("a status reply sent before disabling updates cannot announce an old 
   freshUpdate.resolve({ state: "ready", version: "0.5.1" });
   await settle();
   await click(gear());
-  assert(updateRow()?.textContent.includes("0.5.1"), "The fresh update was lost");
+  assert(updatePanel()?.textContent.includes("0.5.1"), "The fresh update was lost");
 });
 
 for (const outcome of ["resolve", "reject"]) {
   await test(`a stale download request cannot release the newer request when it ${outcome}s`, async () => {
     const oldOpen = deferred();
     mock.handlers.set("open_release_page", () => oldOpen.promise);
-    await click(updateButton());
+    await clickUpdate();
     await click(gear());
     await click(autoUpdateCheckbox());
     await click(autoUpdateCheckbox());
@@ -3232,19 +3274,19 @@ for (const outcome of ["resolve", "reject"]) {
 
     const currentOpen = deferred();
     mock.handlers.set("open_release_page", () => currentOpen.promise);
-    await click(updateButton());
+    await clickUpdate();
     assert(argsOf("open_release_page").length === 2, "The old request blocked the next update operation");
     oldOpen[outcome]("Could not open the release page: old request");
     await settle();
     assert(!alerts().length && document.activeElement === updateButton(), "The stale action showed an error or moved focus");
-    await click(updateButton());
+    await clickUpdate();
     assert(argsOf("open_release_page").length === 2, "The old request released the current request's guard");
 
     currentOpen.reject("Could not open the release page: current request");
     await settle();
     assert(same(alerts(), ["Could not open the release page: current request"]), "The current error was hidden");
     mock.handlers.delete("open_release_page");
-    await click(updateButton());
+    await clickUpdate();
     assert(argsOf("open_release_page").length === 3 && !alerts().length, "A finished request could not be retried");
   }, withUpdate("available"));
 }
@@ -3833,7 +3875,8 @@ await test("forced colors keep the checked capture mode highlighted while record
 
 await test("forced colors keep the update text and an enabled action apart from the page", async () => {
   const color = (element, property) => getComputedStyle(element)[property];
-  assert(color(updateRow(), "color") === probeBackground("CanvasText"), "Update text has no system color");
+  await click(updateTrigger());
+  assert(color(updatePanel(), "color") === probeBackground("CanvasText"), "Update text has no system color");
   const button = updateButton();
   assert(color(button, "borderTopStyle") === "solid" && color(button, "borderTopColor") !== probeBackground("Canvas"),
     "The action has no visible border");
