@@ -882,7 +882,8 @@ impl RecordingHandler {
 
     fn queue_frame(&mut self, frame: &mut Frame, callback_at: Instant) -> Result<(), String> {
         // Validate the region even if this frame has no eligible slot left.
-        let source_size = readback_size(self.region, frame.width(), frame.height())?;
+        let (width, height) = frame.valid_size();
+        let source_size = readback_size(self.region, width, height)?;
         let timestamp = frame
             .timestamp()
             .map_err(|error| format!("Could not get the frame capture time: {error}"))?
@@ -899,14 +900,16 @@ impl RecordingHandler {
 
         // The frame pool can reuse the texture after this callback returns.
         // Keep an owned CPU copy so asynchronous encoding cannot tear the image.
-        // Never transfer pixels that would be cropped after a window grows.
-        let size = (source_size.0.min(target_size.0), source_size.1.min(target_size.1));
+        // Keep the staging texture fixed as the window shrinks. Only pack the valid
+        // top-left rectangle since WGC leaves the rest of the surface undefined.
+        let size = (frame.width().min(target_size.0), frame.height().min(target_size.1));
+        let valid = (source_size.0.min(size.0), source_size.1.min(size.1));
         let mut frame_buffer = read_back(&mut self.readback, frame, self.region, size)
             .map_err(|error| format!("Could not read the frame back to the CPU: {error}"))?;
         let row_pitch = frame_buffer.row_pitch() as usize;
         // The BGRA bytes of this VideoEncoder are bottom-up. Margins left after a dimension change are black.
         pack_bgra_rows(
-            frame_buffer.as_raw_buffer(), row_pitch, size,
+            frame_buffer.as_raw_buffer(), row_pitch, valid,
             target_size, true, self.send_buffer.writable(),
         )?;
         drop(frame_buffer);
@@ -940,6 +943,10 @@ impl Drop for RecordingHandler {
 impl GraphicsCaptureApiHandler for RecordingHandler {
     type Flags = RecordingFlags;
     type Error = String;
+
+    fn fixed_window_pool(&self) -> bool {
+        self.region.is_none()
+    }
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
         input_log::end_on_thread_exit(ctx.flags.input_clock);
@@ -6364,7 +6371,7 @@ pub(crate) mod tests {
 
     // A small window in the top left corner that never takes the focus.
     #[cfg(windows)]
-    struct TestWindow(windows_sys::Win32::Foundation::HWND);
+    struct TestWindow(windows_sys::Win32::Foundation::HWND, Instant);
 
     #[cfg(windows)]
     impl TestWindow {
@@ -6381,37 +6388,54 @@ pub(crate) mod tests {
                 )
             };
             assert!(!window.is_null());
-            Self(window)
+            Self(window, Instant::now())
         }
 
         // Change the size and the content, so that Windows delivers a new frame.
         fn step(&self, width: i32, height: i32) {
+            self.paint(width, height, false);
+        }
+
+        fn paint(&self, width: i32, height: i32, white: bool) {
+            use windows_sys::Win32::Graphics::Gdi::{GetDC, PatBlt, ReleaseDC, WHITENESS};
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 DispatchMessageW, PeekMessageW, SetWindowPos, SetWindowTextW, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
                 SWP_NOZORDER,
             };
-            let text: Vec<u16> = format!("{:?}\0", Instant::now()).encode_utf16().collect();
             // SAFETY: this thread owns the window and its messages.
             unsafe {
                 SetWindowPos(
                     self.0, std::ptr::null_mut(), 0, 0, width, height, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
                 );
-                SetWindowTextW(self.0, text.as_ptr());
+                if !white {
+                    // Keep changing digits visible even in a narrow, cropped window.
+                    let ms = self.1.elapsed().subsec_millis();
+                    let text: Vec<u16> = format!("{ms:03} {ms:03} {ms:03}\0").encode_utf16().collect();
+                    SetWindowTextW(self.0, text.as_ptr());
+                }
                 let mut message = std::mem::zeroed();
                 while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                     DispatchMessageW(&message);
+                }
+                if white {
+                    // GetDC clips drawing to this window's client area. Paint after WM_PAINT.
+                    let dc = GetDC(self.0);
+                    assert!(!dc.is_null());
+                    let painted = PatBlt(dc, 0, 0, width, height, WHITENESS);
+                    ReleaseDC(self.0, dc);
+                    assert_ne!(painted, 0);
                 }
             }
             std::thread::sleep(Duration::from_millis(16));
         }
 
-        fn minimize_and_restore(&self) {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE};
-            for state in [SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE] {
-                // SAFETY: this thread owns the window.
-                unsafe { ShowWindow(self.0, state) };
-                std::thread::sleep(Duration::from_millis(300));
-            }
+        fn set_minimized(&self, minimized: bool) {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindow, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE};
+            let state = if minimized { SW_SHOWMINNOACTIVE } else { SW_SHOWNOACTIVATE };
+            // SAFETY: this thread owns the window.
+            unsafe { ShowWindow(self.0, state) };
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(unsafe { IsIconic(self.0) } != 0, minimized);
         }
 
         fn record(&self, codec: Codec, region: Option<CaptureRegion>, output: &Path) -> ActiveSession {
@@ -6465,43 +6489,62 @@ pub(crate) mod tests {
         let directory = temporary_directory("capture-failure");
         fs::create_dir_all(&directory).unwrap();
         let window = TestWindow::open();
+        // Keep painting during setup, which can take several seconds on a cold encoder.
+        let wait_for_encoder = |session: &ActiveSession, name: &str, step: &mut dyn FnMut()| {
+            loop {
+                assert!(!session.capture.is_finished(), "{name}: capture ended during startup");
+                assert!(session.started_at.elapsed() < ENCODER_SETUP_WAIT, "{name}: encoder did not start");
+                match session.capture.encoder_works() {
+                    Some(true) => break,
+                    Some(false) => panic!("{name}: encoder failed during startup"),
+                    None => step(),
+                }
+            }
+            println!("{name}: encoder started after {:?}", session.started_at.elapsed());
+        };
 
         let output = directory.join("resized.mp4");
         let session = window.record(Codec::H264, None, &output);
-        for step in 0..180 {
+        let mut step = 0;
+        let mut resize = || {
             window.step(200 + step % 60 * 3, 140 + step % 45 * 2);
+            step += 1;
+        };
+        wait_for_encoder(&session, "resized", &mut resize);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            resize();
         }
-        window.minimize_and_restore();
-        for _ in 0..30 {
+        window.set_minimized(true);
+        window.set_minimized(false);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
             window.step(240, 160);
         }
         assert!(!session.capture.is_finished(), "a resize ended the recording");
         assert_eq!(stop_session(session), Ok(output.to_string_lossy().into_owned()));
-        // The text changed in each of the last 30 steps, so the end of the video must not be one repeated image.
+        // WGC can deliver only a few updates per second. Check three seconds at
+        // each end, leaving out the transition through the minimized state.
         let pixels = decode(&output, "240x160");
         let frames = pixels.as_chunks::<{ 240 * 160 }>().0;
-        let changes = frames[frames.len() - 24..]
-            .windows(2)
-            .filter(|pair| pair[0].iter().zip(&pair[1]).filter(|(old, new)| old.abs_diff(**new) > 64).count() > 20)
-            .count();
-        println!("resized: {changes} changes in the last 24 of {} frames", frames.len());
-        assert!(changes >= 8, "{changes} changes after the window was restored");
+        let count = 3 * AppSettings::default().fps as usize;
+        assert!(frames.len() >= 2 * count, "only {} frames during resize and restore", frames.len());
+        for (phase, samples) in [
+            ("while resizing", &frames[..count]),
+            ("after restoring", &frames[frames.len() - count..]),
+        ] {
+            let changes = samples.windows(2)
+                .filter(|pair| pair[0].iter().zip(&pair[1]).filter(|(old, new)| old.abs_diff(**new) > 64).count() > 20)
+                .count();
+            println!("resized: {changes} changes {phase} in {count} of {} frames", frames.len());
+            assert!(changes >= 4, "{changes} changes {phase}");
+        }
 
         // A smaller window ends a region recording in the same way as a lower screen resolution.
         let output = directory.join("region.mp4");
         let region = CaptureRegion { x: 0, y: 0, width: 200, height: 130 };
         let session = window.record(Codec::H264, Some(region), &output);
-        // Keep frames arriving during setup. Count the 60 steps only after the first delivery.
-        loop {
-            assert!(!session.capture.is_finished(), "region capture ended during startup");
-            assert!(session.started_at.elapsed() < ENCODER_SETUP_WAIT, "region encoder did not start");
-            match session.capture.encoder_works() {
-                Some(true) => break,
-                Some(false) => panic!("region encoder failed during startup"),
-                None => window.step(240, 160),
-            }
-        }
-        println!("region: encoder started after {:?}", session.started_at.elapsed());
+        wait_for_encoder(&session, "region", &mut || window.step(240, 160));
         for _ in 0..60 {
             window.step(240, 160);
         }
@@ -6520,18 +6563,59 @@ pub(crate) mod tests {
         println!("region: {frames} frames up to the change");
         assert!(frames >= 30, "{frames} frames");
 
+        // Create the pool while minimized. The first usable image after restore
+        // must determine the encoder size, even if the pool started much smaller.
+        let output = directory.join("minimized.mp4");
+        window.paint(320, 220, true);
+        window.set_minimized(true);
+        let session = window.record(Codec::H264, None, &output);
+        window.set_minimized(false);
+        wait_for_encoder(&session, "minimized", &mut || window.paint(320, 220, true));
+        let ActiveCapture::Lossy { control, .. } = &session.capture else { unreachable!() };
+        let (width, height) = control.callback().lock().encoder_size.unwrap();
+        assert!(width >= 240 && height >= 160, "restored encoder size: {width}x{height}");
+        for (w, h) in [(320, 220), (192, 128)] {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                window.paint(w, h, true);
+            }
+        }
+        assert_eq!(stop_session(session), Ok(output.to_string_lossy().into_owned()));
+        let pixels = decode(&output, "240x160");
+        let frames = pixels.as_chunks::<{ 240 * 160 }>().0;
+        let second = AppSettings::default().fps as usize;
+        let end = frames.len();
+        assert!(end >= 5 * second, "only {end} frames after restoring");
+        // Sample well away from the borders and omit the transitions. The inner
+        // patch stays white while the bottom right must turn black after shrinking.
+        let mean = |frame: &[u8; 240 * 160], x: usize, y: usize| {
+            frame.chunks_exact(240).skip(y).take(8)
+                .flat_map(|row| &row[x..x + 8]).map(|&pixel| usize::from(pixel)).sum::<usize>() / 64
+        };
+        for (shrunk, start) in [(false, second), (true, end - 2 * second)] {
+            let matching = frames[start..start + second].iter().filter(|frame| {
+                let corner = mean(frame, 192, 128);
+                mean(frame, 80, 70) > 200 && if shrunk { corner < 40 } else { corner > 200 }
+            }).count();
+            assert!(matching * 4 >= second * 3, "shrunk={shrunk}: {matching}/{second} frames matched");
+        }
+
         for (codec, name, frames) in [
             (Codec::H264, "failed.mp4", 60),
             (Codec::Lossless, "failed.mkv", 60),
             (Codec::Lossless, "never-started.mkv", 0),
         ] {
+            window.step(240, 160);
             FAIL_NEXT_FRAME.store(frames == 0, Ordering::Relaxed);
             let output = directory.join(name);
             let session = window.record(codec, None, &output);
-            for _ in 0..frames {
-                window.step(240, 160);
+            if frames != 0 {
+                wait_for_encoder(&session, name, &mut || window.step(240, 160));
+                for _ in 0..frames {
+                    window.step(240, 160);
+                }
+                FAIL_NEXT_FRAME.store(true, Ordering::Relaxed);
             }
-            FAIL_NEXT_FRAME.store(true, Ordering::Relaxed);
             let deadline = Instant::now() + Duration::from_secs(3);
             while !session.capture.is_finished() {
                 assert!(Instant::now() < deadline, "{name}: the recording went on without frames");

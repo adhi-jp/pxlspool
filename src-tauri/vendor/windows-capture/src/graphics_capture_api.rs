@@ -199,7 +199,14 @@ impl GraphicsCaptureApi {
 
         let pixel_format = DirectXPixelFormat(color_format as i32);
 
-        let initial_size = item.Size()?;
+        // pxlspool patch: only whole-window handlers that use the valid rectangle can keep a fixed pool.
+        let fixed_window = matches!(item_with_details, GraphicsCaptureItemType::Window(_))
+            && callback.lock().fixed_window_pool();
+        let mut initial_size = item.Size()?;
+        if fixed_window {
+            initial_size.Width = initial_size.Width.max(2);
+            initial_size.Height = initial_size.Height.max(2);
+        }
         // pxlspool patch: Create a two-buffer pool and use the same size for last_size.
         let frame_pool =
             Direct3D11CaptureFramePool::Create(&direct3d_device, pixel_format, FRAME_POOL_BUFFER_COUNT, initial_size)?;
@@ -251,6 +258,8 @@ impl GraphicsCaptureApi {
             let result_frame_pool = result;
 
             let last_size = Arc::new((AtomicI32::new(initial_size.Width), AtomicI32::new(initial_size.Height)));
+            // pxlspool patch: keep waiting for a usable first frame even after an initial expansion.
+            let awaiting_window_frame = AtomicBool::new(fixed_window);
             let callback_frame_pool = callback;
             let direct3d_device_recreate = SendDirectX::new(direct3d_device.clone());
 
@@ -279,12 +288,27 @@ impl GraphicsCaptureApi {
                     // Get frame content size
                     let frame_content_size = frame.ContentSize()?;
 
-                    // Recreate the pool when the capture content changes size. The current frame's
-                    // surface still has the old pool dimensions, so release it and wait for a frame
-                    // backed by a correctly sized surface before invoking the callback.
+                    // pxlspool patch: Recreate discards queued frames and can starve the handler
+                    // throughout a resize. A fixed pool can grow once for the first usable content
+                    // (e.g. after restoring a minimized window), then stays at that size.
                     let pool_width = last_size.0.load(atomic::Ordering::Relaxed);
                     let pool_height = last_size.1.load(atomic::Ordering::Relaxed);
-                    if frame_content_size.Width != pool_width || frame_content_size.Height != pool_height {
+                    let first = fixed_window && awaiting_window_frame.load(atomic::Ordering::Relaxed);
+                    let mut next_size = frame_content_size;
+                    if fixed_window {
+                        let minimum = if first { 2 } else { 1 };
+                        if frame_content_size.Width < minimum || frame_content_size.Height < minimum {
+                            return Ok(None);
+                        }
+                        if first && pool_width == initial_size.Width && pool_height == initial_size.Height {
+                            next_size.Width = pool_width.max(frame_content_size.Width);
+                            next_size.Height = pool_height.max(frame_content_size.Height);
+                        } else {
+                            next_size.Width = pool_width;
+                            next_size.Height = pool_height;
+                        }
+                    }
+                    if next_size.Width != pool_width || next_size.Height != pool_height {
                         drop(frame);
 
                         let direct3d_device_recreate = &direct3d_device_recreate;
@@ -294,13 +318,14 @@ impl GraphicsCaptureApi {
                                 &direct3d_device_recreate.0,
                                 pixel_format,
                                 FRAME_POOL_BUFFER_COUNT,
-                                frame_content_size,
+                                next_size,
                             )
                         };
                         recreate().or_else(|_| recreate())?;
 
-                        last_size.0.store(frame_content_size.Width, atomic::Ordering::Relaxed);
-                        last_size.1.store(frame_content_size.Height, atomic::Ordering::Relaxed);
+                        // pxlspool patch: track the physical pool dimensions, not the window size.
+                        last_size.0.store(next_size.Width, atomic::Ordering::Relaxed);
+                        last_size.1.store(next_size.Height, atomic::Ordering::Relaxed);
 
                         return Ok(None);
                     }
@@ -322,9 +347,17 @@ impl GraphicsCaptureApi {
                         return Ok(None);
                     }
 
-                    Ok(Some((frame, frame_surface, frame_texture, desc)))
+                    // pxlspool patch: pixels beyond ContentSize are undefined, and larger windows are clipped.
+                    if first {
+                        awaiting_window_frame.store(false, atomic::Ordering::Relaxed);
+                    }
+                    let valid_size = (
+                        desc.Width.min(frame_content_size.Width as u32),
+                        desc.Height.min(frame_content_size.Height as u32),
+                    );
+                    Ok(Some((frame, frame_surface, frame_texture, desc, valid_size)))
                 };
-                let (frame, frame_surface, frame_texture, desc) = match next_frame() {
+                let (frame, frame_surface, frame_texture, desc, valid_size) = match next_frame() {
                     Ok(Some(next)) => next,
                     Ok(None) => return Ok(()),
                     Err(error) => {
@@ -344,6 +377,8 @@ impl GraphicsCaptureApi {
                     color_format,
                     title_bar_height,
                 );
+                // pxlspool patch: reuse the content size from this frame's pool check.
+                frame.valid_size = valid_size;
 
                 // Init internal capture control
                 let stop = Arc::new(AtomicBool::new(false));

@@ -124,6 +124,8 @@ pub struct Frame<'a> {
     frame_texture: ID3D11Texture2D,
     context: &'a ID3D11DeviceContext,
     desc: D3D11_TEXTURE2D_DESC,
+    // pxlspool patch: WGC can fill less than the physical surface of a fixed pool.
+    pub(crate) valid_size: (u32, u32),
     color_format: ColorFormat,
     title_bar_height: Option<u32>,
 }
@@ -143,7 +145,18 @@ impl<'a> Frame<'a> {
         color_format: ColorFormat,
         title_bar_height: Option<u32>,
     ) -> Self {
-        Self { capture_frame, d3d_device, frame_surface, frame_texture, context, desc, color_format, title_bar_height }
+        // pxlspool patch: retain the public constructor's full-surface default.
+        Self {
+            valid_size: (desc.Width, desc.Height),
+            capture_frame, d3d_device, frame_surface, frame_texture, context, desc, color_format, title_bar_height,
+        }
+    }
+
+    // pxlspool patch: leave width() and height() as the physical dimensions for GPU copies.
+    /// Size of the captured rectangle at the top left, clipped to the surface.
+    #[must_use]
+    pub const fn valid_size(&self) -> (u32, u32) {
+        self.valid_size
     }
 
     /// Gets the width of the frame.

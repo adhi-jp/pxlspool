@@ -485,6 +485,13 @@ pub trait GraphicsCaptureApiHandler: Sized {
     /// passed from settings.
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error>;
 
+    // pxlspool patch: opt in only when the handler can crop and pad resized windows.
+    /// Keep a fixed window surface after startup. Only the top-left rectangle
+    /// returned by [`Frame::valid_size`] contains captured pixels.
+    fn fixed_window_pool(&self) -> bool {
+        false
+    }
+
     /// Called every time a new frame is available.
     fn on_frame_arrived(
         &mut self,

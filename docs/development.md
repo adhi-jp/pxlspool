@@ -121,6 +121,16 @@ The browser tests (`pnpm test:ui`) use Node and Microsoft Edge on Windows, and
 mock the actual recording. If Edge is not in its standard location, set
 `EDGE_PATH` to the path of its executable.
 
+After changing Windows capture or encoding, also run the ignored tests on
+an interactive Windows desktop with H.264 and HEVC encoders and the FFmpeg
+sidecar. They encode synthetic frames and record a test window as it is
+resized, minimized and restored. Use a debug build and run the tests one
+at a time because they inject failures into the capture and encoder APIs.
+
+```
+cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe test --locked --lib -- --ignored --test-threads=1 --nocapture'
+```
+
 If cargo changes `src-tauri/Cargo.lock` in the mirror, copy it back to the
 WSL repo, or the next sync overwrites it:
 
