@@ -7,7 +7,8 @@ use std::sync::{Mutex, MutexGuard};
 
 use serde::Serialize;
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
+    AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
 };
 use tokio::sync::oneshot;
 
@@ -79,10 +80,11 @@ impl RegionState {
         self.session().is_some()
     }
 
-    fn finish(&self, region: Option<CaptureRegion>) {
+    fn finish_if_overlay(&self, label: &str, region: Option<CaptureRegion>) {
         let sender = self
             .session()
             .as_mut()
+            .filter(|session| session.label == label)
             .and_then(|session| session.sender.take());
         if let Some(sender) = sender {
             // Even if the receiver has stopped waiting, there is just no one to tell, which is fine.
@@ -92,14 +94,7 @@ impl RegionState {
 
     // If the overlay closes without a confirm or cancel, end that selection as canceled.
     pub fn cancel_if_overlay(&self, label: &str) {
-        let sender = self
-            .session()
-            .as_mut()
-            .filter(|session| session.label == label)
-            .and_then(|session| session.sender.take());
-        if let Some(sender) = sender {
-            let _ = sender.send(None);
-        }
+        self.finish_if_overlay(label, None);
     }
 }
 
@@ -139,8 +134,12 @@ pub async fn select_region(
 
 // Called by the overlay when the selection ends. A null region means canceled.
 #[tauri::command]
-pub fn finish_region_select(region: Option<CaptureRegion>, state: tauri::State<'_, RegionState>) {
-    state.finish(region);
+pub fn finish_region_select(
+    window: WebviewWindow,
+    region: Option<CaptureRegion>,
+    state: tauri::State<'_, RegionState>,
+) {
+    state.finish_if_overlay(window.label(), region);
 }
 
 // From a windows-capture monitor index, find the same monitor as Tauri handles it and its
@@ -265,11 +264,13 @@ mod tests {
             width: 640,
             height: 360,
         };
-        state.finish(Some(region));
+        state.finish_if_overlay(&format!("{label}-other"), Some(region));
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+        state.finish_if_overlay(&label, Some(region));
         assert_eq!(receiver.try_recv(), Ok(Some(region)));
 
         // A second or later confirm or cancel does nothing.
-        state.finish(None);
+        state.finish_if_overlay(&label, None);
         state.cancel_if_overlay(&label);
         let session = state.session();
         let session = session.as_ref().expect("the selection should remain until it is ended");

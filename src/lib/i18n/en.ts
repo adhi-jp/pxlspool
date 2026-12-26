@@ -97,6 +97,7 @@ export const en = {
   regionTitle: "Recording region selection",
   regionHint: "Drag or use the arrow keys to create a recording region",
   regionKeys: "Arrows to move · Ctrl+arrows to resize · Shift for larger steps · Enter to confirm · Esc to cancel",
+  regionFinishError: "Could not send the region selection. Try again.",
   regionEmptyAnnouncement: "No region selected for recording",
   regionAnnouncement: ({ x, y, width, height }: RegionDimensions) =>
     `Position X ${x}, Y ${y}. Width ${width}, height ${height} physical pixels`,

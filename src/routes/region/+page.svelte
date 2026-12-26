@@ -8,6 +8,7 @@
   type Rect = { x: number; y: number; width: number; height: number };
   type Point = { x: number; y: number };
   type Drag = { pointerId: number; mode: string; start: Point; origin: Rect | null };
+  type EnterTarget = HTMLButtonElement | "surface";
 
   // 8 handles with their cursors. Each moves the edges for the directions (n/s/e/w) in its name.
   const handles: Record<string, string> = {
@@ -46,7 +47,12 @@
   let badgeHeight = $state(0);
   let toolbarWidth = $state(0);
   let toolbarHeight = $state(0);
-  let finished = false;
+  let finishErrorHeight = $state(0);
+  let finished = $state(false);
+  let finishError = $state(0);
+  let failureCount = 0;
+  let disposed = false;
+  let enterPress: EnterTarget | null | undefined;
   let announceTimer: ReturnType<typeof setTimeout> | undefined;
 
   // The selection is limited to the physical pixel dimensions of the monitor, passed as width/height on open.
@@ -98,6 +104,20 @@
     }
     return { left, top };
   });
+  let finishErrorTop = $derived.by(() => {
+    if (!toolbarPosition || !badgePosition) return margin;
+    const badge = { top: badgePosition.top, bottom: badgePosition.top + badgeHeight };
+    const toolbar = { top: toolbarPosition.top, bottom: toolbarPosition.top + toolbarHeight };
+    const [first, second] = badge.top <= toolbar.top ? [badge, toolbar] : [toolbar, badge];
+    const bottom = Math.max(first.bottom, second.bottom);
+    // Keep the alert clear of both controls, even when only an unpadded gap fits.
+    for (const spacing of [gap, 0]) {
+      if (margin + finishErrorHeight + spacing <= first.top) return margin;
+      if (bottom + spacing + finishErrorHeight <= innerHeight - margin) return bottom + spacing;
+      if (first.bottom + 2 * spacing + finishErrorHeight <= second.top) return first.bottom + spacing;
+    }
+    return margin;
+  });
 
   // Focus the drag surface for screen readers. Key input is handled for the whole window, so
   // keys work right after opening even if focus from before showing does not carry over.
@@ -105,7 +125,10 @@
     document.documentElement.lang = locale;
     surface?.focus();
   });
-  onDestroy(() => clearTimeout(announceTimer));
+  onDestroy(() => {
+    disposed = true;
+    clearTimeout(announceTimer);
+  });
 
   function dimension(value: string | null) {
     const parsed = Number(value);
@@ -150,19 +173,39 @@
     return { x, y, width, height };
   }
 
-  function finish(region: Rect | null) {
-    if (finished) return;
+  async function finish(region: Rect | null) {
+    enterPress = undefined;
+    if (finished || (region !== null && drag)) return;
     finished = true;
-    // On failure, allow confirming or canceling again.
-    invoke("finish_region_select", { region }).catch((error) => {
-      finished = false;
+    finishError = 0;
+    if (drag) {
+      const { pointerId } = drag;
+      drag = null;
+      if (surface?.hasPointerCapture(pointerId)) surface.releasePointerCapture(pointerId);
+      announceSelection();
+    }
+    try {
+      await invoke("finish_region_select", { region });
+    } catch (error) {
       console.error(error);
-    });
+      if (disposed) return;
+      finished = false;
+      finishError = ++failureCount;
+    }
+  }
+
+  function updateSelection(next: Rect | null) {
+    if (finishError && (selection?.x !== next?.x || selection?.y !== next?.y ||
+        selection?.width !== next?.width || selection?.height !== next?.height)) {
+      finishError = 0;
+    }
+    selection = next;
   }
 
   function handlePointerDown(event: PointerEvent) {
     const target = event.target as Element;
-    if (drag || event.button !== 0 || target.closest(".toolbar")) return;
+    if (finished || drag || event.button !== 0 || target.closest(".toolbar")) return;
+    enterPress = undefined;
     const handle = target.closest<HTMLElement>("[data-handle]")?.dataset.handle;
     const inside = selection !== null && target.closest(".selection") !== null;
     clearTimeout(announceTimer);
@@ -184,15 +227,15 @@
     if (mode === "draw") {
       const [x, width] = span(clamp(start.x, 0, maxX), clamp(point.x, 0, maxX));
       const [y, height] = span(clamp(start.y, 0, maxY), clamp(point.y, 0, maxY));
-      selection = width >= 2 && height >= 2 ? { x, y, width, height } : null;
+      updateSelection(width >= 2 && height >= 2 ? { x, y, width, height } : null);
     } else if (origin && mode === "move") {
-      selection = {
+      updateSelection({
         ...origin,
         x: clamp(origin.x + dx, 0, maxX - origin.width),
         y: clamp(origin.y + dy, 0, maxY - origin.height),
-      };
+      });
     } else if (origin) {
-      selection = resized(origin, mode, dx, dy);
+      updateSelection(resized(origin, mode, dx, dy));
     }
   }
 
@@ -211,7 +254,27 @@
     announceTimer = setTimeout(announceSelection, 300);
   }
 
+  function enterTargetFor(target: EventTarget | null): EnterTarget | null {
+    if (finished) return null;
+    const canConfirm = selection !== null && drag === null;
+    if (target instanceof HTMLButtonElement) {
+      const action = target.dataset.regionAction;
+      return action === "cancel" || (action === "confirm" && canConfirm) ? target : null;
+    }
+    return canConfirm ? "surface" : null;
+  }
+
   function handleKeyup(event: KeyboardEvent) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      const target = enterPress;
+      enterPress = undefined;
+      if (target && target === enterTargetFor(event.target)) {
+        if (target instanceof HTMLButtonElement) target.click();
+        else if (selection) void finish(selection);
+      }
+      return;
+    }
     if (arrows[event.key] && announceTimer !== undefined) announceSelection();
   }
 
@@ -233,28 +296,29 @@
     if (isReloadKey(event)) event.preventDefault();
     if (event.key === "Escape") {
       event.preventDefault();
-      finish(null);
+      if (!event.repeat) void finish(null);
       return;
     }
-    // Leave Enter on a button to the button itself.
-    if (event.key === "Enter" && !(event.target instanceof HTMLButtonElement)) {
+    if (event.key === "Enter") {
       event.preventDefault();
-      if (selection) finish(selection);
+      // Submit on release so a held key cannot reopen the selector on the main window.
+      if (!event.repeat && enterPress === undefined) enterPress = enterTargetFor(event.target);
       return;
     }
     const arrow = arrows[event.key];
     if (!arrow) return;
     event.preventDefault();
+    if (finished || drag) return;
     // With no selection, the first arrow key makes a centered region of half the width and height (keyboard-only selection).
     if (!selection) {
       const width = Math.max(2, even(maxX / 2));
       const height = Math.max(2, even(maxY / 2));
-      selection = {
+      updateSelection({
         x: Math.floor((maxX - width) / 2),
         y: Math.floor((maxY - height) / 2),
         width,
         height,
-      };
+      });
       announceSoon();
       return;
     }
@@ -262,20 +326,20 @@
     if (event.ctrlKey) {
       // Ctrl+arrow resizes the right and bottom edges in even steps.
       const step = event.shiftKey ? 20 : 2;
-      selection = {
+      updateSelection({
         x,
         y,
         width: clamp(width + arrow.x * step, 2, even(maxX - x)),
         height: clamp(height + arrow.y * step, 2, even(maxY - y)),
-      };
+      });
     } else {
       const step = event.shiftKey ? 10 : 1;
-      selection = {
+      updateSelection({
         x: clamp(x + arrow.x * step, 0, maxX - width),
         y: clamp(y + arrow.y * step, 0, maxY - height),
         width,
         height,
-      };
+      });
     }
     announceSoon();
   }
@@ -291,6 +355,7 @@
   onresize={() => (dpr = window.devicePixelRatio)}
   onkeydown={handleKeydown}
   onkeyup={handleKeyup}
+  onblur={() => (enterPress = undefined)}
   oncontextmenu={blockReloadMenu}
 />
 
@@ -327,7 +392,7 @@
     <div class="dim"></div>
   {/if}
 
-  <p class="hint" id="region-hint">
+  <p class={finishError ? "visually-hidden" : "hint"} id="region-hint">
     <span class="hint-title">{messages.regionHint}</span>
     <span class="hint-keys">{messages.regionKeys}</span>
   </p>
@@ -356,11 +421,24 @@
     bind:offsetWidth={toolbarWidth}
     bind:offsetHeight={toolbarHeight}
   >
-    <button type="button" class="secondary" onclick={() => finish(null)}>{messages.cancel}</button>
-    <button type="button" disabled={!selection} onclick={() => selection && finish(selection)}>
+    <button type="button" class="secondary" data-region-action="cancel" aria-disabled={finished} onclick={() => void finish(null)}>{messages.cancel}</button>
+    <button
+      type="button"
+      data-region-action="confirm"
+      disabled={!selection}
+      aria-disabled={selection ? finished || drag !== null : undefined}
+      onclick={() => { if (selection) void finish(selection); }}
+    >
       {messages.confirm}
     </button>
   </div>
+  {#if finishError}
+    {#key finishError}
+      <p class="finish-error" role="alert" style:top={`${finishErrorTop}px`} bind:offsetHeight={finishErrorHeight}>
+        {messages.regionFinishError}
+      </p>
+    {/key}
+  {/if}
 </div>
 
 <style>
@@ -489,6 +567,7 @@
   }
 
   .hint,
+  .finish-error,
   .badge {
     position: absolute;
     border: 1px solid var(--panel-border);
@@ -497,20 +576,30 @@
     pointer-events: none;
   }
 
-  .hint {
+  .hint,
+  .finish-error {
     box-sizing: border-box;
-    top: 24px;
     left: 50%;
+    border-radius: 10px;
+    text-align: center;
+    transform: translateX(-50%);
+  }
+
+  .hint {
+    top: 24px;
     max-width: calc(100% - 32px);
     padding: 9px 16px;
-    border-radius: 10px;
     display: grid;
     gap: 3px;
     overflow: hidden;
-    text-align: center;
-    white-space: normal;
-    transform: translateX(-50%);
     transition: opacity 120ms ease-out;
+  }
+
+  .finish-error {
+    width: max-content;
+    max-width: calc(100% - 16px);
+    padding: 6px 10px;
+    overflow-wrap: anywhere;
   }
 
   .hint-title {
@@ -577,12 +666,12 @@
       color 120ms ease-out;
   }
 
-  button:hover:not(:disabled) {
+  button:hover:not(:disabled, [aria-disabled="true"]) {
     border-color: var(--accent-hover);
     background: var(--accent-hover);
   }
 
-  button:active:not(:disabled) {
+  button:active:not(:disabled, [aria-disabled="true"]) {
     border-color: var(--accent-pressed);
     background: var(--accent-pressed);
   }
@@ -593,14 +682,15 @@
     background: var(--surface);
   }
 
-  button.secondary:hover:not(:disabled),
-  button.secondary:active:not(:disabled) {
+  button.secondary:hover:not(:disabled, [aria-disabled="true"]),
+  button.secondary:active:not(:disabled, [aria-disabled="true"]) {
     border-color: var(--accent);
     color: var(--accent-text);
     background: var(--surface-subtle);
   }
 
-  button:disabled {
+  button:disabled,
+  button[aria-disabled="true"] {
     border-color: var(--panel-border);
     color: var(--text-muted);
     background: var(--surface-subtle);

@@ -71,9 +71,11 @@ installer is provided.
    In a window-only session, "Refresh window list" also looks for monitors.
    - **Region**: choose a monitor and press "Select region", and the screen of that monitor
      dims. Drag to draw a region, drag inside it to move it, and use the corner and edge
-     handles to resize it (arrow keys move it by 1px, with Shift by 10px, and
-     Ctrl+arrow keys extend or shrink the right and bottom edges). "Confirm" or Enter confirms,
-     Esc cancels. The region width and height are made even (in physical pixels).
+     handles to resize it. With no selection, the first arrow key creates a centered region
+     about half the monitor's width and height. Arrow keys move it by 1 physical pixel,
+     or 10 with Shift+arrow. Ctrl+arrow resizes the right or bottom edge by 2 physical pixels,
+     or 20 with Ctrl+Shift+arrow. "Confirm" or Enter confirms, and Esc cancels.
+     The region width and height are made even (in physical pixels).
      The selected region is kept until the app exits, or until a refresh finds that its
      monitor is gone or replaced, or that the region no longer fits.
 2. If needed, change settings in "Settings". Changes are kept after a restart.
@@ -707,6 +709,16 @@ and `ffmpeg -hide_banner -encoders`.
 Neither platform repairs an unfinished recording after a crash or supports pause/resume
 or microphone recording.
 
+### Hotkey conflicts
+
+If another app uses the default Ctrl+Shift+F9 or the key you set, pxlspool launches
+without the hotkey. The record button still works and Settings shows the error.
+A recording hotkey assigned to a region editing shortcut, such as Ctrl+Right
+Arrow, can prevent that shortcut from reaching the region selector. Change the
+recording hotkey or use the mouse to adjust the region.
+During region selection, the hotkey can stop an ongoing CLI recording. Starting
+a new recording with the hotkey is blocked until selection ends.
+
 ### Linux capture
 
 While listing targets or resolving the target for recording, pxlspool reports a
@@ -795,8 +807,6 @@ With an older FFmpeg the unfinished file is unplayable.
   H.264 / HEVC ends with an error when the region no longer fits on the screen. If the video up to that point
   was saved, the error names it. Select the region within one monitor (a region spanning multiple monitors
   cannot be selected).
-- **Hotkey conflicts**: if the default Ctrl+Shift+F9 (or the key you set) is used by another app,
-  pxlspool launches without the hotkey (the record button still works). "Settings" shows the error.
 - **Closing the window and signing out**: closing the window while recording
   finalizes the recording, then the app exits. The window disappears immediately, and for a lossless
   recording with audio a recovery mux may continue in the background. If finalization

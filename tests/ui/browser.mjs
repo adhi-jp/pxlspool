@@ -1044,6 +1044,19 @@ await test("region selection failure shows the error and returns focus", async (
   assert(document.activeElement === regionButton(), "Focus did not return after failure");
 });
 
+await test("a region selection failure preserves deliberately moved caption focus", async () => {
+  await click(modeRadio("region"));
+  const selection = deferred();
+  mock.handlers.set("select_region", () => selection.promise);
+  await click(regionButton());
+  const caption = find('button[aria-label="Minimize"]');
+  caption.focus();
+  selection.reject("Could not select the region");
+  await settle();
+  assert(same(alerts(), ["Could not select the region"]), "Selection failure missing");
+  assert(document.activeElement === caption && !regionButton().disabled, "Selection failure stole focus or blocked retry");
+});
+
 await test("a completion without a recovery path survives a later region error", async () => {
   const error = "Recording failed: Device removed";
   const settings = {
@@ -1526,12 +1539,21 @@ const pointer = (target, type, x, y, options = {}) => target.dispatchEvent(new P
   bubbles: true, cancelable: true, composed: true, pointerId: 1, pointerType: "mouse", isPrimary: true,
   button: type === "pointermove" ? -1 : 0, buttons: type === "pointerup" ? 0 : 1, clientX: x, clientY: y, ...options,
 }));
+function keyEvent(target, type, key, modifiers = {}) {
+  const event = new KeyboardEvent(type, { key, bubbles: true, cancelable: true, ...modifiers });
+  target.dispatchEvent(event);
+  return event;
+}
 const hold = async (key, modifiers) => {
-  const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...modifiers });
-  document.activeElement.dispatchEvent(event);
+  const event = keyEvent(document.activeElement, "keydown", key, modifiers);
   await settle();
   return event;
 };
+async function release(key, target = document.activeElement) {
+  const event = keyEvent(target, "keyup", key);
+  await settle();
+  return event;
+}
 // Press on whatever a real pointer would hit, then move and release on the capturing overlay.
 async function drag([x0, y0], [x1, y1]) {
   const target = document.elementFromPoint(x0, y0);
@@ -1544,8 +1566,8 @@ async function drag([x0, y0], [x1, y1]) {
   return target;
 }
 async function pressOn(target, key, modifiers = {}) {
-  target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...modifiers }));
-  target.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true, cancelable: true, ...modifiers }));
+  keyEvent(target, "keydown", key, modifiers);
+  keyEvent(target, "keyup", key, modifiers);
   await settle();
 }
 function press(key, modifiers) {
@@ -2526,7 +2548,8 @@ await test("the download page can be opened during a recording, which stays stop
   mock.handlers.set("open_release_page", () => open.promise);
   assert(!updateButton().disabled, "Download page unavailable during a recording");
   await click(updateButton());
-  assert(argsOf("open_release_page").length === 1, "Download page was not requested");
+  await click(updateButton());
+  assert(argsOf("open_release_page").length === 1, "The pending download page was requested twice");
   const stop = find(".record-button");
   assert(!stop.disabled && stop.textContent.includes("Stop recording"), "Opening the page locked the recording");
   open.reject("Could not open the release page: denied");
@@ -2708,19 +2731,34 @@ await test("a status reply sent before disabling updates cannot announce an old 
   assert(updateRow()?.textContent.includes("0.5.1"), "The fresh update was lost");
 });
 
-await test("an update action failure cannot reappear after disabling and reenabling updates", async () => {
-  const open = deferred();
-  mock.handlers.set("open_release_page", () => open.promise);
-  await click(updateButton());
-  assert(argsOf("open_release_page").length === 1, "Opening the download page was not requested");
-  await click(gear());
-  await click(autoUpdateCheckbox());
-  await click(autoUpdateCheckbox());
-  await click(gear());
-  open.reject("Could not open the release page: denied");
-  await settle();
-  assert(!alerts().length, "The stale action error was shown after reenabling updates");
-}, withUpdate("available"));
+for (const outcome of ["resolve", "reject"]) {
+  await test(`a stale download request cannot release the newer request when it ${outcome}s`, async () => {
+    const oldOpen = deferred();
+    mock.handlers.set("open_release_page", () => oldOpen.promise);
+    await click(updateButton());
+    await click(gear());
+    await click(autoUpdateCheckbox());
+    await click(autoUpdateCheckbox());
+    await click(gear());
+
+    const currentOpen = deferred();
+    mock.handlers.set("open_release_page", () => currentOpen.promise);
+    await click(updateButton());
+    assert(argsOf("open_release_page").length === 2, "The old request blocked the next update operation");
+    oldOpen[outcome]("Could not open the release page: old request");
+    await settle();
+    assert(!alerts().length && document.activeElement === updateButton(), "The stale action showed an error or moved focus");
+    await click(updateButton());
+    assert(argsOf("open_release_page").length === 2, "The old request released the current request's guard");
+
+    currentOpen.reject("Could not open the release page: current request");
+    await settle();
+    assert(same(alerts(), ["Could not open the release page: current request"]), "The current error was hidden");
+    mock.handlers.delete("open_release_page");
+    await click(updateButton());
+    assert(argsOf("open_release_page").length === 3 && !alerts().length, "A finished request could not be retried");
+  }, withUpdate("available"));
+}
 
 for (const [language, label, hint] of [
   ["en", "Update automatically", "Checks GitHub for new versions and gets them ready for the next start."],
@@ -3037,14 +3075,61 @@ await overlayTest("reload keys and the page menu cannot drop the drawn region", 
   assert(!contextMenu(surface()), "The page menu can reload the page");
 });
 
-await overlayTest("region Enter on the confirm button is left to its click", async () => {
-  await drag([100, 100], [300, 240]);
-  toolbarButton("Confirm").focus();
-  await press("Enter");
-  assert(finishes().length === 0, `Enter keydown on the button sent: ${JSON.stringify(finishes())}`);
-  await click(toolbarButton("Confirm"));
-  const expected = { x: 100, y: 100, width: 200, height: 140 };
-  assert(finishes().length === 1 && same(finishes()[0], expected), `Wrong confirmations: ${JSON.stringify(finishes())}`);
+await test("main window prevents only repeated Enter activation on buttons during an observed press", async () => {
+  const button = find(".record-button");
+  button.focus();
+  assert(!(await hold("Enter")).defaultPrevented, "The initial Enter was prevented");
+  assert((await hold("Enter", { repeat: true })).defaultPrevented, "Held Enter could activate the button again");
+  assert(!keyEvent(document.body, "keydown", "Enter", { repeat: true }).defaultPrevented, "Enter on the body was prevented");
+  assert(!(await hold(" ", { repeat: true })).defaultPrevented && !(await hold("ArrowRight", { repeat: true })).defaultPrevented,
+    "A non-Enter key was prevented");
+  await release("Enter", document.body);
+  assert(!(await hold("Enter", { repeat: true })).defaultPrevented, "Keyup did not clear the observed press");
+  window.dispatchEvent(new Event("blur"));
+  assert(!(await hold("Enter", { repeat: true })).defaultPrevented, "The initial Enter after blur was prevented");
+  assert((await hold("Enter", { repeat: true })).defaultPrevented, "The new press could activate the button twice");
+  await click(button);
+  assert(argsOf("start_recording").length === 1, "Direct button activation was blocked");
+});
+
+for (const label of ["Confirm", "Cancel"]) {
+  await overlayTest(`region Enter activates ${label} once on release`, async () => {
+    await drag([100, 100], [300, 240]);
+    toolbarButton(label).focus();
+    assert((await hold("Enter")).defaultPrevented && (await hold("Enter", { repeat: true })).defaultPrevented,
+      "Enter could trigger the button's native action");
+    assert(!finishes().length, "Enter submitted before it was released");
+    assert((await release("Enter")).defaultPrevented, "Enter release retained its native action");
+    const expected = label === "Cancel" ? null : { x: 100, y: 100, width: 200, height: 140 };
+    assert(finishes().length === 1 && same(finishes()[0], expected), `Wrong submission: ${JSON.stringify(finishes())}`);
+  });
+}
+
+await overlayTest("region Enter ignores an unavailable, interrupted or retargeted press", async () => {
+  await hold("Enter");
+  await press("ArrowRight");
+  await release("Enter");
+  assert(find(".selection") && !finishes().length, "An Enter pressed without a selection confirmed it later");
+
+  assert((await hold("Enter", { repeat: true })).defaultPrevented, "A repeat arriving on its own was not prevented");
+  await release("Enter");
+  assert(!finishes().length, "A repeat-only Enter confirmed the selection");
+
+  await hold("Enter");
+  window.dispatchEvent(new Event("blur"));
+  await release("Enter");
+  assert(!finishes().length, "An Enter interrupted by blur confirmed the selection");
+
+  await hold("Enter");
+  toolbarButton("Cancel").focus();
+  await release("Enter");
+  assert(!finishes().length, "Moving focus changed which action Enter would submit");
+
+  surface().focus();
+  await hold("Enter");
+  await drag([100, 100], [200, 180]);
+  await release("Enter");
+  assert(!finishes().length, "Starting a drag did not clear the earlier Enter press");
 });
 
 await overlayTest("region Escape cancels", async () => {
@@ -3060,11 +3145,12 @@ await overlayTest("region Escape on the page body cancels before the overlay has
   assert(finishes().length === 1 && finishes()[0] === null, `Escape did not cancel: ${JSON.stringify(finishes())}`);
 });
 
-await overlayTest("region Enter on the page body confirms the selection", async () => {
+await overlayTest("region Enter can start on the surface and confirm on release on the body", async () => {
   await drag([100, 100], [300, 240]);
+  assert((await hold("Enter")).defaultPrevented && !finishes().length, "The surface confirmed before Enter was released");
   surface().blur();
   assert(document.activeElement === document.body, "Overlay kept focus");
-  await pressOn(document.body, "Enter");
+  await release("Enter");
   const expected = { x: 100, y: 100, width: 200, height: 140 };
   assert(finishes().length === 1 && same(finishes()[0], expected), `Wrong confirmations: ${JSON.stringify(finishes())}`);
 });
@@ -3073,6 +3159,131 @@ await overlayTest("region cancel button cancels once", async () => {
   await click(toolbarButton("Cancel"));
   await press("Escape");
   assert(finishes().length === 1 && finishes()[0] === null, "Cancel button did not cancel once");
+});
+
+for (const [language, label, error] of [
+  ["en", "Confirm", "Could not send the region selection. Try again."],
+  ["ja", "確定", "範囲の選択結果を送信できませんでした。もう一度お試しください。"],
+]) {
+  await overlayTest(`region confirmation errors can be retried without changing the selection in ${language}`, async () => {
+    const x = Math.floor(innerWidth / 2) - 60;
+    const expected = { x, y: 20, width: 140, height: 64 };
+    await drag([x, 20], [x + 140, 84]);
+    const confirm = toolbarButton(label);
+    const request = deferred();
+    mock.handlers.set("finish_region_select", () => request.promise);
+    await click(confirm);
+    assert(document.activeElement === confirm && !confirm.disabled && confirm.getAttribute("aria-disabled") === "true",
+      "A pending confirmation lost focus or stayed available");
+    confirm.click();
+    await press("Escape");
+    await press("ArrowRight");
+    await drag([360, 300], [450, 390]);
+    assert(finishes().length === 1 && same(finishes()[0], expected), "A pending confirmation sent another request or the wrong selection");
+    assertSelection(expected, "Pending confirmation");
+    await hold("Enter");
+    request.reject("IPC failed with a long detail that belongs in the console");
+    await settle();
+    await release("Enter");
+    assert(finishes().length === 1, "Enter pressed while sending retried after the rejection");
+    await frame();
+    const alert = find('[role="alert"]');
+    const hint = find("#region-hint");
+    assert(alert?.textContent.trim() === error && hint.classList.contains("visually-hidden") &&
+      surface().getAttribute("aria-describedby") === hint.id, "The short alert or accessible hint is missing");
+    const bounds = surface().getBoundingClientRect();
+    const message = visibleBox(alert, bounds, "Region retry message");
+    const dimensions = visibleBox(find(".badge"), bounds, "Region dimensions badge");
+    const toolbar = visibleBox(find(".toolbar"), bounds, "Region toolbar");
+    assert(message.top >= Math.max(dimensions.bottom, toolbar.bottom), "The retry message was not placed below the top controls");
+    assert(document.activeElement === confirm && confirm.getAttribute("aria-disabled") === "false", "Failure lost focus or prevented retry");
+
+    const retry = deferred();
+    mock.handlers.set("finish_region_select", () => retry.promise);
+    await click(confirm);
+    assert(!find('[role="alert"]'), "Retry kept the old alert");
+    retry.reject("IPC failed with a long detail that belongs in the console");
+    await settle();
+    const nextAlert = find('[role="alert"]');
+    assert(nextAlert?.textContent.trim() === error && nextAlert !== alert, "An identical failure was not announced again");
+    pointer(find(".selection"), "pointerdown", x + 30, 44);
+    pointer(surface(), "pointerup", x + 30, 44);
+    await settle();
+    assert(find('[role="alert"]') === nextAlert, "A click without editing cleared the retry message");
+    await press("ArrowRight");
+    const edited = { ...expected, x: x + 1 };
+    assertSelection(edited, "Edit after an error");
+    assert(!alerts().length && hint.classList.contains("hint"), "An arrow edit did not restore the ordinary hint");
+    mock.handlers.delete("finish_region_select");
+    await click(confirm);
+    assert(finishes().length === 3 && same(finishes()[0], expected) && same(finishes()[1], expected) &&
+      same(finishes()[2], edited) && !alerts().length,
+      "Retry lost the selection or kept the failure");
+  }, 1, () => `lang=${language}`);
+}
+
+await overlayTest("Escape releases an active region drag and a failed cancellation permits a new drag", async () => {
+  let captured;
+  const released = [];
+  surface().setPointerCapture = (id) => { captured = id; };
+  surface().hasPointerCapture = (id) => captured === id;
+  surface().releasePointerCapture = (id) => { released.push(id); captured = undefined; };
+  pointer(surface(), "pointerdown", 100, 100);
+  pointer(surface(), "pointermove", 300, 240);
+  const expected = { x: 100, y: 100, width: 200, height: 140 };
+  await press("ArrowRight", { ctrlKey: true });
+  assertSelection(expected, "Keyboard during drag");
+  await press("Enter");
+  toolbarButton("Confirm").click();
+  assert(!finishes().length, "A drag was confirmed before it ended");
+
+  const request = deferred();
+  mock.handlers.set("finish_region_select", () => request.promise);
+  await press("Escape");
+  assert(same(finishes(), [null]) && same(released, [1]) && !surface().classList.contains("dragging"),
+    "Cancel did not release the drag and send a single request");
+  request.reject("IPC failed");
+  await settle();
+  const alert = find('[role="alert"]');
+  assert(alert, "Cancel rejection did not show an alert");
+  assert((await hold("Escape", { repeat: true })).defaultPrevented, "Repeat Escape was not prevented");
+  await release("Escape");
+  assert(finishes().length === 1 && find('[role="alert"]') === alert, "Held Escape retried the failed cancellation");
+  assertSelection(expected, "Failed cancellation");
+
+  await drag([350, 300], [450, 390]);
+  assertSelection({ x: 350, y: 300, width: 100, height: 90 }, "New drag after cancellation failed");
+  assert(!alerts().length && find("#region-hint").classList.contains("hint"), "A new drag did not restore the hint");
+  mock.handlers.delete("finish_region_select");
+  await press("Escape");
+  assert(same(finishes(), [null, null]) && !alerts().length, "Cancellation could not be retried");
+});
+
+await overlayTest("a failed cancellation without a selection puts the retry message above the docked buttons", async () => {
+  mock.handlers.set("finish_region_select", () => Promise.reject("IPC failed"));
+  await press("Escape");
+  await frame();
+  const bounds = surface().getBoundingClientRect();
+  const message = visibleBox(find('[role="alert"]'), bounds, "Region retry message");
+  const toolbar = visibleBox(find(".toolbar"), bounds, "Docked region toolbar");
+  const confirm = toolbarButton("Confirm");
+  assert(message.bottom <= toolbar.top && !find(".selection") && !find(".badge"), "The message overlapped the empty picker controls");
+  assert(confirm.disabled && !confirm.hasAttribute("aria-disabled"), "Empty selection had conflicting Confirm states");
+  await press("ArrowRight");
+  assert(find(".selection") && !alerts().length && find("#region-hint").classList.contains("hint"), "The first edit did not restore the hint");
+});
+
+await overlayTest("region retry message fits between controls near opposite edges", async () => {
+  const x = Math.floor(innerWidth / 2) - 60;
+  await drag([x, 20], [x + 140, innerHeight - 4]);
+  mock.handlers.set("finish_region_select", () => Promise.reject("IPC failed"));
+  await press("Enter");
+  await frame();
+  const bounds = surface().getBoundingClientRect();
+  const message = visibleBox(find('[role="alert"]'), bounds, "Region retry message");
+  const dimensions = visibleBox(find(".badge"), bounds, "Region dimensions badge");
+  const toolbar = visibleBox(find(".toolbar"), bounds, "Region toolbar");
+  assert(message.top >= dimensions.bottom && message.bottom <= toolbar.top, "The retry message overlapped the edge controls");
 });
 
 await overlayTest("region confirm is disabled without a selection; controls are named", async () => {

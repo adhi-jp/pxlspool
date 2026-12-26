@@ -89,6 +89,7 @@ export const ja: Messages = {
   regionTitle: "録画範囲の選択",
   regionHint: "ドラッグまたは矢印キーで録画範囲を作成",
   regionKeys: "矢印キーで移動 · Ctrl+矢印キーでサイズ変更 · Shift で移動・変更幅を拡大 · Enter で確定 · Esc でキャンセル",
+  regionFinishError: "範囲の選択結果を送信できませんでした。もう一度お試しください。",
   regionEmptyAnnouncement: "録画範囲が選択されていません",
   regionAnnouncement: ({ x, y, width, height }) =>
     `位置 X ${x}、Y ${y}。幅 ${width}、高さ ${height}（物理ピクセル）`,

@@ -337,6 +337,7 @@
   // The checkbox changes before the save completes. Poll using the last saved setting.
   let updatesEnabled = false;
   let updateOperation = 0;
+  let pendingReleasePage: number | undefined;
   let recordingOperation = 0;
   let sessionSerial = 0;
   let lastSavedSessionSerial: number | undefined;
@@ -348,6 +349,7 @@
   // already belong to a newer action, such as a failed region selection.
   let lastStatusError: string | null = null;
   let lastFailureSerial = 0;
+  let enterDown = false;
 
   onMount(() => {
     startStatusPolling();
@@ -662,6 +664,7 @@
   // Wait until the selection overlay closes. On cancel (null), keep the previous region.
   async function selectRegion() {
     if (selectedMonitorIndex == null) return;
+    const returnFocus = focusedOrNull(regionButton);
     selectingRegion = true;
     errorMessage = "";
     try {
@@ -674,9 +677,7 @@
     } finally {
       selectingRegion = false;
     }
-    // Return focus that was lost to disabling during selection to the button.
-    await tick();
-    regionButton?.focus();
+    await restoreFocus(() => regionButton, returnFocus);
   }
 
   function selectedTarget(): CaptureTarget | undefined {
@@ -864,13 +865,16 @@
 
   // This does not set busy, because a recording must stay stoppable meanwhile.
   async function openReleasePage() {
-    if (disposed || !updatesEnabled) return;
     const operation = updateOperation;
+    if (disposed || !updatesEnabled || pendingReleasePage === operation) return;
+    pendingReleasePage = operation;
     updateError = "";
     try {
       await invoke("open_release_page");
     } catch (error) {
       if (isCurrentUpdateOperation(operation)) updateError = formatError(error);
+    } finally {
+      if (pendingReleasePage === operation) pendingReleasePage = undefined;
     }
   }
 
@@ -1234,6 +1238,10 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.key === "Enter") {
+      if (enterDown && event.repeat && event.target instanceof HTMLButtonElement) event.preventDefault();
+      enterDown = true;
+    }
     if (countdown && event.key === "Escape") cancelCountdown();
     if (isReloadKey(event)) {
       event.preventDefault();
@@ -1244,6 +1252,8 @@
 
 <svelte:window
   onkeydown={handleWindowKeydown}
+  onkeyup={(event) => { if (event.key === "Enter") enterDown = false; }}
+  onblur={() => (enterDown = false)}
   onfocus={() => {
     if (captureMode === "window") void reloadWindows();
   }}
