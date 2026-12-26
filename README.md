@@ -770,6 +770,10 @@ With an older FFmpeg the unfinished file is unplayable.
 - **Small recording areas** may be rejected by H.264 or HEVC encoders.
   The minimum width and height depend on the encoder. If it fails to start,
   enlarge the window or recording region, or choose Lossless.
+- **Minimized windows** may deliver no images until you restore them.
+  For predictable dimensions, restore the window and finish resizing it
+  before you start recording. If the window keeps growing during startup,
+  an MP4 can be cropped from the first frame.
 - **MP4 file size and motion**: pxlspool requests variable bitrate for H.264 and HEVC
   so that simple scenes can take less space. It uses the selected target for both the
   average and requested peak. Actual rates depend on the encoder and can exceed
@@ -807,9 +811,12 @@ With an older FFmpeg the unfinished file is unplayable.
   audio device opens. Start recording before the sound you need and leave
   a margin after it ends. Audio the device has yet to deliver when you stop
   is lost. Late delivery can also cause gaps or delay the sound.
-- **Resizing the recording target**: if the target window is resized during a lossless recording,
-  the recording ends normally at that point and what was recorded until then is saved. H.264 / HEVC
-  keeps recording at the size of the first frame (any growth is cropped, anchored at the top left,
+- **Resizing the recording target** can delay the first image. Lossless
+  window recording starts with an image that matches the current window
+  size. If you stop before the first usable image, there is no video to save.
+  Once recording has started, resizing the window ends a lossless recording
+  normally and saves the video up to that point. H.264 / HEVC keeps
+  recording at the size of the first frame (any growth is cropped, anchored at the top left,
   and any shrinkage is padded with black). For a window with an odd width or height,
   H.264 / HEVC drops the last column or row on Windows to keep the encoded dimensions
   even, while Linux pads to the next even size.

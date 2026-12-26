@@ -664,6 +664,10 @@ impl GraphicsCaptureApiHandler for LosslessHandler {
     type Flags = LosslessFlags;
     type Error = String;
 
+    fn stop_on_resize(&self) -> bool {
+        true
+    }
+
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
         crate::input_log::end_on_thread_exit(ctx.flags.shared.input_clock.clone());
         Ok(Self {
@@ -2097,18 +2101,24 @@ pub(crate) mod tests {
         tail.writer_finished()
     }
 
-    fn decode_rgb_and_timestamps(path: &Path) -> (Vec<u8>, Vec<f64>) {
+    // Use the same sidecar as the recorder, including when the test binary
+    // and ffmpeg.exe are copied together to a disposable desktop.
+    pub(crate) fn ffmpeg() -> Command {
         let mut command = Command::new(ffmpeg_path().expect("bundled ffmpeg should exist"));
+        hide_console(&mut command);
         command
+    }
+
+    fn decode_rgb_and_timestamps(path: &Path) -> (Vec<u8>, Vec<f64>) {
+        let decoded = ffmpeg()
             .args(["-hide_banner", "-i"])
             .arg(path)
             .args([
                 "-map", "0:v:0", "-vf", "showinfo", "-fps_mode", "passthrough",
                 "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
             ])
-            .stdin(Stdio::null());
-        hide_console(&mut command);
-        let decoded = command.output().expect("test video should be decoded");
+            .stdin(Stdio::null())
+            .output().expect("test video should be decoded");
         let stderr = String::from_utf8_lossy(&decoded.stderr);
         assert!(decoded.status.success(), "{stderr}");
         let timestamps = stderr
@@ -2480,7 +2490,7 @@ pub(crate) mod tests {
     }
 
     fn decode_pcm(path: &Path) -> Vec<u8> {
-        let audio = Command::new(ffmpeg_path().unwrap())
+        let audio = ffmpeg()
             .args(["-nostdin", "-v", "error", "-xerror", "-i"])
             .arg(path)
             .args(["-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"])
@@ -2710,7 +2720,7 @@ pub(crate) mod tests {
                 ), "missing WAV recovery path for {declared} declared bytes");
                 assert_eq!(fs::read(&path).unwrap(), bytes);
             }
-            let audio = Command::new(ffmpeg_path().unwrap())
+            let audio = ffmpeg()
                 .args(["-nostdin", "-v", "error", "-xerror", "-i"])
                 .arg(&tail.paths.final_path)
                 .args(["-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"])

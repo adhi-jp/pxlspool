@@ -6129,9 +6129,7 @@ pub(crate) mod tests {
                 unreachable!()
             };
             encoder.finish().unwrap();
-            let ffmpeg = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("binaries/ffmpeg-x86_64-pc-windows-msvc.exe");
-            let decoded = std::process::Command::new(ffmpeg)
+            let decoded = crate::lossless::tests::ffmpeg()
                 .args(["-nostdin", "-v", "error", "-xerror", "-i"])
                 .arg(&output)
                 .args(["-map", "0:v:0", "-f", "null", "-"])
@@ -6239,14 +6237,12 @@ pub(crate) mod tests {
             assert!(closed, "{name}: the partially recorded MP4 was not closed");
 
             // The sidecar cannot decode AAC, but the file duration covers the longer stream.
-            let decoded = std::process::Command::new(
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries/ffmpeg-x86_64-pc-windows-msvc.exe"),
-            )
-            .args(["-nostdin", "-hide_banner", "-xerror", "-i"])
-            .arg(&output)
-            .args(["-map", "0:v:0", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
-            .output()
-            .unwrap();
+            let decoded = crate::lossless::tests::ffmpeg()
+                .args(["-nostdin", "-hide_banner", "-xerror", "-i"])
+                .arg(&output)
+                .args(["-map", "0:v:0", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
+                .output()
+                .unwrap();
             let log = String::from_utf8_lossy(&decoded.stderr);
             assert!(decoded.status.success(), "{name}: {log}");
             let video = decoded.stdout.len() as f64 / (320.0 * 240.0 * 60.0);
@@ -6323,10 +6319,8 @@ pub(crate) mod tests {
                 encoder.send_audio_buffer(&[0; 3_200], 0).unwrap();
             }
             encoder.finish().unwrap();
-            let ffmpeg = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("binaries/ffmpeg-x86_64-pc-windows-msvc.exe");
             // The sidecar cannot decode AAC, so only look for the stream.
-            let decoded = std::process::Command::new(ffmpeg)
+            let decoded = crate::lossless::tests::ffmpeg()
                 .args(["-nostdin", "-hide_banner", "-xerror", "-i"])
                 .arg(&output)
                 .args(["-map", "0:v:0", "-f", "null", "-"])
@@ -6476,15 +6470,13 @@ pub(crate) mod tests {
         use windows_capture::graphics_capture_api::FAIL_NEXT_FRAME;
         // Gray frames, scaled to a known size.
         let decode = |output: &Path, size: &str| {
-            let decoded = std::process::Command::new(
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries/ffmpeg-x86_64-pc-windows-msvc.exe"),
-            )
-            .args(["-nostdin", "-hide_banner", "-xerror", "-i"])
-            .arg(output)
-            .args(["-map", "0:v:0", "-fps_mode", "passthrough", "-s", size])
-            .args(["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
-            .output()
-            .unwrap();
+            let decoded = crate::lossless::tests::ffmpeg()
+                .args(["-nostdin", "-hide_banner", "-xerror", "-i"])
+                .arg(output)
+                .args(["-map", "0:v:0", "-fps_mode", "passthrough", "-s", size])
+                .args(["-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
+                .output()
+                .unwrap();
             assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
             decoded.stdout
         };
@@ -6565,17 +6557,57 @@ pub(crate) mod tests {
         println!("region: {frames} frames up to the change");
         assert!(frames >= 30, "{frames} frames");
 
-        // Create the pool while minimized. The first usable image after restore
-        // must determine the encoder size, even if the pool started much smaller.
+        // Restoring a static window can produce just one image. Pump its messages
+        // without forcing another frame by repainting or resizing the window.
+        let capture_restored = |codec, name: &str, output: &Path| {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PM_REMOVE, PeekMessageW};
+
+            window.paint(320, 220, true);
+            window.set_minimized(true);
+            let session = window.record(codec, None, output);
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(session.capture.encoder_works(), None, "{name}: started while minimized");
+            window.set_minimized(false);
+            wait_for_encoder(&session, name, &mut || {
+                // SAFETY: this thread owns the test window and its message queue.
+                unsafe {
+                    let mut message = std::mem::zeroed();
+                    while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&message);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            });
+            let GraphicsCaptureItemType::Window((item, _)) =
+                Window::from_raw_hwnd(window.0).try_into().unwrap() else { unreachable!() };
+            let size = item.Size().unwrap();
+            assert!(size.Width >= 240 && size.Height >= 160, "window did not restore");
+            (session, (size.Width as u32, size.Height as u32))
+        };
+
+        let output = directory.join("minimized.mkv");
+        let (session, (width, height)) = capture_restored(Codec::Lossless, "minimized lossless", &output);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut resize_width = 240;
+        while !session.capture.is_finished() {
+            assert!(Instant::now() < deadline, "lossless kept recording while the window was resizing");
+            window.step(resize_width, 160);
+            resize_width = if resize_width == 240 { 264 } else { 240 };
+        }
+        assert_eq!(stop_session(session), Ok(output.to_string_lossy().into_owned()));
+        let decoded = crate::lossless::tests::ffmpeg()
+            .args(["-nostdin", "-hide_banner", "-xerror", "-i"])
+            .arg(&output)
+            .args(["-map", "0:v:0", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+        assert_eq!(decoded.stdout.len(), (width * height) as usize, "wrong restored lossless frame size");
+
         let output = directory.join("minimized.mp4");
-        window.paint(320, 220, true);
-        window.set_minimized(true);
-        let session = window.record(Codec::H264, None, &output);
-        window.set_minimized(false);
-        wait_for_encoder(&session, "minimized", &mut || window.paint(320, 220, true));
+        let (session, restored) = capture_restored(Codec::H264, "minimized H.264", &output);
         let ActiveCapture::Lossy { control, .. } = &session.capture else { unreachable!() };
-        let (width, height) = control.callback().lock().encoder_size.unwrap();
-        assert!(width >= 240 && height >= 160, "restored encoder size: {width}x{height}");
+        assert_eq!(control.callback().lock().encoder_size.unwrap(), even_encoder_size(restored).unwrap());
         for (w, h) in [(320, 220), (192, 128)] {
             let deadline = Instant::now() + Duration::from_secs(3);
             while Instant::now() < deadline {

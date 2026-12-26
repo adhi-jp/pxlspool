@@ -1,5 +1,9 @@
+// pxlspool patch: identify the current pool after a window startup restart.
+use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{self, AtomicBool, AtomicI32};
+use std::sync::atomic::{self, AtomicBool, AtomicI32, AtomicPtr, AtomicU8};
+// pxlspool patch: pace repeated startup replacements for a window that keeps changing size.
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use windows::Foundation::Metadata::ApiInformation;
@@ -9,10 +13,13 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Graphics::SizeInt32;
+// pxlspool patch: check the owning HWND before accepting a window's first frame.
+use windows::Win32::Foundation::{E_UNEXPECTED, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
-use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+// pxlspool patch: defer session restart to the capture thread message loop.
+use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, PostThreadMessageW, WM_APP, WM_QUIT};
 use windows::core::{HSTRING, IInspectable, Interface};
 
 use crate::capture::{GraphicsCaptureApiError, GraphicsCaptureApiHandler};
@@ -30,20 +37,32 @@ const FRAME_POOL_BUFFER_COUNT: i32 = 2;
 #[doc(hidden)]
 pub static FAIL_NEXT_FRAME: AtomicBool = AtomicBool::new(false);
 
-// pxlspool patch: Windows drops an error returned from an event handler, so end the capture here.
-// The caller must not hold the handler lock.
+// pxlspool patch: tell the handler once, even when the item closes during a stop or a failed restart.
+fn end_capture<T: GraphicsCaptureApiHandler>(
+    callback: &Mutex<T>,
+    halt: &AtomicBool,
+    result: &Mutex<Option<GraphicsCaptureApiError<T::Error>>>,
+    thread_id: u32,
+) -> windows::core::Result<()> {
+    if halt.swap(true, atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    if let Err(error) = callback.lock().on_closed() {
+        result.lock().get_or_insert(GraphicsCaptureApiError::FrameHandlerError(error));
+    }
+    unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM::default(), LPARAM::default()) }
+}
+
+// pxlspool patch: Windows drops errors returned from event handlers. Keep the first error and stop here.
 fn end_after_error<T: GraphicsCaptureApiHandler>(
-    error: windows::core::Error,
+    error: Error,
     callback: &Mutex<T>,
     halt: &AtomicBool,
     result: &Mutex<Option<GraphicsCaptureApiError<T::Error>>>,
     thread_id: u32,
 ) {
-    result.lock().get_or_insert(GraphicsCaptureApiError::GraphicsCaptureApiError(error.into()));
-    // The other workers of the recording learn about the end from this call. Keep the first error.
-    let _ = callback.lock().on_closed();
-    halt.store(true, atomic::Ordering::Relaxed);
-    let _ = unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM::default(), LPARAM::default()) };
+    result.lock().get_or_insert(GraphicsCaptureApiError::GraphicsCaptureApiError(error));
+    let _ = end_capture(callback, halt, result, thread_id);
 }
 
 #[derive(thiserror::Error, Eq, PartialEq, Clone, Debug)]
@@ -107,6 +126,168 @@ impl InternalCaptureControl {
     }
 }
 
+// pxlspool patch: restart on the capture thread after FrameArrived has released its frame.
+pub(crate) const RESTART_WINDOW_CAPTURE_MESSAGE: u32 = WM_APP + 0x442;
+// pxlspool patch: limit startup replacements while waiting for a usable frame.
+const MAX_WINDOW_RESTART_ATTEMPTS: u8 = 2;
+
+// pxlspool patch: only window captures can restart their session while waiting for the first frame.
+struct WindowStartup {
+    active_pool: AtomicPtr<c_void>,
+    restart_queued: AtomicBool,
+    restart_attempts: AtomicU8,
+    fixed_pool: bool,
+    minimum_size: i32,
+}
+
+// pxlspool patch: a changed window may need a fresh frame even if its content has stopped updating.
+enum StartupFrameAction {
+    Accept,
+    Skip,
+    Restart,
+}
+
+impl WindowStartup {
+    // pxlspool patch: a new minimization before the first frame starts a new restore attempt.
+    fn observe_minimized(&self, hwnd: HWND) -> bool {
+        let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        if minimized {
+            self.restart_attempts.store(0, atomic::Ordering::Relaxed);
+        }
+        minimized
+    }
+
+    // pxlspool patch: decide before discarding a frame. Honor a queued restart even if the size reverts.
+    fn first_frame_action(
+        &self,
+        item: &GraphicsCaptureItem,
+        hwnd: HWND,
+        content: SizeInt32,
+        pool: SizeInt32,
+    ) -> windows::core::Result<StartupFrameAction> {
+        if self.observe_minimized(hwnd) {
+            return Ok(StartupFrameAction::Skip);
+        }
+        let can_restart = self.restart_attempts.load(atomic::Ordering::Relaxed) < MAX_WINDOW_RESTART_ATTEMPTS;
+        if self.fixed_pool && !can_restart {
+            return Ok(StartupFrameAction::Accept);
+        }
+
+        let current = item.Size()?;
+        if current.Width < self.minimum_size || current.Height < self.minimum_size {
+            return Ok(StartupFrameAction::Skip);
+        }
+        let resizes_pool = if self.fixed_pool {
+            current.Width > pool.Width || current.Height > pool.Height
+        } else {
+            current != pool
+        };
+        if current == content && !resizes_pool {
+            return Ok(StartupFrameAction::Accept);
+        }
+        if !self.fixed_pool && resizes_pool {
+            // Lossless requires a pool that matches the window's new dimensions.
+            self.restart_attempts.store(0, atomic::Ordering::Relaxed);
+        } else if !can_restart {
+            return Err(windows::core::Error::new(
+                E_UNEXPECTED,
+                "Window capture did not deliver a frame at the current window size",
+            ));
+        }
+        Ok(StartupFrameAction::Restart)
+    }
+}
+
+// pxlspool patch: apply exactly the same options when constructing either capture session.
+#[derive(Clone, Copy)]
+struct SessionSettings {
+    cursor_capture_settings: CursorCaptureSettings,
+    draw_border_settings: DrawBorderSettings,
+    secondary_window_settings: SecondaryWindowSettings,
+    minimum_update_interval_settings: MinimumUpdateIntervalSettings,
+    dirty_region_settings: DirtyRegionSettings,
+}
+
+impl SessionSettings {
+    fn apply(self, session: &GraphicsCaptureSession) -> Result<(), Error> {
+        let Self {
+            cursor_capture_settings,
+            draw_border_settings,
+            secondary_window_settings,
+            minimum_update_interval_settings,
+            dirty_region_settings,
+        } = self;
+        if cursor_capture_settings != CursorCaptureSettings::Default {
+            if GraphicsCaptureApi::is_cursor_settings_supported()? {
+                match cursor_capture_settings {
+                    CursorCaptureSettings::Default => (),
+                    CursorCaptureSettings::WithCursor => session.SetIsCursorCaptureEnabled(true)?,
+                    CursorCaptureSettings::WithoutCursor => session.SetIsCursorCaptureEnabled(false)?,
+                };
+            } else {
+                return Err(Error::CursorConfigUnsupported);
+            }
+        }
+
+        if draw_border_settings != DrawBorderSettings::Default {
+            if GraphicsCaptureApi::is_border_settings_supported()? {
+                match draw_border_settings {
+                    DrawBorderSettings::Default => (),
+                    DrawBorderSettings::WithBorder => {
+                        session.SetIsBorderRequired(true)?;
+                    }
+                    DrawBorderSettings::WithoutBorder => session.SetIsBorderRequired(false)?,
+                }
+            } else {
+                return Err(Error::BorderConfigUnsupported);
+            }
+        }
+
+        if secondary_window_settings != SecondaryWindowSettings::Default {
+            if GraphicsCaptureApi::is_secondary_windows_supported()? {
+                match secondary_window_settings {
+                    SecondaryWindowSettings::Default => (),
+                    SecondaryWindowSettings::Include => session.SetIncludeSecondaryWindows(true)?,
+                    SecondaryWindowSettings::Exclude => session.SetIncludeSecondaryWindows(false)?,
+                }
+            } else {
+                return Err(Error::SecondaryWindowsUnsupported);
+            }
+        }
+
+        if minimum_update_interval_settings != MinimumUpdateIntervalSettings::Default {
+            if GraphicsCaptureApi::is_minimum_update_interval_supported()? {
+                match minimum_update_interval_settings {
+                    MinimumUpdateIntervalSettings::Default => (),
+                    MinimumUpdateIntervalSettings::Custom(duration) => {
+                        session.SetMinUpdateInterval(duration.into())?;
+                    }
+                }
+            } else {
+                return Err(Error::MinimumUpdateIntervalUnsupported);
+            }
+        }
+
+        if dirty_region_settings != DirtyRegionSettings::Default {
+            if GraphicsCaptureApi::is_dirty_region_supported()? {
+                match dirty_region_settings {
+                    DirtyRegionSettings::Default => (),
+                    DirtyRegionSettings::ReportOnly => {
+                        session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly)?
+                    }
+                    DirtyRegionSettings::ReportAndRender => {
+                        session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportAndRender)?
+                    }
+                }
+            } else {
+                return Err(Error::DirtyRegionUnsupported);
+            }
+        }
+
+        Ok(())
+    }
+}
+
 /// Manages a graphics capture session using the Windows Graphics Capture API.
 pub struct GraphicsCaptureApi {
     /// The [`windows::Graphics::Capture::GraphicsCaptureItem`] to be captured (e.g., a window or
@@ -115,11 +296,17 @@ pub struct GraphicsCaptureApi {
     /// The Direct3D 11 device used for the capture.
     _d3d_device: ID3D11Device,
     /// The WinRT [`windows::Graphics::DirectX::Direct3D11::IDirect3DDevice`] wrapper.
-    _direct3d_device: IDirect3DDevice,
+    // pxlspool patch: reuse the same Direct3D device and settings for the retry.
+    direct3d_device: IDirect3DDevice,
+    pixel_format: DirectXPixelFormat,
+    session_settings: SessionSettings,
+    window_startup: Option<Arc<WindowStartup>>,
+    last_window_restart: Option<Instant>,
+    pool_size: Arc<(AtomicI32, AtomicI32)>,
     /// The Direct3D 11 device context.
     _d3d_device_context: ID3D11DeviceContext,
     /// The frame pool that provides frames for the capture session.
-    frame_pool: Option<Arc<Direct3D11CaptureFramePool>>,
+    frame_pool: Option<Direct3D11CaptureFramePool>,
     /// The graphics capture session itself.
     session: Option<GraphicsCaptureSession>,
     /// An atomic boolean flag to signal the capture thread to stop.
@@ -130,6 +317,8 @@ pub struct GraphicsCaptureApi {
     capture_closed_event_token: i64,
     /// The token for the `FrameArrived` event handler.
     frame_arrived_event_token: i64,
+    // pxlspool patch: attach the same frame callback to a replacement pool.
+    frame_handler: TypedEventHandler<Direct3D11CaptureFramePool, IInspectable>,
 }
 
 impl GraphicsCaptureApi {
@@ -199,18 +388,44 @@ impl GraphicsCaptureApi {
 
         let pixel_format = DirectXPixelFormat(color_format as i32);
 
-        // pxlspool patch: only whole-window handlers that use the valid rectangle can keep a fixed pool.
-        let fixed_window = matches!(item_with_details, GraphicsCaptureItemType::Window(_))
-            && callback.lock().fixed_window_pool();
+        // pxlspool patch: read the handler's resize policy once, before registering the frame callback.
+        let (fixed_window, stop_on_resize) = {
+            let handler = callback.lock();
+            (
+                matches!(item_with_details, GraphicsCaptureItemType::Window(_)) && handler.fixed_window_pool(),
+                handler.stop_on_resize(),
+            )
+        };
+        // pxlspool patch: a window can resize between the initial Size query and the first frame.
+        let capture_window = match &item_with_details {
+            GraphicsCaptureItemType::Window((item, window)) => Some((item.clone(), *window)),
+            _ => None,
+        };
         let mut initial_size = item.Size()?;
         if fixed_window {
             initial_size.Width = initial_size.Width.max(2);
             initial_size.Height = initial_size.Height.max(2);
         }
-        // pxlspool patch: Create a two-buffer pool and use the same size for last_size.
+        let session_settings = SessionSettings {
+            cursor_capture_settings,
+            draw_border_settings,
+            secondary_window_settings,
+            minimum_update_interval_settings,
+            dirty_region_settings,
+        };
+        // pxlspool patch: track the physical pool size, including after replacing the pool.
         let frame_pool =
             Direct3D11CaptureFramePool::Create(&direct3d_device, pixel_format, FRAME_POOL_BUFFER_COUNT, initial_size)?;
-        let frame_pool = Arc::new(frame_pool);
+        let pool_size = Arc::new((AtomicI32::new(initial_size.Width), AtomicI32::new(initial_size.Height)));
+        let window_startup = capture_window.as_ref().map(|_| {
+            Arc::new(WindowStartup {
+                active_pool: AtomicPtr::new(frame_pool.as_raw()),
+                restart_queued: AtomicBool::new(false),
+                restart_attempts: AtomicU8::new(0),
+                fixed_pool: fixed_window,
+                minimum_size: if fixed_window { 2 } else { 1 },
+            })
+        });
 
         // Create capture session
         let session = frame_pool.CreateCaptureSession(item)?;
@@ -226,40 +441,24 @@ impl GraphicsCaptureApi {
                 let halt_closed = halt.clone();
                 let result_closed = result.clone();
 
-                move |_, _| {
-                    halt_closed.store(true, atomic::Ordering::Relaxed);
-
-                    // Notify the user that the capture session is closed.
-                    let callback_closed = callback_closed.lock().on_closed();
-                    if let Err(e) = callback_closed {
-                        // pxlspool patch: keep the first error.
-                        result_closed.lock().get_or_insert(GraphicsCaptureApiError::FrameHandlerError(e));
-                    }
-
-                    // Stop the message loop to allow the thread to exit gracefully.
-                    unsafe {
-                        PostThreadMessageW(thread_id, WM_QUIT, WPARAM::default(), LPARAM::default())?;
-                    };
-
-                    Result::Ok(())
-                }
+                // pxlspool patch: share the same close notification with failed frame acquisition and restart.
+                move |_, _| end_capture(&callback_closed, &halt_closed, &result_closed, thread_id)
             }))?;
 
-        // Set frame pool frame arrived event
-        let frame_arrived_event_token = frame_pool.FrameArrived(&TypedEventHandler::<
+        // pxlspool patch: register the same handler when replacing the window's initial pool.
+        let frame_handler = TypedEventHandler::<
             Direct3D11CaptureFramePool,
             IInspectable,
         >::new({
-            // Init
-            let frame_pool_recreate = frame_pool.clone();
             let halt_frame_pool = halt.clone();
             let d3d_device_frame_pool = d3d_device.clone();
             let context = d3d_device_context.clone();
             let result_frame_pool = result;
 
-            let last_size = Arc::new((AtomicI32::new(initial_size.Width), AtomicI32::new(initial_size.Height)));
-            // pxlspool patch: keep waiting for a usable first frame even after an initial expansion.
-            let awaiting_window_frame = AtomicBool::new(fixed_window);
+            // pxlspool patch: the first frame counts only when the capture handler accepts it.
+            let window_start = capture_window.zip(window_startup.clone());
+            let awaiting_first_frame = AtomicBool::new(true);
+            let pool_size = pool_size.clone();
             let callback_frame_pool = callback;
             let direct3d_device_recreate = SendDirectX::new(direct3d_device.clone());
 
@@ -269,10 +468,15 @@ impl GraphicsCaptureApi {
                     return Ok(());
                 }
 
-                // Get frame
                 let Some(frame_pool) = frame.as_ref() else {
                     return Ok(());
                 };
+                // pxlspool patch: events already queued for the old pool may arrive after it closes.
+                if window_start.as_ref().is_some_and(|(_, startup)| {
+                    startup.active_pool.load(atomic::Ordering::Acquire) != frame_pool.as_raw()
+                }) {
+                    return Ok(());
+                }
                 // pxlspool patch: any error before the handler runs ends the capture.
                 let next_frame = || -> windows::core::Result<_> {
                     let frame = match frame_pool.TryGetNextFrame() {
@@ -281,6 +485,14 @@ impl GraphicsCaptureApi {
                         Err(error) if error.code().is_ok() => return Ok(None),
                         frame => frame?,
                     };
+                    let first_frame = awaiting_first_frame.load(atomic::Ordering::Relaxed);
+                    let first_window = window_start.as_ref().filter(|_| first_frame);
+                    // pxlspool patch: release pending frames instead of filling the pool while the restart is queued.
+                    if first_window.is_some_and(|(_, startup)| {
+                        startup.restart_queued.load(atomic::Ordering::Relaxed)
+                    }) {
+                        return Ok(None);
+                    }
                     if cfg!(debug_assertions) && FAIL_NEXT_FRAME.swap(false, atomic::Ordering::Relaxed) {
                         return Err(windows::Win32::Foundation::E_FAIL.into());
                     }
@@ -288,33 +500,61 @@ impl GraphicsCaptureApi {
                     // Get frame content size
                     let frame_content_size = frame.ContentSize()?;
 
-                    // pxlspool patch: Recreate discards queued frames and can starve the handler
-                    // throughout a resize. A fixed pool can grow once for the first usable content
-                    // (e.g. after restoring a minimized window), then stays at that size.
-                    let pool_width = last_size.0.load(atomic::Ordering::Relaxed);
-                    let pool_height = last_size.1.load(atomic::Ordering::Relaxed);
-                    let first = fixed_window && awaiting_window_frame.load(atomic::Ordering::Relaxed);
-                    let mut next_size = frame_content_size;
-                    if fixed_window {
-                        let minimum = if first { 2 } else { 1 };
+                    let current_pool = SizeInt32 {
+                        Width: pool_size.0.load(atomic::Ordering::Relaxed),
+                        Height: pool_size.1.load(atomic::Ordering::Relaxed),
+                    };
+                    // pxlspool patch: replacing the session requests a fresh first frame, even for a static window.
+                    if let Some(((item, window), startup)) = first_window {
+                        match startup.first_frame_action(item, HWND(window.as_raw_hwnd()), frame_content_size, current_pool)? {
+                            StartupFrameAction::Accept => {}
+                            StartupFrameAction::Skip => return Ok(None),
+                            StartupFrameAction::Restart => {
+                                drop(frame);
+                                if !startup.restart_queued.swap(true, atomic::Ordering::Relaxed) {
+                                    unsafe {
+                                        PostThreadMessageW(
+                                            thread_id,
+                                            RESTART_WINDOW_CAPTURE_MESSAGE,
+                                            WPARAM::default(),
+                                            LPARAM::default(),
+                                        )?;
+                                    }
+                                }
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    // pxlspool patch: recreating the pool can discard the only frame that reports a size change.
+                    if stop_on_resize && !first_frame && frame_content_size != current_pool {
+                        drop(frame);
+                        if frame_content_size.Width > 0
+                            && frame_content_size.Height > 0
+                            && !window_start.as_ref().is_some_and(|((_, window), _)| {
+                                unsafe { IsIconic(HWND(window.as_raw_hwnd())) }.as_bool()
+                            })
+                        {
+                            end_capture(&callback_frame_pool, &halt_frame_pool, &result_frame_pool, thread_id)?;
+                        }
+                        return Ok(None);
+                    }
+                    // pxlspool patch: fixed pools retain their dimensions once the restart budget is used.
+                    let next_size = if fixed_window {
+                        let minimum = if first_frame { 2 } else { 1 };
                         if frame_content_size.Width < minimum || frame_content_size.Height < minimum {
                             return Ok(None);
                         }
-                        if first && pool_width == initial_size.Width && pool_height == initial_size.Height {
-                            next_size.Width = pool_width.max(frame_content_size.Width);
-                            next_size.Height = pool_height.max(frame_content_size.Height);
-                        } else {
-                            next_size.Width = pool_width;
-                            next_size.Height = pool_height;
-                        }
-                    }
-                    if next_size.Width != pool_width || next_size.Height != pool_height {
+                        current_pool
+                    } else {
+                        frame_content_size
+                    };
+                    if next_size != current_pool {
                         drop(frame);
 
                         let direct3d_device_recreate = &direct3d_device_recreate;
                         // pxlspool patch: Keep both buffers when resizing the pool, and retry once.
                         let recreate = || {
-                            frame_pool_recreate.Recreate(
+                            frame_pool.Recreate(
                                 &direct3d_device_recreate.0,
                                 pixel_format,
                                 FRAME_POOL_BUFFER_COUNT,
@@ -324,8 +564,8 @@ impl GraphicsCaptureApi {
                         recreate().or_else(|_| recreate())?;
 
                         // pxlspool patch: track the physical pool dimensions, not the window size.
-                        last_size.0.store(next_size.Width, atomic::Ordering::Relaxed);
-                        last_size.1.store(next_size.Height, atomic::Ordering::Relaxed);
+                        pool_size.0.store(next_size.Width, atomic::Ordering::Relaxed);
+                        pool_size.1.store(next_size.Height, atomic::Ordering::Relaxed);
 
                         return Ok(None);
                     }
@@ -342,26 +582,25 @@ impl GraphicsCaptureApi {
                     unsafe { frame_texture.GetDesc(&mut desc) }
 
                     // pxlspool patch: A queued frame can report the new content size on an old pool surface.
-                    if desc.Width != pool_width as u32 || desc.Height != pool_height as u32 {
+                    if desc.Width != current_pool.Width as u32 || desc.Height != current_pool.Height as u32 {
                         drop(frame);
                         return Ok(None);
                     }
 
                     // pxlspool patch: pixels beyond ContentSize are undefined, and larger windows are clipped.
-                    if first {
-                        awaiting_window_frame.store(false, atomic::Ordering::Relaxed);
-                    }
                     let valid_size = (
                         desc.Width.min(frame_content_size.Width as u32),
                         desc.Height.min(frame_content_size.Height as u32),
                     );
-                    Ok(Some((frame, frame_surface, frame_texture, desc, valid_size)))
+                    Ok(Some((frame, frame_surface, frame_texture, desc, valid_size, first_frame)))
                 };
-                let (frame, frame_surface, frame_texture, desc, valid_size) = match next_frame() {
+                let (frame, frame_surface, frame_texture, desc, valid_size, first_frame) = match next_frame() {
                     Ok(Some(next)) => next,
                     Ok(None) => return Ok(()),
                     Err(error) => {
-                        end_after_error(error, &callback_frame_pool, &halt_frame_pool, &result_frame_pool, thread_id);
+                        end_after_error(
+                            error.into(), &callback_frame_pool, &halt_frame_pool, &result_frame_pool, thread_id,
+                        );
                         return Ok(());
                     }
                 };
@@ -386,105 +625,158 @@ impl GraphicsCaptureApi {
 
                 // Send the frame to the callback struct
                 let result = callback_frame_pool.lock().on_frame_arrived(&mut frame, internal_capture_control);
+                let stopped = stop.load(atomic::Ordering::Relaxed);
+                // pxlspool patch: leave the startup state only after delivering a frame successfully.
+                if first_frame && result.is_ok() && !stopped {
+                    let _ = awaiting_first_frame.compare_exchange(
+                        true, false, atomic::Ordering::Relaxed, atomic::Ordering::Relaxed,
+                    );
+                }
 
                 // If the user signals to stop or an error occurs, halt the capture.
-                if stop.load(atomic::Ordering::Relaxed) || result.is_err() {
+                if stopped || result.is_err() {
                     if let Err(e) = result {
                         // pxlspool patch: keep the first error.
                         result_frame_pool.lock().get_or_insert(GraphicsCaptureApiError::FrameHandlerError(e));
                     }
 
-                    halt_frame_pool.store(true, atomic::Ordering::Relaxed);
-
-                    // Stop the message loop to allow the thread to exit gracefully.
-                    unsafe {
-                        PostThreadMessageW(thread_id, WM_QUIT, WPARAM::default(), LPARAM::default())?;
-                    };
+                    // pxlspool patch: a concurrent close or stop may have already begun shutting down this loop.
+                    if !halt_frame_pool.swap(true, atomic::Ordering::Relaxed) {
+                        unsafe {
+                            PostThreadMessageW(thread_id, WM_QUIT, WPARAM::default(), LPARAM::default())?;
+                        }
+                    }
                 }
 
                 Result::Ok(())
             }
-        }))?;
+        });
+        let frame_arrived_event_token = frame_pool.FrameArrived(&frame_handler)?;
 
-        if cursor_capture_settings != CursorCaptureSettings::Default {
-            if Self::is_cursor_settings_supported()? {
-                match cursor_capture_settings {
-                    CursorCaptureSettings::Default => (),
-                    CursorCaptureSettings::WithCursor => session.SetIsCursorCaptureEnabled(true)?,
-                    CursorCaptureSettings::WithoutCursor => session.SetIsCursorCaptureEnabled(false)?,
-                };
-            } else {
-                return Err(Error::CursorConfigUnsupported);
-            }
-        }
-
-        if draw_border_settings != DrawBorderSettings::Default {
-            if Self::is_border_settings_supported()? {
-                match draw_border_settings {
-                    DrawBorderSettings::Default => (),
-                    DrawBorderSettings::WithBorder => {
-                        session.SetIsBorderRequired(true)?;
-                    }
-                    DrawBorderSettings::WithoutBorder => session.SetIsBorderRequired(false)?,
-                }
-            } else {
-                return Err(Error::BorderConfigUnsupported);
-            }
-        }
-
-        if secondary_window_settings != SecondaryWindowSettings::Default {
-            if Self::is_secondary_windows_supported()? {
-                match secondary_window_settings {
-                    SecondaryWindowSettings::Default => (),
-                    SecondaryWindowSettings::Include => session.SetIncludeSecondaryWindows(true)?,
-                    SecondaryWindowSettings::Exclude => session.SetIncludeSecondaryWindows(false)?,
-                }
-            } else {
-                return Err(Error::SecondaryWindowsUnsupported);
-            }
-        }
-
-        if minimum_update_interval_settings != MinimumUpdateIntervalSettings::Default {
-            if Self::is_minimum_update_interval_supported()? {
-                match minimum_update_interval_settings {
-                    MinimumUpdateIntervalSettings::Default => (),
-                    MinimumUpdateIntervalSettings::Custom(duration) => {
-                        session.SetMinUpdateInterval(duration.into())?;
-                    }
-                }
-            } else {
-                return Err(Error::MinimumUpdateIntervalUnsupported);
-            }
-        }
-
-        if dirty_region_settings != DirtyRegionSettings::Default {
-            if Self::is_dirty_region_supported()? {
-                match dirty_region_settings {
-                    DirtyRegionSettings::Default => (),
-                    DirtyRegionSettings::ReportOnly => {
-                        session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly)?
-                    }
-                    DirtyRegionSettings::ReportAndRender => {
-                        session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportAndRender)?
-                    }
-                }
-            } else {
-                return Err(Error::DirtyRegionUnsupported);
-            }
-        }
+        // pxlspool patch: share the session settings with the startup retry.
+        session_settings.apply(&session)?;
 
         Ok(Self {
             item_with_details,
             _d3d_device: d3d_device,
-            _direct3d_device: direct3d_device,
+            direct3d_device,
+            pixel_format,
+            session_settings,
+            window_startup,
+            last_window_restart: None,
+            pool_size,
             _d3d_device_context: d3d_device_context,
             frame_pool: Some(frame_pool),
             session: Some(session),
             halt,
             active: false,
             frame_arrived_event_token,
+            frame_handler,
             capture_closed_event_token,
         })
+    }
+
+    // pxlspool patch: run on the owning message loop after FrameArrived has returned.
+    pub(crate) fn restart_window_capture<T: GraphicsCaptureApiHandler>(
+        &mut self,
+        callback: &Mutex<T>,
+        result: &Mutex<Option<GraphicsCaptureApiError<T::Error>>>,
+        thread_id: u32,
+    ) {
+        let Err(error) = self.replace_window_session() else { return };
+        // pxlspool patch: the window can close during replacement before WGC delivers Closed.
+        if self.halt.load(atomic::Ordering::Relaxed) {
+            return;
+        }
+        if let GraphicsCaptureItemType::Window((_, window)) = &self.item_with_details
+            && !unsafe { IsWindow(Some(HWND(window.as_raw_hwnd()))) }.as_bool()
+        {
+            let _ = end_capture(callback, &self.halt, result, thread_id);
+            return;
+        }
+        end_after_error(error, callback, &self.halt, result, thread_id);
+    }
+
+    // pxlspool patch: closing the old session can make its pool unusable. Replace both while keeping the item,
+    // capture handler and Closed subscription.
+    fn replace_window_session(&mut self) -> Result<(), Error> {
+        let Some(startup) = &self.window_startup else { return Ok(()) };
+        if self.halt.load(atomic::Ordering::Relaxed) || !startup.restart_queued.load(atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let GraphicsCaptureItemType::Window((item, window)) = &self.item_with_details else { return Ok(()) };
+        let hwnd = HWND(window.as_raw_hwnd());
+        // pxlspool patch: limit startup churn on a continuously resizing lossless window. Stop can interrupt the wait.
+        if !startup.fixed_pool && let Some(previous) = self.last_window_restart {
+            let deadline = previous + Duration::from_millis(100);
+            while !self.halt.load(atomic::Ordering::Relaxed) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            if self.halt.load(atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
+        }
+        // The frame callback discarded a frame to request this replacement. Complete it even if the size reverted.
+        if startup.observe_minimized(hwnd) {
+            startup.restart_queued.store(false, atomic::Ordering::Relaxed);
+            return Ok(());
+        }
+        let size = item.Size()?;
+        if startup.observe_minimized(hwnd) || size.Width < startup.minimum_size || size.Height < startup.minimum_size {
+            startup.restart_queued.store(false, atomic::Ordering::Relaxed);
+            return Ok(());
+        }
+        if self.halt.load(atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let missing_resource = || windows::core::Error::from(E_UNEXPECTED);
+        let old_pool = self.frame_pool.as_ref().ok_or_else(missing_resource)?;
+        let old_session = self.session.as_ref().ok_or_else(missing_resource)?;
+
+        if !startup.fixed_pool {
+            self.last_window_restart = Some(Instant::now());
+        }
+        startup.restart_attempts.fetch_add(1, atomic::Ordering::Relaxed);
+        startup.active_pool.store(std::ptr::null_mut(), atomic::Ordering::Release);
+        old_session.Close()?;
+        self.session = None;
+        old_pool.RemoveFrameArrived(self.frame_arrived_event_token)?;
+        old_pool.Close()?;
+        self.frame_pool = None;
+        if self.halt.load(atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        let pool = Direct3D11CaptureFramePool::Create(
+            &self.direct3d_device, self.pixel_format, FRAME_POOL_BUFFER_COUNT, size,
+        )?;
+        self.frame_arrived_event_token = match pool.FrameArrived(&self.frame_handler) {
+            Ok(token) => token,
+            Err(error) => {
+                let _ = pool.Close();
+                return Err(error.into());
+            }
+        };
+        self.frame_pool = Some(pool);
+        let pool = self.frame_pool.as_ref().ok_or_else(missing_resource)?;
+        self.session = Some(pool.CreateCaptureSession(item)?);
+        let session = self.session.as_ref().ok_or_else(missing_resource)?;
+        self.session_settings.apply(session)?;
+        if self.halt.load(atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.pool_size.0.store(size.Width, atomic::Ordering::Relaxed);
+        self.pool_size.1.store(size.Height, atomic::Ordering::Relaxed);
+        // pxlspool patch: start even if the window was minimized during replacement, so it can capture the next restore.
+        startup.observe_minimized(hwnd);
+        startup.restart_queued.store(false, atomic::Ordering::Relaxed);
+        startup.active_pool.store(pool.as_raw(), atomic::Ordering::Release);
+        session.StartCapture()?;
+        Ok(())
     }
 
     /// Starts the capture.
@@ -577,6 +869,8 @@ impl GraphicsCaptureApi {
     }
 
     fn cleanup(&mut self) {
+        // pxlspool patch: ignore any queued callbacks before closing the session and pool.
+        self.halt.store(true, atomic::Ordering::Relaxed);
         if let Some(frame_pool) = self.frame_pool.take() {
             let _ = frame_pool.RemoveFrameArrived(self.frame_arrived_event_token);
             let _ = frame_pool.Close();

@@ -31,13 +31,17 @@ const fn dispatcher_queue_options() -> DispatcherQueueOptions {
     }
 }
 
-fn run_message_loop<E>() -> Result<(), GraphicsCaptureApiError<E>> {
+// pxlspool patch: dispatch a window restart after the frame callback has released its frame.
+fn run_message_loop<E>(mut restart_window: impl FnMut()) -> Result<(), GraphicsCaptureApiError<E>> {
     let mut message = MSG::default();
 
     loop {
         match unsafe { GetMessageW(&mut message, None, 0, 0).0 } {
             -1 => return Err(GraphicsCaptureApiError::FailedToRunMessageLoop),
             0 => return Ok(()),
+            _ if message.hwnd.0.is_null() && message.message == graphics_capture_api::RESTART_WINDOW_CAPTURE_MESSAGE => {
+                restart_window();
+            }
             _ => unsafe {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
@@ -320,7 +324,8 @@ pub trait GraphicsCaptureApiHandler: Sized {
             d3d_device,
             d3d_device_context,
             settings.item.try_into().map_err(|_| GraphicsCaptureApiError::ItemConvertFailed)?,
-            callback,
+            // pxlspool patch: keep a handler reference for restart failure notification.
+            callback.clone(),
             settings.cursor_capture_settings,
             settings.draw_border_settings,
             settings.secondary_window_settings,
@@ -333,8 +338,8 @@ pub trait GraphicsCaptureApiHandler: Sized {
         .map_err(GraphicsCaptureApiError::GraphicsCaptureApiError)?;
         capture.start_capture().map_err(GraphicsCaptureApiError::GraphicsCaptureApiError)?;
 
-        // Message loop
-        run_message_loop()?;
+        // pxlspool patch: let a thread message restart the window capture when needed.
+        run_message_loop(|| capture.restart_window_capture(&callback, &result, thread_id))?;
 
         // Shut down dispatcher queue
         let async_action =
@@ -347,8 +352,8 @@ pub trait GraphicsCaptureApiHandler: Sized {
             }))
             .map_err(|_| GraphicsCaptureApiError::FailedToSetDispatcherQueueCompletedHandler)?;
 
-        // Final message loop
-        run_message_loop()?;
+        // pxlspool patch: do not restart the capture while shutting down the dispatcher.
+        run_message_loop(|| {})?;
 
         // Stop capture
         capture.stop_capture();
@@ -425,10 +430,11 @@ pub trait GraphicsCaptureApiHandler: Sized {
             halt_sender.send(halt_handle).map_err(|_| GraphicsCaptureApiError::FailedToStartCaptureThread)?;
 
             // Send callback
-            callback_sender.send(callback).map_err(|_| GraphicsCaptureApiError::FailedToStartCaptureThread)?;
+            // pxlspool patch: keep a handler reference for restart failure notification.
+            callback_sender.send(callback.clone()).map_err(|_| GraphicsCaptureApiError::FailedToStartCaptureThread)?;
 
-            // Message loop
-            run_message_loop()?;
+            // pxlspool patch: let a thread message restart the window capture when needed.
+            run_message_loop(|| capture.restart_window_capture(&callback, &result, thread_id))?;
 
             // Shutdown dispatcher queue
             let async_action = controller
@@ -442,8 +448,8 @@ pub trait GraphicsCaptureApiHandler: Sized {
                 }))
                 .map_err(|_| GraphicsCaptureApiError::FailedToSetDispatcherQueueCompletedHandler)?;
 
-            // Final message loop
-            run_message_loop()?;
+            // pxlspool patch: do not restart the capture while shutting down the dispatcher.
+            run_message_loop(|| {})?;
 
             // Stop capture
             capture.stop_capture();
@@ -489,6 +495,12 @@ pub trait GraphicsCaptureApiHandler: Sized {
     /// Keep a fixed window surface after startup. Only the top-left rectangle
     /// returned by [`Frame::valid_size`] contains captured pixels.
     fn fixed_window_pool(&self) -> bool {
+        false
+    }
+
+    // pxlspool patch: allow fixed-dimension encoders to finish before the pool is resized.
+    /// End capture on a content-size change after the first frame has been accepted.
+    fn stop_on_resize(&self) -> bool {
         false
     }
 
