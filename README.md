@@ -146,9 +146,10 @@ While the app catches up after resuming, screen changes can still be skipped
 or appear early. If you stop right after a pause, the app reports an error
 when it is still at least 2 seconds behind, even if it then catches up.
 The end of the video can be missing if it cannot catch up in time.
-On Linux, a clock change of 30 seconds or more also ends the recording. A smaller step
-forward shows as a still picture. A smaller step back loses as much footage as the clock
-was set back.
+On Linux, a clock change of 30 seconds or more ends the recording. If it happens
+while the app waits for the first video frame, the recording fails to start.
+A smaller step forward shows as a still picture. A smaller step back loses as much
+footage as the clock was set back.
 
 A recording also ends with an error shortly before its drive is full. The app keeps
 64 MB plus about 5 seconds of recording free, so that it can finish the file. While

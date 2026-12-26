@@ -24,7 +24,7 @@ use crate::x11::{self, Source, TargetWatch};
 const TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(20);
 const STALL: Duration = Duration::from_secs(30);
-// A step of the wall clock from this size up ends the recording. Keep it below the
+// A step of the wall clock from this size up interrupts recording. Keep it below the
 // threshold in ffmpeg_command(), where FFmpeg starts to invent timestamps.
 const JUMP: Duration = Duration::from_secs(30);
 const CLOCK_JUMPED: &str = "The system or the app was suspended, or the clock was changed";
@@ -114,7 +114,7 @@ pub(super) fn launch(
             start_deadline: limit.map(|duration| started_at + duration.min(TIMEOUT)),
             timeout: TIMEOUT,
             stall: STALL,
-            jump: JUMP,
+            wall_time: SystemTime::now,
             clock: input_log.as_ref().map(|log| log.clock.clone()),
             low_space: Arc::clone(&low_space),
         },
@@ -356,11 +356,11 @@ fn ffmpeg_command(source: &Source, settings: &AppSettings, recoverable: bool) ->
     command
 }
 
-struct Timing {
+struct Timing<F> {
     start_deadline: Option<Instant>,
     timeout: Duration,
     stall: Duration,
-    jump: Duration,
+    wall_time: F,
     clock: Option<Clock>,
     low_space: Arc<AtomicBool>,
 }
@@ -372,7 +372,7 @@ fn start(
     watch: Option<TargetWatch>,
     codec: Codec,
     with_audio: bool,
-    timing: Timing,
+    timing: Timing<impl FnMut() -> SystemTime + Send + 'static>,
 ) -> Result<ActiveCapture, String> {
     let (started, ready) = mpsc::channel();
     let (stop, stopping) = mpsc::channel();
@@ -589,8 +589,8 @@ fn has_index_and_media(file: &fs::File) -> io::Result<bool> {
 // FFmpeg stamps frames with the wall clock, so a suspend, a pause and a clock set
 // forward all leave the same gap. After a clock set back the picture would stand
 // still. Comparing two polls keeps small corrections from adding up.
-fn clock_jumped(before: SystemTime, now: SystemTime, limit: Duration) -> bool {
-    now.duration_since(before).unwrap_or_else(|error| error.duration()) >= limit
+fn clock_jumped(before: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(before).unwrap_or_else(|error| error.duration()) >= JUMP
 }
 
 // Tracks whether FFmpeg still adds frames. A static screen does not matter,
@@ -629,20 +629,20 @@ fn supervise(
     started: mpsc::Sender<()>,
     stop: mpsc::Receiver<()>,
     watch: Option<&TargetWatch>,
-    timing: Timing,
+    timing: Timing<impl FnMut() -> SystemTime>,
 ) -> Result<(), String> {
     let stderr = child.stderr.as_ref().ok_or("Could not open ffmpeg stderr")?;
     rustix::io::ioctl_fionbio(stderr, true).map_err(|error| error.to_string())?;
-    let Timing { start_deadline, timeout, stall, jump, clock, low_space } = timing;
+    let Timing { start_deadline, timeout, stall, mut wall_time, clock, low_space } = timing;
     progress.clock = clock;
     let mut advance = Advance::new(0);
-    let mut polled = SystemTime::now();
+    let mut polled = wall_time();
     // A CLI recording's clock already runs while FFmpeg starts. The normal
     // time-limit worker can only take over once we acknowledge the first frame.
     let mut deadline = start_deadline.unwrap_or_else(|| Instant::now() + timeout);
     loop {
-        let now = SystemTime::now();
-        let jumped = clock_jumped(std::mem::replace(&mut polled, now), now, jump);
+        let now = wall_time();
+        let jumped = clock_jumped(std::mem::replace(&mut polled, now), now);
         let exited = child.try_wait().map_err(|error| error.to_string())?;
         let stderr = child.stderr.as_mut().ok_or("Could not open ffmpeg stderr")?;
         progress.drain(stderr).map_err(|error| error.to_string())?;
@@ -658,6 +658,9 @@ fn supervise(
             return Err(progress.failure(&status.to_string()));
         }
         if !progress.active {
+            if jumped {
+                return Err(CLOCK_JUMPED.into());
+            }
             let ready = progress.frames > 0 && output_ready(output)?;
             if Instant::now() >= deadline {
                 return Err(progress.failure("Timed out waiting for video"));
@@ -1118,7 +1121,7 @@ mod tests {
             r"printf '[info] Input #0, x11grab\n[info] Duration: N/A, start: 5.0,\n[info] Input #1, pulse\n[info] Duration: N/A, start: {now}.0,\n' >&2; {UNTIL_STOP}"
         )]);
         let capture = start(command, &fixture.0, (320, 240), None, Codec::H264, false, Timing {
-            start_deadline: None, timeout: Duration::from_secs(1), stall: STALL, jump: JUMP, clock: Some(clock.clone()),
+            start_deadline: None, timeout: Duration::from_secs(1), stall: STALL, wall_time: SystemTime::now, clock: Some(clock.clone()),
             low_space: Arc::default(),
         }).unwrap();
         assert_eq!(clock.failure.get().unwrap(), "FFmpeg did not report the X11 start time");
@@ -1142,10 +1145,16 @@ mod tests {
         }
 
         fn run_until_stall(&self, codec: Codec, script: &str, stall: Duration) -> Result<ActiveCapture, String> {
-            self.run_until(codec, script, stall, JUMP)
+            self.run_with_clock(codec, script, stall, SystemTime::now)
         }
 
-        fn run_until(&self, codec: Codec, script: &str, stall: Duration, jump: Duration) -> Result<ActiveCapture, String> {
+        fn run_with_clock(
+            &self,
+            codec: Codec,
+            script: &str,
+            stall: Duration,
+            wall_time: impl FnMut() -> SystemTime + Send + 'static,
+        ) -> Result<ActiveCapture, String> {
             let mut command = Command::new("/bin/sh");
             command.args(["-c", script]);
             start(
@@ -1155,7 +1164,7 @@ mod tests {
                 None,
                 codec,
                 true,
-                Timing { start_deadline: None, timeout: Duration::from_millis(500), stall, jump, clock: None, low_space: Arc::default() },
+                Timing { start_deadline: None, timeout: Duration::from_millis(500), stall, wall_time, clock: None, low_space: Arc::default() },
             )
         }
     }
@@ -1183,7 +1192,7 @@ mod tests {
             None,
             Codec::H264,
             false,
-            Timing { start_deadline: Some(Instant::now()), timeout: Duration::from_secs(1), stall: STALL, jump: JUMP, clock: None, low_space: Arc::default() },
+            Timing { start_deadline: Some(Instant::now()), timeout: Duration::from_secs(1), stall: STALL, wall_time: SystemTime::now, clock: None, low_space: Arc::default() },
         );
         assert!(result
             .err()
@@ -1217,7 +1226,7 @@ mod tests {
             started,
             stopping,
             None,
-            Timing { start_deadline: Some(deadline), timeout: Duration::from_secs(1), stall: STALL, jump: JUMP, clock: None, low_space: Arc::default() },
+            Timing { start_deadline: Some(deadline), timeout: Duration::from_secs(1), stall: STALL, wall_time: SystemTime::now, clock: None, low_space: Arc::default() },
         );
         let _ = child.kill();
         child.wait().unwrap();
@@ -1446,22 +1455,121 @@ mod tests {
 
     #[test]
     fn only_a_clock_step_from_the_limit_up_is_a_jump() {
-        let start = SystemTime::now();
+        let start = UNIX_EPOCH;
         for (seconds, jumped) in [(0, false), (29, false), (30, true), (3600, true)] {
             let later = start + Duration::from_secs(seconds);
-            assert_eq!(clock_jumped(start, later, JUMP), jumped, "{seconds}");
-            assert_eq!(clock_jumped(later, start, JUMP), jumped, "-{seconds}");
+            assert_eq!(clock_jumped(start, later), jumped, "{seconds}");
+            assert_eq!(clock_jumped(later, start), jumped, "-{seconds}");
         }
+    }
+
+    #[test]
+    fn a_jump_during_startup_refuses_start_and_reports_partial_output() {
+        let earlier = UNIX_EPOCH;
+        let later = earlier + Duration::from_secs(31);
+        for (before, after) in [(earlier, later), (later, earlier)] {
+            for (script, with_frame) in [
+                ("read -r _", false),
+                (r"printf 'frame=1\n' >&2; printf video; read -r _", true),
+            ] {
+                let fixture = Fixture::new();
+                let output = Arc::clone(&fixture.0);
+                let mut baseline = Some(before);
+                let result = fixture.run_with_clock(Codec::H264, script, STALL, move || {
+                    let Some(before) = baseline.take() else {
+                        return after;
+                    };
+                    if with_frame {
+                        // The shell writes the output after its progress line, so both are ready
+                        // on the same poll that observes the jump.
+                        let deadline = Instant::now() + Duration::from_secs(3);
+                        while !output_ready(&output).unwrap() {
+                            assert!(
+                                Instant::now() < deadline,
+                                "the encoder did not write its first frame"
+                            );
+                            thread::sleep(POLL);
+                        }
+                    }
+                    before
+                });
+                let detail = result.err().expect("the jump must prevent the start acknowledgement");
+                assert_eq!(detail, CLOCK_JUMPED);
+                let error = start_error(&fixture.0, detail);
+                let path = &fixture.0.path;
+                if with_frame {
+                    assert_eq!(
+                        error,
+                        format!(
+                            "Recording failed: {CLOCK_JUMPED} / Output reserved. Check the file and retry with another name: {}",
+                            path.display()
+                        )
+                    );
+                    assert_eq!(fs::read(path).unwrap(), b"video");
+                } else {
+                    assert_eq!(error, format!("Recording failed: {CLOCK_JUMPED}"));
+                    assert!(!path.exists());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_jump_while_waiting_for_the_trailer_does_not_interrupt_stop() {
+        let fixture = Fixture::new();
+        let clock = Clock::default();
+        let end = Arc::clone(&clock.end);
+        let release = fixture.0.path.with_extension("release");
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", r#"
+            printf video
+            printf 'frame=1\n' >&2
+            read -r action || :
+            retries=200
+            while ! test -f "$1"; do
+                retries=$((retries - 1))
+                test "$retries" -gt 0 || exit 1
+                sleep 0.01
+            done
+            test "$action" = q && printf trailer
+        "#, "sh"]).arg(&release);
+        let mut jumped = false;
+        let capture = start(command, &fixture.0, (320, 240), None, Codec::H264, false, Timing {
+            start_deadline: None, timeout: Duration::from_secs(1), stall: STALL, clock: Some(clock),
+            low_space: Arc::default(),
+            wall_time: move || {
+                // Closing stdin stops the input clock. Let the encoder exit only
+                // after the supervisor has seen the jump while it is still alive.
+                if end.get().is_none() {
+                    return UNIX_EPOCH;
+                }
+                if jumped {
+                    fs::write(&release, []).unwrap();
+                }
+                jumped = true;
+                UNIX_EPOCH + JUMP
+            },
+        }).unwrap();
+        capture.finish().unwrap();
+        assert_eq!(fs::read(&fixture.0.path).unwrap(), b"videotrailer");
     }
 
     #[test]
     fn a_jump_ends_the_recording_and_keeps_the_finished_file() {
         let fixture = Fixture::new();
-        // Every wait between two polls is longer than this limit.
-        let capture = fixture.run_until(Codec::H264, r"
+        let jumped = Arc::new(AtomicBool::new(false));
+        let changed = Arc::clone(&jumped);
+        let capture = fixture.run_with_clock(Codec::H264, r"
             trap 'printf \\000\\000\\000\\011moovX; exit 255' TERM
             printf '\000\000\000\010ftyp\000\000\000\011mdatX'; printf 'frame=1\n' >&2
-            while :; do sleep 0.05 & wait; done", STALL, Duration::from_millis(1)).unwrap();
+            while :; do sleep 0.05 & wait; done", STALL, move || {
+                if changed.load(Ordering::Acquire) {
+                    UNIX_EPOCH + Duration::from_secs(31)
+                } else {
+                    UNIX_EPOCH
+                }
+            }).unwrap();
+        jumped.store(true, Ordering::Release);
         assert_eq!(
             failure(&fixture, capture),
             format!("Recording failed: {CLOCK_JUMPED} / Video saved: {}", fixture.0.path.display())
@@ -1489,7 +1597,7 @@ mod tests {
             printf '\000\000\000\010ftyp\000\000\000\011mdatX'; printf 'frame=1\n' >&2
             while :; do sleep 0.05 & wait; done"]);
         let capture = start(command, &fixture.0, (320, 240), None, Codec::H264, true, Timing {
-            start_deadline: None, timeout: Duration::from_millis(500), stall: STALL, jump: JUMP, clock: None,
+            start_deadline: None, timeout: Duration::from_millis(500), stall: STALL, wall_time: SystemTime::now, clock: None,
             low_space: Arc::new(AtomicBool::new(true)),
         }).unwrap();
         assert_eq!(
@@ -1513,7 +1621,7 @@ mod tests {
                 exit 243"
             ), option]);
             let capture = start(command, &fixture.0, (320, 240), None, Codec::Lossless, false, Timing {
-                start_deadline: None, timeout: Duration::from_millis(500), stall: STALL, jump: JUMP, clock: None,
+                start_deadline: None, timeout: Duration::from_millis(500), stall: STALL, wall_time: SystemTime::now, clock: None,
                 low_space: Arc::default(),
             }).unwrap();
             let error = failure(&fixture, capture);
