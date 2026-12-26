@@ -314,6 +314,22 @@ impl AudioCapture {
         let thread = thread::Builder::new()
             .name("pxlspool-audio".into())
             .spawn(move || {
+                struct AudioComGuard(std::marker::PhantomData<*const ()>);
+
+                impl Drop for AudioComGuard {
+                    fn drop(&mut self) {
+                        wasapi::deinitialize();
+                    }
+                }
+
+                if let Err(error) = initialize_mta().ok() {
+                    let _ = ready_sender.send(Err(format!(
+                        "Failed to initialize COM for audio: {error}"
+                    )));
+                    return;
+                }
+                // Balance both S_OK and S_FALSE after run_audio_thread drops its sinks.
+                let _com = AudioComGuard(std::marker::PhantomData);
                 run_audio_thread(sink, error_sink, first_frame, thread_stop, ready_sender);
             })
             .map_err(|error| format!("Could not initialize the audio capture thread: {error}"))?;
@@ -353,11 +369,6 @@ fn run_audio_thread(
     stop: EndBoundary,
     ready_sender: mpsc::SyncSender<Result<(), String>>,
 ) {
-    if let Err(error) = initialize_mta().ok() {
-        let _ = ready_sender.send(Err(format!("Failed to initialize COM for audio: {error}")));
-        return;
-    }
-
     let enumerator = match DeviceEnumerator::new() {
         Ok(enumerator) => enumerator,
         Err(error) => {

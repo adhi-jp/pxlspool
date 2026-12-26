@@ -124,8 +124,10 @@ mock the actual recording. If Edge is not in its standard location, set
 After changing Windows capture or encoding, also run the ignored tests on
 an interactive Windows desktop with H.264 and HEVC encoders and the FFmpeg
 sidecar. They encode synthetic frames and record a test window as it is
-resized, minimized and restored. Use a debug build and run the tests one
-at a time because they inject failures into the capture and encoder APIs.
+resized, minimized and restored. Use a separate desktop session for the
+window test so it does not interrupt other work. Use a debug build and
+run the tests one at a time because they inject failures into the capture
+and encoder APIs.
 
 ```
 cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe test --locked --lib -- --ignored --test-threads=1 --nocapture'
@@ -142,6 +144,15 @@ audio device. Compare these runs on the same machine.
 Decode the video and compare how often the counter advances. Watch for
 longer freezes during silence, including after the tone stops. Frame counts
 and timestamps alone can look normal when the images repeat.
+
+After updating windows-core, Tauri, Wry or windows-capture, also test
+repeated recordings in one process. Start with an MP4 with audio, then
+record without audio, then with audio again. Check that each file closes
+and plays. Run this sequence once from a fresh GUI and once from the CLI
+with the GUI closed. The first WinRT support check runs before the capture
+and audio threads start. If only a short-lived thread keeps COM initialized
+during that check, a cached WinRT factory can outlive its module. Watch
+for a crash at the next start or while closing the previous file.
 
 If cargo changes `src-tauri/Cargo.lock` in the mirror, copy it back to the
 WSL repo, or the next sync overwrites it:

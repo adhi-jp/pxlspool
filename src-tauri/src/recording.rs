@@ -1636,6 +1636,9 @@ fn start_recording_internal(
     } else {
         CursorCaptureSettings::WithoutCursor
     };
+    // Query WinRT here even for lossless, before the short-lived capture
+    // and audio threads enter COM. windows-core caches the factory across
+    // recordings. See the Windows test instructions in docs/development.md.
     #[cfg(windows)]
     let result = check_mp4_support(
         settings.codec,
