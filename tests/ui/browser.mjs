@@ -460,10 +460,11 @@ await test("an error without a saved video offers no folder action", async () =>
   assert(find('[role="alert"]')?.textContent === error && !revealButton(), "Folder action offered for temporary files");
 });
 
+const audioStartupFailure = "Recording failed: Could not start recording: Could not start loopback audio: device removed";
 for (const [recovery, error] of [
-  ["saved video", `Recording failed: Recording ended during startup / Video saved: ${savedFile}`],
+  ["saved video", `${audioStartupFailure} / Video saved: ${savedFile}`],
   ["temporary files", "Recording failed: Encoder stopped / Temporary files kept: C:\\Videos\\out.mkv.video.tmp.mkv"],
-  ["reserved output", `Recording failed: Encoder stopped / Output reserved. Check the file and retry with another name: ${savedFile}`],
+  ["reserved output", `${audioStartupFailure} / Failed to finalize the MP4: disk full / Output reserved. Check the file and retry with another name: ${savedFile}`],
 ]) {
   await test(`a startup failure with ${recovery} survives refresh until a new attempt fails`, async () => {
     mock.handlers.set("start_recording", () => failMockStart(error));

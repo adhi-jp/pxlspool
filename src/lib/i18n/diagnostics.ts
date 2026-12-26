@@ -274,12 +274,11 @@ export function savedVideoPath(message: string): string | null {
 }
 
 function localizeRecordingFailure({ causes, recovery, audio }: RecordingFailure): string {
-  if (recovery?.label === outputReserved) {
-    return `録画に失敗しました: ${localizeMessage(causes)} / ${localizeMessage(`${recovery.label}: ${recovery.path}`)}`;
-  }
-
-  const failure = "録画に失敗しました: " + causes.split(" / ").map((part) => localizeMessage(part)).join(" / ");
+  // Linux supplies one cause for a reserved output. Its FFmpeg detail can contain " / ".
+  const parts = recovery?.label === outputReserved && recovery.path.startsWith("/") ? [causes] : causes.split(" / ");
+  const failure = "録画に失敗しました: " + parts.map((part) => localizeMessage(part)).join(" / ");
   if (!recovery) return failure;
+  if (recovery.label === outputReserved) return `${failure} / ${localizeMessage(`${outputReserved}: ${recovery.path}`)}`;
   if (recovery.label === "Temporary files kept") return `${failure} / 一時ファイルの保存先: ${recovery.path}`;
   if (recovery.label === "Check for temporary files") return `${failure} / 一時ファイルの有無を確認してください: ${recovery.path}`;
   if (!audio) return `${failure} / 動画の保存先: ${recovery.path}`;

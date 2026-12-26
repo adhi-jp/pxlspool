@@ -210,7 +210,6 @@ pub struct LosslessTail {
     reservation: Option<fs::File>,
     video: Option<TempFile>,
     wav: Option<TempFile>,
-    with_audio: bool,
     audio_input: Option<mpsc::SyncSender<PipeReader>>,
     audio_pipe: Option<AudioPipe>,
     streamed_bytes: StreamedBytes,
@@ -824,7 +823,6 @@ impl LosslessTail {
             reservation: Some(claim.file),
             video: None,
             wav: None,
-            with_audio,
             audio_input,
             audio_pipe: None,
             streamed_bytes: StreamedBytes::AtMost(0),
@@ -958,7 +956,8 @@ impl LosslessTail {
     }
 
     pub fn finalize_output(&mut self) -> Result<SavedOutput, KeptTemps> {
-        if self.with_audio {
+        // Capture may have started before a WAV could be created. Only use our own WAV.
+        if self.wav.is_some() {
             return self.publish_with_audio(WavPayload::Complete);
         }
         self.publish(None)?;
@@ -1076,14 +1075,6 @@ impl LosslessTail {
         }
     }
 
-    // Setup failed before a session was installed. Only remove files we created.
-    pub fn cleanup_failed_start(&mut self) {
-        if let Some(video) = self.video.take() {
-            video.remove(None);
-        }
-        self.remove_wav();
-    }
-
     // A failed recording may still have usable frames or PCM beyond the WAV header.
     // A panicked writer cannot return its claim. Suggest the path without touching it.
     pub fn cleanup_empty_temps(&mut self) -> Option<String> {
@@ -1107,7 +1098,7 @@ impl LosslessTail {
                 self.paths.audio_path.display(),
                 self.paths.finalizing_path.display()
             )
-        } else if self.with_audio {
+        } else if self.wav.is_some() {
             format!("{} / {}", self.paths.video_path.display(), self.paths.audio_path.display())
         } else {
             self.paths.video_path.display().to_string()
@@ -2109,7 +2100,7 @@ pub(crate) mod tests {
         command
     }
 
-    fn decode_rgb_and_timestamps(path: &Path) -> (Vec<u8>, Vec<f64>) {
+    pub(crate) fn decode_rgb_and_timestamps(path: &Path) -> (Vec<u8>, Vec<f64>) {
         let decoded = ffmpeg()
             .args(["-hide_banner", "-i"])
             .arg(path)
@@ -2149,8 +2140,8 @@ pub(crate) mod tests {
             fs::write(path, b"unrelated").unwrap();
         }
         assert!(tail.create_wav(Arc::new(|_| {})).is_err());
-        assert!(!tail.temp_paths(false).contains("finalizing"));
-        tail.cleanup_failed_start();
+        assert_eq!(tail.temp_paths(false), paths[0].display().to_string());
+        assert_eq!(tail.cleanup_empty_temps(), None);
         for path in paths {
             assert_eq!(fs::read(path).unwrap(), b"unrelated");
         }
@@ -2327,20 +2318,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_failed_setup_releases_its_video_and_wav_for_an_immediate_retry() {
+    fn a_failed_setup_releases_empty_video_and_a_wav_header_for_an_immediate_retry() {
         let directory = TestDirectory::new();
         let mut tail = LosslessTail::start(
             LosslessShared::new(Arc::new(OnceLock::new())), Arc::new(AtomicBool::new(false)),
             directory.output(), true, 30,
         ).unwrap();
         tail.stop_writer();
-        write_test_video(&mut tail, b"frames");
-        let (wav, sink) = tail.create_wav(Arc::new(|e| panic!("{e}"))).unwrap();
-        assert!(sink(&[1; 4]) == AudioSinkResult::Sent);
+        write_test_video(&mut tail, b"");
+        let (wav, _) = tail.create_wav(Arc::new(|e| panic!("{e}"))).unwrap();
         wav.finalize().unwrap();
         assert!(fs::remove_file(&tail.paths.video_path).is_err());
         assert!(fs::remove_file(&tail.paths.audio_path).is_err());
-        tail.cleanup_failed_start();
+        assert_eq!(tail.cleanup_empty_temps(), None);
         drop(tail);
         drop(directory.output());
     }

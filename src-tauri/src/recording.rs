@@ -1312,6 +1312,20 @@ impl RecordingLifecycle {
     }
 
     #[cfg(windows)]
+    fn record_launch_error(&mut self, failure: LaunchError) -> String {
+        match failure {
+            LaunchError::Setup(error) => {
+                self.record_start_error(error.clone());
+                error
+            }
+            LaunchError::Stopped(error) => {
+                self.retain_completion(&Err(error.clone()), StopCause::Manual);
+                error
+            }
+        }
+    }
+
+    #[cfg(windows)]
     fn confirm_encoder(&mut self, limit: Option<Duration>) -> Result<(), String> {
         // A failed start here has already stopped the session. A close requested
         // during encoder setup must report that failure and any recovery paths.
@@ -1692,6 +1706,7 @@ fn start_recording_internal(
         settings.codec,
         GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(true),
     )
+    .map_err(LaunchError::Setup)
     .and_then(|()| match target {
         StartTarget::Selected(CaptureTarget::Monitor { monitor_index }, expected_monitor) => {
             let monitor = find_selected_monitor(monitor_index, expected_monitor.as_ref())?;
@@ -1710,7 +1725,7 @@ fn start_recording_internal(
             if !window.is_valid() {
                 return Err(
                     "The selected window has already been closed. Refresh the window list and select again"
-                        .to_string(),
+                        .to_string().into(),
                 );
             }
             launch_for_item(
@@ -1766,6 +1781,9 @@ fn start_recording_internal(
         }
     });
     if let Err(error) = result {
+        #[cfg(windows)]
+        let error = lifecycle.record_launch_error(error);
+        #[cfg(target_os = "linux")]
         lifecycle.record_start_error(error.clone());
         show_failure();
         return Err(error);
@@ -1900,6 +1918,45 @@ fn capture_update_interval(fps: u32) -> MinimumUpdateIntervalSettings {
     MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(1.0 / (5.0 * f64::from(fps))))
 }
 
+#[cfg(windows)]
+#[derive(Debug)]
+enum LaunchError {
+    Setup(String),
+    // Video capture ran before setup failed. Report its result even during app exit.
+    Stopped(String),
+}
+
+#[cfg(windows)]
+impl From<String> for LaunchError {
+    fn from(error: String) -> Self {
+        Self::Setup(error)
+    }
+}
+
+#[cfg(windows)]
+const NO_FRAMES: &str = "Failed to record: Could not receive any frames";
+
+#[cfg(windows)]
+fn failed_setup(cause: String, result: Result<String, String>) -> LaunchError {
+    LaunchError::Stopped(match result {
+        Ok(path) => format!("Recording failed: {cause} / Video saved: {path}"),
+        Err(error) if error == NO_FRAMES => cause,
+        Err(error) => {
+            let detail = error.strip_prefix("Recording failed: ").unwrap_or(&error);
+            if detail == cause {
+                error
+            } else {
+                let detail = detail
+                    .strip_prefix(NO_FRAMES)
+                    .or_else(|| detail.strip_prefix(cause.as_str()))
+                    .and_then(|rest| rest.strip_prefix(" / "))
+                    .unwrap_or(detail);
+                format!("Recording failed: {cause} / {detail}")
+            }
+        }
+    })
+}
+
 // region is given only when recording a monitor.
 #[cfg(windows)]
 fn launch_for_item<T>(
@@ -1910,7 +1967,7 @@ fn launch_for_item<T>(
     origin: StartOrigin<'_>,
     session_slot: &mut Option<ActiveSession>,
     before_capture: impl FnOnce(),
-) -> Result<(), String>
+) -> Result<(), LaunchError>
 where
     T: TryInto<GraphicsCaptureItemType> + Send + 'static,
 {
@@ -2021,7 +2078,7 @@ fn launch_lossy_session<T>(
     end_boundary: EndBoundary,
     with_audio: bool,
     session_slot: &mut Option<ActiveSession>,
-) -> Result<(), String>
+) -> Result<(), LaunchError>
 where
     T: TryInto<GraphicsCaptureItemType> + Send + 'static,
 {
@@ -2029,9 +2086,9 @@ where
         Ok(control) => control,
         Err(error) => {
             if let Some(id) = mp4_id {
-                remove_empty_mp4_claim(&output_path, id);
+                let _ = remove_empty_mp4_claim(&output_path, id);
             }
-            return Err(format!("Could not start recording: {error}"));
+            return Err(format!("Could not start recording: {error}").into());
         }
     };
     let callback = control.callback();
@@ -2074,19 +2131,12 @@ where
     }) {
         Ok(keep_alive) => keep_alive,
         Err(error) => {
-            if control.is_finished() {
-                let _ = control.wait();
-            } else {
-                let _ = control.stop();
-            }
-            // Even if the capture thread remains, take out and close the encoder already created,
-            // but never discard partial video or a different file at this path.
-            let _ = callback_finalizer();
-            if let Some(id) = mp4_id {
-                remove_empty_mp4_claim(&output_path, id);
-            }
-            return Err(format!(
-                "Could not start recording: Could not start the video keep-alive thread: {error}"
+            end_boundary.end(Instant::now(), None);
+            let stop_error = stop_lossy_capture(control);
+            let early_end = end_boundary.reason().map(str::to_string);
+            return Err(failed_setup(
+                format!("Could not start recording: Could not start the video keep-alive thread: {error}"),
+                lossy_output_result(&output_path, callback_finalizer(), [early_end, stop_error], None),
             ));
         }
     };
@@ -2122,28 +2172,10 @@ where
         });
         match AudioCapture::start(sink, error_sink, first_frame, end_boundary) {
             Ok(audio) => Some(audio),
-            Err(audio_error) => {
-                let failed_session = ActiveSession {
-                    input_log: None,
-                    capture: ActiveCapture::Lossy {
-                        control,
-                        keep_alive,
-                        callback_finalizer,
-                    },
-                    audio: None,
-                    wav: None,
-                    output_path,
-                    started_at: Instant::now(),
-                    early_first_frame_at: None,
-                    minimized_on_start: Arc::default(),
-                    awake: None,
-                    time_limit: None,
-                };
-                if let Err(error) = stop_session(failed_session) {
-                    log_error!("Failed to finalize after audio capture failed to start: {error}");
-                }
-                return Err(format!("Could not start recording: {audio_error}"));
-            }
+            Err(audio_error) => return Err(failed_setup(
+                format!("Could not start recording: {audio_error}"),
+                stop_lossy_session(control, keep_alive, None, callback_finalizer, output_path),
+            )),
         }
     } else {
         None
@@ -2178,7 +2210,7 @@ fn launch_lossless_session<T>(
     with_audio: bool,
     fps: u32,
     session_slot: &mut Option<ActiveSession>,
-) -> Result<(), String>
+) -> Result<(), LaunchError>
 where
     T: TryInto<GraphicsCaptureItemType> + Send + 'static,
 {
@@ -2200,7 +2232,7 @@ where
             } else {
                 let _ = control.stop();
             }
-            return Err(format!("Could not start recording: {error}"));
+            return Err(format!("Could not start recording: {error}").into());
         }
     };
 
@@ -2211,18 +2243,18 @@ where
         });
         let (wav, sink) = match tail.create_wav(error_sink.clone()) {
             Ok(wav) => wav,
-            Err(error) => {
-                cleanup_failed_lossless_start(control, None, &mut tail);
-                return Err(format!("Could not start recording: {error}"));
-            }
+            Err(error) => return Err(failed_setup(
+                format!("Could not start recording: {error}"),
+                stop_lossless_session(control, None, None, tail),
+            )),
         };
         let sink = tail.audio_sink(sink);
         match AudioCapture::start(sink, error_sink, first_frame, shared.end.clone()) {
             Ok(audio) => (Some(audio), Some(wav)),
-            Err(error) => {
-                cleanup_failed_lossless_start(control, Some(wav), &mut tail);
-                return Err(format!("Could not start recording: {error}"));
-            }
+            Err(error) => return Err(failed_setup(
+                format!("Could not start recording: {error}"),
+                stop_lossless_session(control, None, Some(wav), tail),
+            )),
         }
     } else {
         (None, None)
@@ -2242,25 +2274,6 @@ where
     });
 
     Ok(())
-}
-
-#[cfg(windows)]
-fn cleanup_failed_lossless_start(
-    control: CaptureControl<LosslessHandler, String>,
-    wav: Option<PcmWavFile>,
-    tail: &mut LosslessTail,
-) {
-    tail.signal_writer_stop();
-    if control.is_finished() {
-        let _ = control.wait();
-    } else {
-        let _ = control.stop();
-    }
-    if let Some(wav) = wav {
-        let _ = wav.finalize();
-    }
-    tail.stop_writer();
-    tail.cleanup_failed_start();
 }
 
 #[tauri::command(async)]
@@ -3169,11 +3182,6 @@ fn stop_session(session: ActiveSession) -> Result<String, String> {
     } = session;
     drop(time_limit);
 
-    // The H.264/HEVC video end is latched at this time, before waiting for the capture or audio,
-    // and the keep-alive thread is told to stop too (if the target closed first, that time stays).
-    if let ActiveCapture::Lossy { keep_alive, .. } = &capture {
-        keep_alive.begin_stop();
-    }
     // Each format shares the video end with audio before joining capture.
     let video = match capture {
         ActiveCapture::Lossy {
@@ -3189,6 +3197,16 @@ fn stop_session(session: ActiveSession) -> Result<String, String> {
 }
 
 #[cfg(windows)]
+fn stop_lossy_capture(control: CaptureControl<RecordingHandler, String>) -> Option<String> {
+    if control.is_finished() {
+        // A finished thread's ID may be reused. Join it without sending WM_QUIT.
+        control.wait().err().map(|error| format!("The capture thread exited with an error: {error}"))
+    } else {
+        control.stop().err().map(|error| format!("Failed to stop the capture: {error}"))
+    }
+}
+
+#[cfg(windows)]
 fn stop_lossy_session(
     control: CaptureControl<RecordingHandler, String>,
     keep_alive: KeepAlive,
@@ -3196,18 +3214,8 @@ fn stop_lossy_session(
     callback_finalizer: CallbackFinalizer,
     output_path: PathBuf,
 ) -> Result<String, String> {
-    let stop_error = if control.is_finished() {
-        /* The thread has already exited. stop() sends WM_QUIT, but the ID of an exited thread can be reused, so only join, and collect the error from the thread side. */
-        control
-            .wait()
-            .err()
-            .map(|error| format!("The capture thread exited with an error: {error}"))
-    } else {
-        control
-            .stop()
-            .err()
-            .map(|error| format!("Failed to stop the capture: {error}"))
-    };
+    keep_alive.begin_stop();
+    let stop_error = stop_lossy_capture(control);
     let early_end = keep_alive.end_boundary.reason().map(str::to_string);
     // Wait for the keep-alive thread after the real frames have stopped; from then on neither sends.
     let keep_alive_error = keep_alive.join();
@@ -3243,7 +3251,7 @@ fn lossy_output_result(
     worker_errors: impl IntoIterator<Item = Option<String>>,
     audio_stop_error: Option<String>,
 ) -> Result<String, String> {
-    let errors: Vec<_> = outcome
+    let mut errors: Vec<_> = outcome
         .pipeline_error
         .into_iter()
         .chain(worker_errors.into_iter().flatten())
@@ -3258,12 +3266,19 @@ fn lossy_output_result(
     // The asynchronous transcoder can fail after initialization but before
     // writing the first byte. Release only our own still-empty reservation.
     let mut saved = true;
+    let mut partial = false;
     if outcome.never_started || !errors.is_empty() {
         if let Some(id) = outcome.mp4_id {
-            remove_empty_mp4_claim(output_path, id);
+            partial = match remove_empty_mp4_claim(output_path, id) {
+                Ok(removed) => !removed && !outcome.mp4_closed,
+                Err(_) => !outcome.mp4_closed && nonempty_mp4_claim(output_path, id),
+            };
         }
         if errors.is_empty() && audio_errors.is_empty() {
-            return Err("Failed to record: Could not receive any frames".to_string());
+            if !partial {
+                return Err(NO_FRAMES.to_string());
+            }
+            errors.push(NO_FRAMES.to_string());
         }
         saved = outcome.mp4_closed && fs::metadata(output_path).is_ok_and(|file| file.len() > 0);
     }
@@ -3272,13 +3287,38 @@ fn lossy_output_result(
     match (errors.is_empty(), saved) {
         (true, _) => Ok(saved_path),
         (false, true) => Err(format!("Recording failed: {} / Video saved: {saved_path}", errors.join(" / "))),
+        (false, false) if partial => Err(format!(
+            "Recording failed: {} / Output reserved. Check the file and retry with another name: {saved_path}",
+            errors.join(" / ")
+        )),
         (false, false) => Err(format!("Recording failed: {}", errors.join(" / "))),
     }
 }
 
 #[cfg(windows)]
-fn remove_empty_mp4_claim(path: &Path, id: FileIdentity) {
-    let _ = remove_claim(path, Some(id), Some(0));
+fn remove_empty_mp4_claim(path: &Path, id: FileIdentity) -> std::io::Result<bool> {
+    remove_claim(path, Some(id), Some(0))
+}
+
+// A writer can still hold the MP4. Check its identity and size without requesting
+// data or delete access. This shared handle is only for reporting the path.
+#[cfg(windows)]
+fn nonempty_mp4_claim(path: &Path, id: FileIdentity) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let Ok(file) = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    else {
+        return false;
+    };
+    file.metadata().is_ok_and(|info| info.is_file() && info.len() > 0)
+        && FileIdentity::read(&file) == Some(id)
 }
 
 #[cfg(windows)]
@@ -3341,6 +3381,8 @@ fn stop_lossless_session(
             .err()
             .map(|error| format!("Failed to stop the capture: {error}"))
     };
+    // A failed audio start can leave a header without samples. Never mux that as a full track.
+    let audio_start_failed = audio.is_none() && wav.is_some();
     let audio_stop_error = audio.and_then(|audio| {
         audio
             .stop()
@@ -3379,7 +3421,7 @@ fn stop_lossless_session(
             errors.extend(audio_errors);
         }
         if errors.is_empty() {
-            let error = "Failed to record: Could not receive any frames".to_string();
+            let error = NO_FRAMES.to_string();
             if remaining.is_none() {
                 return Err(error);
             }
@@ -3390,7 +3432,7 @@ fn stop_lossless_session(
             None => format!("Recording failed: {}", errors.join(" / ")),
         });
     }
-    let finalized = if audio_errors.is_empty() {
+    let finalized = if !audio_start_failed && audio_errors.is_empty() {
         tail.finalize_output()
     } else {
         tail.finalize_after_audio_error()
@@ -4007,6 +4049,8 @@ pub(crate) mod tests {
     #[cfg(windows)]
     #[test]
     fn mp4_start_failure_releases_an_empty_claim_and_keeps_partial_output() {
+        use std::os::windows::fs::OpenOptionsExt;
+
         let directory = temporary_directory("failed-mp4");
         let output = directory.join("region.mp4");
         let reserve = || {
@@ -4042,14 +4086,47 @@ pub(crate) mod tests {
         let claim = reserve();
         fs::rename(&output, directory.join("original.mp4")).unwrap();
         let replacement = reserve();
-        assert!(fail(claim).is_err());
+        let no_path = Err("Recording failed: The region is off screen".to_string());
+        assert_eq!(fail(claim), no_path);
         assert!(output.exists(), "the output reservation of another recording was deleted");
         let mut writer = fs::OpenOptions::new().write(true).open(&output).unwrap();
-        assert!(fail(replacement).is_err());
+        assert_eq!(fail(replacement), no_path);
         assert!(output.exists(), "a file that another writer has open was deleted");
         std::io::Write::write_all(&mut writer, b"partial MP4").unwrap();
+        let hint = format!("Output reserved. Check the file and retry with another name: {}", output.display());
+        let partial = Err(format!("Recording failed: The region is off screen / {hint}"));
+        assert_eq!(fail(replacement), partial);
         drop(writer);
-        assert!(fail(replacement).is_err());
+
+        let writer = fs::OpenOptions::new().write(true).share_mode(0).open(&output).unwrap();
+        assert_eq!(fail(replacement), partial);
+        assert_eq!(fail(claim), no_path);
+        assert_eq!(fail(None), no_path);
+        drop(writer);
+        assert_eq!(fail(claim), no_path);
+        assert_eq!(fail(None), no_path);
+        assert_eq!(fail(replacement), partial);
+
+        let cause = "Could not start recording: audio unavailable";
+        for (finish, extra) in [
+            (None, ""),
+            (Some("Failed to finalize the MP4"), " / Failed to finalize the MP4"),
+            (Some(cause), ""),
+        ] {
+            let outcome = HandlerOutcome {
+                mp4_id: replacement,
+                pipeline_error: None,
+                audio_error: None,
+                finish_error: finish.map(str::to_string),
+                never_started: finish.is_none(),
+                mp4_closed: false,
+            };
+            let result = lossy_output_result(&output, outcome, [None, None], None);
+            let detail = finish.unwrap_or(NO_FRAMES);
+            assert_eq!(result, Err(format!("Recording failed: {detail} / {hint}")));
+            let LaunchError::Stopped(error) = failed_setup(cause.into(), result) else { unreachable!() };
+            assert_eq!(error, format!("Recording failed: {cause}{extra} / {hint}"));
+        }
         assert_eq!(fs::read(&output).unwrap(), b"partial MP4");
         fs::remove_dir_all(directory).unwrap();
     }
@@ -5070,10 +5147,64 @@ pub(crate) mod tests {
                 assert_eq!(result, Err("Recording failed: lost".to_string()));
                 drop(claim_output_file(Codec::Lossless, &output).expect("immediate retry"));
             } else {
-                assert_eq!(
-                    result,
-                    Err(format!("Recording failed: lost / Check for temporary files: {}", paths.join(" / ")))
-                );
+                let detail = format!("lost / Check for temporary files: {}", paths.join(" / "));
+                assert_eq!(result, Err(format!("Recording failed: {detail}")));
+                let cause = "Could not start recording: audio unavailable";
+                let LaunchError::Stopped(error) = failed_setup(cause.into(), result) else { unreachable!() };
+                assert_eq!(error, format!("Recording failed: {cause} / {detail}"));
+            }
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_audio_start_saves_early_video_without_claiming_another_wav() {
+        for collision in [false, true] {
+            let directory = temporary_directory("lossless-setup");
+            let output = directory.join("demo.mkv");
+            let [video, audio, mux] = lossless::temp_paths_for(&output).unwrap();
+            let claim = claim_output_file(Codec::Lossless, &output).unwrap();
+            let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+            let halt = Arc::new(AtomicBool::new(false));
+            let mut tail = LosslessTail::start(shared.clone(), halt.clone(), claim, true, 30).unwrap();
+            let rgb = lossless::tests::publish_test_frame(&shared, Instant::now() - Duration::from_millis(400));
+            if collision {
+                fs::write(&audio, b"other").unwrap();
+            }
+            let (cause, wav) = match tail.create_wav(Arc::new(|e| panic!("{e}"))) {
+                Ok((wav, sink)) => {
+                    assert!(!collision);
+                    drop(tail.audio_sink(sink));
+                    ("audio unavailable".to_string(), Some(wav))
+                }
+                Err(error) => {
+                    assert!(collision);
+                    (error, None)
+                }
+            };
+            let handler = lossless::tests::handler(shared);
+            let capture = std::thread::spawn(|| Ok(()));
+            let control = CaptureControl::new(capture, halt, Arc::new(handler.into()));
+            while !control.is_finished() {
+                std::thread::yield_now();
+            }
+            let report = failed_setup(
+                format!("Could not start recording: {cause}"),
+                stop_lossless_session(control, None, wav, tail),
+            );
+            let LaunchError::Stopped(error) = report else { panic!("missing recording result") };
+            assert_eq!(
+                error,
+                format!("Recording failed: Could not start recording: {cause} / Video saved: {}", output.display())
+            );
+            let (frames, timestamps) = lossless::tests::decode_rgb_and_timestamps(&output);
+            assert!(frames.starts_with(&rgb) && timestamps.len() >= 10);
+            assert!(!video.exists() && !mux.exists());
+            if collision {
+                assert_eq!(fs::read(audio).unwrap(), b"other");
+            } else {
+                assert!(!audio.exists());
             }
             fs::remove_dir_all(directory).unwrap();
         }
@@ -5103,6 +5234,35 @@ pub(crate) mod tests {
                 Err(error.to_string())
             );
             assert!(session.is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_failure_after_capture_reports_the_video_once_during_exit() {
+        let cause = "Could not start recording: audio unavailable";
+        // The same text before capture is not a completion.
+        let state = RecordingState::default();
+        state.begin_closing();
+        assert_eq!(state.lifecycle().record_launch_error(LaunchError::Setup(cause.into())), cause);
+        assert_eq!(finalize_on_exit(&state), Ok(()));
+        assert_eq!(state.completions.load(Ordering::SeqCst), 0);
+
+        for saved in [false, true] {
+            let state = RecordingState::default();
+            let session = stand_in_session(idle_handler(EndBoundary::default()), Path::new("demo.mp4"), saved);
+            finish_stand_in_capture(&session);
+            assert_eq!(state.begin_closing(), Some(0));
+            let failure = failed_setup(cause.into(), stop_session(session));
+            let expected = if saved {
+                format!("Recording failed: {cause} / Video saved: demo.mp4")
+            } else {
+                cause.to_string()
+            };
+            assert_eq!(state.lifecycle().record_launch_error(failure), expected);
+            assert!(state.lifecycle().status.settings.is_none());
+            assert_eq!(finalize_on_exit(&state), Err(expected));
+            assert_eq!(state.completions.load(Ordering::SeqCst), 1);
         }
     }
 

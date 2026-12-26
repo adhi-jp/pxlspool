@@ -117,6 +117,11 @@ export function checkDiagnostics(assert) {
   const regionSaved = fromRust(recording, "Recording failed: {} / Video saved: {saved_path}", lostRegion, video);
   const missingAudio = fromRust(audio, "Could not get the default audio output device: {error}", errorDetail);
   const wrapped = fromRust(recording, "Could not start recording: {audio_error}", missingAudio);
+  const badMp4 = fromRust(recording, "Failed to finalize the MP4: {cause}", errorDetail);
+  const incompleteMp4 = fromRust(recording,
+    "Recording failed: {} / Output reserved. Check the file and retry with another name: {saved_path}",
+    badMp4, video);
+  const setupFailure = fromRust(recording, "Recording failed: {cause} / {detail}", wrapped, incompleteMp4.slice("Recording failed: ".length));
 
   const stall = fromRust(linux, "FFmpeg stopped adding video frames. The system clock may have been set back or the audio source may have stalled");
   const clockJump = fromRust(linux, "The system or the app was suspended, or the clock was changed");
@@ -132,7 +137,8 @@ export function checkDiagnostics(assert) {
   assert(!translated.includes("Could not save the input log") && !translated.includes("Video saved") &&
     translated.includes(errorDetail) && translated.endsWith(linuxPath), "Input log translation lost detail or path");
   assert(localizeDiagnostic(logFailure, "en") === logFailure, "English input log failure changed");
-  const startFfmpegError = fromRust(linux, "Could not run FFmpeg. Install ffmpeg on PATH: {detail}", errorDetail);
+  const launchDetail = `${errorDetail} / ${badMp4}`;
+  const startFfmpegError = fromRust(linux, "Could not run FFmpeg. Install ffmpeg on PATH: {detail}", launchDetail);
   const linuxRecordingFailure = fromRust(linux, "Recording failed: {detail} / Output reserved. Check the file and retry with another name: {path}", startFfmpegError, linuxPath);
   const linuxAudioError = fromRust(
     linux,
@@ -174,7 +180,7 @@ export function checkDiagnostics(assert) {
     [fromRust(x11, "Could not get the window list: {TIMEOUT}", x11Timeout), `ウィンドウの一覧を取得できませんでした: ${x11TimeoutJa}`],
     [fromRust(x11, "Could not get the window list: {error}", `Connection reset by peer (os error 104): ${x11Timeout}`),
       `ウィンドウの一覧を取得できませんでした: Connection reset by peer (os error 104): ${x11Timeout}`],
-    [linuxRecordingFailure, `録画に失敗しました: FFmpeg を実行できませんでした。ffmpeg をインストールして PATH に追加してください: ${errorDetail} / 出力ファイルを確保しました。ファイルを確認し、別のファイル名でやり直してください: ${linuxPath}`],
+    [linuxRecordingFailure, `録画に失敗しました: FFmpeg を実行できませんでした。ffmpeg をインストールして PATH に追加してください: ${launchDetail} / 出力ファイルを確保しました。ファイルを確認し、別のファイル名でやり直してください: ${linuxPath}`],
     [clockJump, "システムかアプリが一時停止したか、時計が変更されたため、録画を終了しました。"],
     [fromRust(linux, "Recording failed: {detail} / Video saved: {path}", clockJump, linuxPath), `録画に失敗しました: システムかアプリが一時停止したか、時計が変更されたため、録画を終了しました。 / 動画の保存先: ${linuxPath}`],
     [linuxFailure(stall), "FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください: FFmpeg による映像の記録が止まりました。システムの時計が戻されたか、音声の入力元が停止した可能性があります"],
@@ -240,6 +246,7 @@ export function checkDiagnostics(assert) {
     [empty, empty],
     [fromRust(audio, "System audio was interrupted while the output device changed"), "出力デバイスの切り替え中にシステム音声が途切れました。"],
     [wrapped, `録画を開始できませんでした: 既定の音声出力デバイスを取得できませんでした: ${errorDetail}`],
+    [setupFailure, `録画に失敗しました: 録画を開始できませんでした: 既定の音声出力デバイスを取得できませんでした: ${errorDetail} / MP4 ファイルを確定できませんでした: ${errorDetail} / 出力ファイルを確保しました。ファイルを確認し、別のファイル名でやり直してください: ${video}`],
     ["", ""],
     [`Unknown diagnostic / ${failedSave}`, `Unknown diagnostic / ${failedSave}`],
     ["toString", "toString"],

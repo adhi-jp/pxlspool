@@ -445,9 +445,10 @@ pxlspool-cli --help
       limit include that video. Setup and finalization can still delay the
       reply. If the wait expires without a result, `start` reports success
       and the encoder can still fail later.
-      Check `status` or `stop` for the recording result. On Windows startup failure the app
-      tries to remove the reserved MP4 only if it can verify that the file is still
-      the same empty file. A file with content is kept.
+      Check `status` or `stop` for the recording result. If startup fails on
+      Windows, check the `error` from `start` for a video or temporary file path.
+      The app removes a reserved MP4 only if it can verify that the file is
+      still the same empty file.
     - It does not wait for a window that is not open yet. Run `start` again after
       the window appears.
 - `stop`: stops recording, waits for the file to be finalized, and returns the saved path.
@@ -462,8 +463,8 @@ pxlspool-cli --help
   stopped because `--max-duration` elapsed, and `warning` is the size warning described below
   (`null` if none). `settings` keeps the same targets during and after the
   recording, including recordings started from the GUI or hotkey. It is `null`
-  before the first recording and after a start that failed before recording
-  began. Otherwise it belongs to the recording whose `saved_path` or `error`
+  before the first recording and if setup failed, even if the app saved
+  some video during setup. Otherwise it belongs to the recording whose `saved_path` or `error`
   `status` shows.
   ```
   {"error":null,"ok":true,"recording":false,"saved_by_hotkey":false,"saved_path":"C:\\...\\pxlspool_20261017_103000.mp4","settings":{"audio_bitrate_kbps":192,"codec":"h264","fps":60,"video_bitrate_kbps":15000,"with_audio":true,"with_cursor":true,"with_input_log":false},"stopped_by_time_limit":false,"warning":null}
@@ -623,13 +624,17 @@ $r.saved_path
   recording that gets no new video frames for about 30 seconds. Check `status.error`
   before using the file.
 - **When ok:false still leaves a file** on Windows, check `error` in the
-  `stop` or `status` result. If the app saved the video despite an error,
-  the message contains `Video saved: <path>`. When the lossless
-  audio mux failed, it also contains `Audio left as WAV: <path>`.
-  This applies to a failure to capture system audio during an MP4 or lossless recording (the audio device
-  was removed, for example), an MP4 recording that ended early with an error but whose file was completed,
-  a failed lossless audio mux, and lossless encoding that could not keep up
-  (the message contains `Lossless encoding could not keep up with the recording`).
+  `start`, `stop` or `status` result. If the app saved the video despite an
+  error, `saved_path` in `status` is `null` and the message contains
+  `Video saved: <path>`. For example, if audio setup fails after capture
+  begins, the app stops and tries to save the video already recorded.
+  If the message ends with `Output reserved` and a path, the MP4 may be
+  incomplete. Check the file and retry with another name.
+  You can also get `Video saved` if the audio device is removed during
+  recording, if an MP4 ends early but the encoder closes the file, or
+  if lossless encoding falls behind (`Lossless encoding could not keep up
+  with the recording`). If the app saves the video but cannot add the
+  lossless audio track, look for `Audio left as WAV: <path>`.
   If the app could not verify the temporary audio file,
   `Check for a WAV file: <path>` indicates where to look for recoverable audio.
   If the WAV header declares less audio than the file contains, the video
