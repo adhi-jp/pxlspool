@@ -355,6 +355,12 @@ impl TempFile {
 
     fn check_result(&self, report: ChildReport, operation: Operation) -> Result<(), String> {
         if report.status.success() {
+            // Even with -xerror, do not discard both originals if the mux
+            // logged an error but returned a playable, incomplete file.
+            if matches!(operation, Operation::Mux) && !report.stderr.trim().is_empty() {
+                let detail = stderr_message(&report.stderr);
+                return Err(format!("The audio FLAC mux failed: {detail}"));
+            }
             return self.check_output().map_err(|error| match operation {
                 Operation::Video => format!("The lossless video encode failed: {error}"),
                 Operation::Mux => format!("The audio FLAC mux failed: {error}"),
@@ -392,7 +398,7 @@ struct ChildReport {
 struct FfmpegChild {
     process: Arc<Mutex<FfmpegProcess>>,
     stderr: Arc<Mutex<Vec<u8>>>,
-    stderr_reader: Option<JoinHandle<()>>,
+    stderr_reader: Option<JoinHandle<io::Result<()>>>,
 }
 
 struct FfmpegProcess {
@@ -407,7 +413,7 @@ struct FfmpegChildHandle {
 
 impl FfmpegChild {
     fn new(mut child: Child) -> Result<Self, String> {
-        let Some(mut child_stderr) = child.stderr.take() else {
+        let Some(child_stderr) = child.stderr.take() else {
             let _ = child.kill();
             let _ = child.wait();
             return Err("Could not open ffmpeg stderr".to_string());
@@ -416,23 +422,8 @@ impl FfmpegChild {
         let thread_stderr = stderr.clone();
         let stderr_reader = match thread::Builder::new()
             .name("lossless-ffmpeg-stderr".to_string())
-            .spawn(move || {
-                let mut chunk = [0_u8; 4096];
-                loop {
-                    match child_stderr.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(byte_count) => {
-                            let mut buffer = match thread_stderr.lock() {
-                                Ok(buffer) => buffer,
-                                Err(poisoned) => poisoned.into_inner(),
-                            };
-                            // Drain the pipe even after the diagnostic excerpt is full.
-                            let remaining = (4 * STDERR_LIMIT).saturating_sub(buffer.len());
-                            buffer.extend_from_slice(&chunk[..byte_count.min(remaining)]);
-                        }
-                    }
-                }
-            }) {
+            .spawn(move || read_ffmpeg_stderr(child_stderr, &thread_stderr))
+        {
             Ok(reader) => reader,
             Err(error) => {
                 let _ = child.kill();
@@ -468,10 +459,9 @@ impl FfmpegChild {
     }
 
     fn finish_stderr(&mut self) -> String {
-        if let Some(reader) = self.stderr_reader.take() {
-            let _ = reader.join();
-        }
-        self.stderr_snapshot()
+        let Some(reader) = self.stderr_reader.take() else { return self.stderr_snapshot() };
+        let result = reader.join();
+        stderr_or_reader_error(self.stderr_snapshot(), result)
     }
 
     fn stderr_snapshot(&self) -> String {
@@ -1133,7 +1123,7 @@ impl LosslessTail {
             // Fix the input formats so that a temporary file is never read as another format
             // guessed from its content. Even if the temporary files are swapped out because the
             // output path is on a shared folder or the like, only Matroska and WAV are parsed.
-            .args(["-hide_banner", "-loglevel", "error", "-f", "matroska", "-i"])
+            .args(["-hide_banner", "-loglevel", "error", "-xerror", "-f", "matroska", "-i"])
             .arg(&self.paths.video_path)
             .args(["-f", "wav", "-i"])
             .arg(&self.paths.audio_path)
@@ -1718,6 +1708,36 @@ fn wait_for_child_blocking(
     }
 }
 
+fn read_ffmpeg_stderr(mut reader: impl Read, stderr: &Mutex<Vec<u8>>) -> io::Result<()> {
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let bytes = match reader.read(&mut chunk) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(0) => return Ok(()),
+            Ok(count) => &chunk[..count],
+            Err(error) => return Err(error),
+        };
+        // Drain the pipe even after the excerpt is full. Leading blank lines
+        // must not hide an error that would invalidate the mux.
+        let mut buffer = stderr.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = if buffer.is_empty() { bytes.trim_ascii_start() } else { bytes };
+        let remaining = (4 * STDERR_LIMIT).saturating_sub(buffer.len());
+        buffer.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+    }
+}
+
+fn stderr_or_reader_error(stderr: String, result: thread::Result<io::Result<()>>) -> String {
+    // Prefer the original diagnostic, but never treat a failed read as clean EOF.
+    if !stderr.trim().is_empty() {
+        return stderr;
+    }
+    match result {
+        Ok(Ok(())) => stderr,
+        Ok(Err(error)) => format!("Could not read ffmpeg stderr: {error}"),
+        Err(_) => "The ffmpeg stderr reader thread terminated abnormally".to_string(),
+    }
+}
+
 fn stderr_message(stderr: &str) -> String {
     let excerpt: String = stderr.trim().chars().take(STDERR_LIMIT).collect();
     if excerpt.is_empty() {
@@ -2164,9 +2184,59 @@ pub(crate) mod tests {
         assert_eq!(fs::read(&tail.paths.video_path).unwrap(), b"frames");
     }
 
-    fn successful_exit() -> ChildReport {
+    #[test]
+    fn reading_ffmpeg_errors_retries_interrupts_and_never_confuses_failure_with_eof() {
+        struct Reader(u8);
+        impl Read for Reader {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(io::ErrorKind::Interrupted.into()),
+                    2 => {
+                        buffer.fill(b'\n');
+                        Ok(buffer.len())
+                    }
+                    3 => {
+                        buffer.fill(b'x');
+                        Ok(buffer.len())
+                    }
+                    _ => Err(io::Error::other("pipe failed")),
+                }
+            }
+        }
+        let output = Mutex::new(Vec::new());
+        let result = read_ffmpeg_stderr(Reader(0), &output);
+        assert!(result.is_err(), "stopped draining after filling the excerpt");
+        let detail = String::from_utf8(output.into_inner().unwrap()).unwrap();
+        assert_eq!(stderr_or_reader_error(detail, Ok(result)), "x".repeat(4 * STDERR_LIMIT));
+        assert_eq!(
+            stderr_or_reader_error("\r\n".into(), Ok(Err(io::Error::other("pipe failed")))),
+            "Could not read ffmpeg stderr: pipe failed"
+        );
+        assert_eq!(
+            stderr_or_reader_error(String::new(), Err(Box::new(()))),
+            "The ffmpeg stderr reader thread terminated abnormally"
+        );
+        assert_eq!(stderr_or_reader_error(String::new(), Ok(Ok(()))), "");
+    }
+
+    fn successful_exit(stderr: &str) -> ChildReport {
         use std::os::windows::process::ExitStatusExt;
-        ChildReport { status: ExitStatus::from_raw(0), stderr: String::new() }
+        ChildReport { status: ExitStatus::from_raw(0), stderr: stderr.to_string() }
+    }
+
+    #[test]
+    fn only_the_mux_rejects_a_nonempty_output_with_exit_zero_and_an_error() {
+        let directory = TestDirectory::new();
+        let mut output = TempFile::create(&directory.0.join("result.mkv")).unwrap();
+        output.file.write_all(b"nonempty").unwrap();
+        let error = "Input/output error\r\n";
+        assert_eq!(output.check_result(successful_exit(error), Operation::Video), Ok(()));
+        assert_eq!(output.check_result(successful_exit("\r\n"), Operation::Mux), Ok(()));
+        assert_eq!(
+            output.check_result(successful_exit(error), Operation::Mux),
+            Err("The audio FLAC mux failed: Input/output error".into())
+        );
     }
 
     #[test]
@@ -2181,7 +2251,7 @@ pub(crate) mod tests {
         ).expect("the writer created the file before trying to spawn FFmpeg");
         assert!(shared.take_error().unwrap().contains("Could not start ffmpeg for lossless video"));
         assert_eq!(
-            video.check_result(successful_exit(), Operation::Video),
+            video.check_result(successful_exit(""), Operation::Video),
             Err("The lossless video encode failed: FFmpeg left an empty file".to_string())
         );
         assert!(video.remove(Some(0)));
@@ -2214,11 +2284,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_empty_mux_or_failed_spawn_saves_the_video_and_preserves_the_wav() {
+    fn a_failed_mux_saves_the_video_and_preserves_the_wav() {
         let missing = "Could not start the audio FLAC mux: missing";
-        for (report, expected) in [
-            (Ok(successful_exit()), "The audio FLAC mux failed: FFmpeg left an empty file"),
-            (Err(missing.to_string()), missing),
+        for (report, contents, expected) in [
+            (Ok(successful_exit("")), "", "The audio FLAC mux failed: FFmpeg left an empty file"),
+            (Err(missing.to_string()), "", missing),
+            (Ok(successful_exit("Input/output error\r\n")), "partial mux", "The audio FLAC mux failed: Input/output error"),
         ] {
             let directory = TestDirectory::new();
             let mut tail = LosslessTail::start(
@@ -2231,11 +2302,14 @@ pub(crate) mod tests {
             assert!(sink(&[1; 4]) == AudioSinkResult::Sent);
             wav.finalize().unwrap();
             let original = fs::read(&tail.paths.audio_path).unwrap();
-            let mux = tail.prepare_mux().unwrap();
+            let mut mux = tail.prepare_mux().unwrap();
+            mux.file.write_all(contents.as_bytes()).unwrap();
             let Ok(saved) = tail.finish_mux(mux, report, WavPayload::Complete) else {
                 panic!("video was not saved")
             };
-            assert!(matches!(saved.unmuxed_audio, Some(UnmuxedAudio::Kept { error, .. }) if error == expected));
+            assert_eq!(Path::new(&saved.path), tail.paths.final_path);
+            assert!(matches!(saved.unmuxed_audio, Some(UnmuxedAudio::Kept { error, wav_path })
+                if error == expected && Path::new(&wav_path) == tail.paths.audio_path));
             assert!(!tail.paths.finalizing_path.exists());
             assert_eq!(fs::read(&tail.paths.final_path).unwrap(), b"original video");
             assert_eq!(fs::read(&tail.paths.audio_path).unwrap(), original);

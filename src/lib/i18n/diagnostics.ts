@@ -3,6 +3,8 @@ import { ja } from "./ja";
 
 const x11Timeout = "The X11 server did not respond in time";
 const x11TimeoutJa = "X11 サーバーが時間内に応答しませんでした。";
+const stderrReadError = "Could not read ffmpeg stderr";
+const stderrReaderStopped = "The ffmpeg stderr reader thread terminated abnormally";
 const x11TargetLabels = [
   ["Could not connect to X11", "X11 に接続できませんでした"],
   ["Could not query X11 extensions", "X11 の拡張機能を確認できませんでした"],
@@ -72,6 +74,7 @@ const exactMessages = new Map([
   ["Could not verify the live audio length. The WAV was kept to avoid replacing the audio with a shorter track", "動画に記録済みの音声の長さを確認できませんでした。短い音声で上書きしないよう、WAV ファイルを別に残しました。"],
   ["Only part of the WAV audio was muxed", "WAV の音声は一部だけが動画に保存されました。"],
   ["Could not open ffmpeg stderr", "ffmpeg の標準エラー出力を開けませんでした。"],
+  [stderrReaderStopped, "ffmpeg の標準エラー出力を読み取るスレッドが異常終了しました。"],
   ["Could not open ffmpeg stdin", "ffmpeg の標準入力を開けませんでした。"],
   ["ffmpeg.exe not found. Place it in the same folder as the app", "ffmpeg.exe が見つかりません。アプリと同じフォルダーに配置してください。"],
   ["ffmpeg.exe not found. Place it in the same folder as the app or src-tauri/binaries/", "ffmpeg.exe が見つかりません。アプリと同じフォルダーか src-tauri/binaries/ に配置してください。"],
@@ -139,6 +142,7 @@ const detailLabels = new Map([
   ["Invalid frame dimensions", "フレームの寸法が無効です"],
   ["Could not start ffmpeg for lossless video", "ロスレス映像の処理に必要な ffmpeg を起動できませんでした"],
   ["Could not start the ffmpeg stderr reader thread", "ffmpeg の標準エラー出力を読み取るスレッドを開始できませんでした"],
+  [stderrReadError, "ffmpeg の標準エラー出力を読み取れませんでした"],
   ["Could not send rawvideo to ffmpeg", "rawvideo を ffmpeg に送信できませんでした"],
   ["Could not start the audio FLAC mux", "FLAC 音声の多重化を開始できませんでした"],
 ]);
@@ -161,6 +165,9 @@ const ffmpegOperations = new Map([
 ]);
 
 function ffmpegDetail(stderr: string): string {
+  if (stderr === stderrReaderStopped || stderr.startsWith(`${stderrReadError}: `)) {
+    return localizeMessage(stderr, false);
+  }
   return stderr === "ffmpeg stderr is empty" ? "ffmpeg の標準エラー出力は空です。" : stderr;
 }
 

@@ -102,6 +102,10 @@ export function checkDiagnostics(assert) {
   const saved = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", lag("", lagTail), video, wavNote);
   const ffmpegDetail = `${errorDetail}\n[flac] unsupported / additional information`;
   const losslessFailure = fromRust(lossless, "The audio FLAC mux failed ({}): {}", "exit code: 1", ffmpegDetail);
+  const incompleteMux = fromRust(lossless, "The audio FLAC mux failed: {detail}", ffmpegDetail);
+  const savedAfterMuxError = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", incompleteMux, video, wavNote);
+  const stderrReadError = fromRust(lossless, "Could not read ffmpeg stderr: {error}", errorDetail);
+  const stderrReaderStopped = fromRust(lossless, "The ffmpeg stderr reader thread terminated abnormally");
   const empty = fromRust(lossless, "ffmpeg stderr is empty");
   const failedEncode = fromRust(lossless, "The lossless video encode failed ({}): {}", "exit code: 1", empty);
   const timedOut = fromRust(lossless, "The {operation} timed out, so ffmpeg was terminated: {}", "lossless video encode", empty);
@@ -215,6 +219,15 @@ export function checkDiagnostics(assert) {
     [wavOnlyFailure, `録画に失敗しました: 一時 WAV ファイルを確認できませんでした。動画の音声が一部またはすべて欠けている可能性があります。 / 動画の保存先: ${video} / WAV ファイルの有無を確認してください: ${wav}`],
     [`Recording failed: ${errorDetail} / Video saved: ${wavLikePath}`, `録画に失敗しました: ${errorDetail} / 動画の保存先: ${wavLikePath}`],
     [losslessFailure, `FLAC 音声の多重化に失敗しました (exit code: 1): ${ffmpegDetail}`],
+    [savedAfterMuxError, `録画に失敗しました: FLAC 音声の多重化に失敗しました: ${ffmpegDetail} / 動画の保存先: ${video} / 音声の WAV ファイル: ${wav}`],
+    [fromRust(lossless, "The audio FLAC mux failed: {detail}", stderrReadError),
+      `FLAC 音声の多重化に失敗しました: ffmpeg の標準エラー出力を読み取れませんでした: ${errorDetail}`],
+    [fromRust(lossless, "The audio FLAC mux failed: {detail}", stderrReaderStopped),
+      "FLAC 音声の多重化に失敗しました: ffmpeg の標準エラー出力を読み取るスレッドが異常終了しました。"],
+    [fromRust(lossless, "The audio FLAC mux failed ({}): {}", "exit code: 1", stderrReadError),
+      `FLAC 音声の多重化に失敗しました (exit code: 1): ffmpeg の標準エラー出力を読み取れませんでした: ${errorDetail}`],
+    [fromRust(lossless, "The {operation} timed out, so ffmpeg was terminated: {}", "lossless video encode", stderrReaderStopped),
+      "ロスレス映像のエンコードがタイムアウトしたため、ffmpeg を終了しました: ffmpeg の標準エラー出力を読み取るスレッドが異常終了しました。"],
     [fromRust(lossless, "The audio FLAC mux failed: {error}", fromRust(lossless, "FFmpeg left an empty file")),
       "FLAC 音声の多重化に失敗しました: FFmpeg の出力ファイルが空です。"],
     [fromRust(lossless, "The lossless video encode failed: {error}", fromRust(lossless, "FFmpeg left an empty file")),
