@@ -51,6 +51,8 @@ export const en = {
   recording: "Recording",
   hotkeyStarts: (hotkey: string) => `${hotkey} to start`,
   hotkeyStops: (hotkey: string) => `${hotkey} to stop`,
+  hotkeyTargetUpdateFailed: "Hotkey target not updated",
+  reselectHotkeyTarget: "Switch to a different target, then reselect the one you want.",
   saved: "Saved to:",
   savedByHotkey: "Stopped by the hotkey. Saved to:",
   savedByTimeLimit: "Stopped at the time limit. Saved to:",

@@ -65,7 +65,7 @@ installer is provided.
    with a title and press "Refresh window list". For a GTK app that starts on Wayland, try
    launching the target with `GDK_BACKEND=x11`, then refresh the list.
    If the selected window disappears from the refreshed list, choose another
-   window. Neither the button nor the hotkey starts without a selected target.
+   window. The record button is available once you select a target.
    After you connect, remove or change a monitor, press "Refresh monitor list" in
    Monitor or Region mode, and choose again if the selected monitor is gone or replaced.
    In a window-only session, "Refresh window list" also looks for monitors.
@@ -119,8 +119,12 @@ installer is provided.
      press new keys to change it, and "Reset to default" changes it back
    - **Update automatically** (on by default, see [Automatic updates](#automatic-updates))
 3. "Start recording" or the hotkey (**Ctrl+Shift+F9** by default; it can be changed in the settings)
-   starts and stops recording. The hotkey is shown beside the button while it is
-   enabled and registered.
+   starts and stops recording. When the hotkey is enabled and registered, the hint
+   beside the button shows the start key for a selected target and the stop key
+   while recording. Just after you change targets, the hotkey may still use
+   the previous target. Use the record button to start with the selection shown.
+   If you see "Hotkey target not updated", switch to a different target and
+   then reselect the one you want.
    During recording the summary shows the requested settings for that session,
    including CLI overrides. When idle it shows the saved settings.
    When the CLI started the recording, the target selected in the window is

@@ -157,7 +157,10 @@
   let recording = $state(false);
   // The CLI can record another target than the one shown.
   let fromCli = $state(false);
-  let busy = $state(false);
+  let recordingBusy = $state(false);
+  let otherBusy = $state(false);
+  let busy = $derived(recordingBusy || otherBusy);
+  let recordingControlBusy = $derived(recordingBusy || (!recording && otherBusy));
   let settingsDisabled = $derived(busy || recording || !settingsLoaded);
   let countdown = $state(0);
   let targetsLocked = $derived(busy || recording || selectingRegion || countdown > 0);
@@ -167,6 +170,9 @@
   let savedByHotkey = $state(false);
   let savedByTimeLimit = $state(false);
   let errorMessage = $state<string | { selectTarget: CaptureMode }>("");
+  // A status poll cannot tell whether either target list has recovered.
+  const listErrors = $state<{ monitors?: string; windows?: string }>({});
+  let usesMonitorList = $derived(captureMode !== "window" || windowOnly);
   let completionError = $state("");
   let revealError = $state("");
   let recordingStatusError = $state("");
@@ -181,12 +187,17 @@
   let settingsError = $state<string | { saveError: string; reloadError: string }>("");
   // Separate from settingsError so that saving another setting does not hide it.
   let hotkeyError = $state("");
+  let hotkeyTargetError = $state<string | null>(null);
   let registeredHotkey = $state<string | null>(null);
   let displayedError = $derived(
     typeof errorMessage === "string"
       ? localizeDiagnostic(errorMessage, locale)
       : messages.selectTarget[errorMessage.selectTarget],
   );
+  let displayedTargetListError = $derived(localizeDiagnostic(
+    (captureMode === "window" ? listErrors.windows : undefined) ?? (usesMonitorList ? listErrors.monitors : undefined) ?? "",
+    locale,
+  ));
   let displayedCompletionError = $derived(localizeDiagnostic(completionError, locale));
   let displayedRevealError = $derived(localizeDiagnostic(revealError, locale));
   let displayedRecordingStatusError = $derived(localizeDiagnostic(recordingStatusError, locale));
@@ -205,6 +216,7 @@
           localizeDiagnostic(settingsError.reloadError, locale),
         ),
   );
+  let displayedSettingsLoadError = $derived(settingsLoaded ? "" : displayedSettingsError);
 
   // The page being shown. The app always starts on the main page at launch.
   let page = $state<"main" | "settings">("main");
@@ -278,6 +290,11 @@
   let hotkeyDisplay = $derived(formatHotkey(settings.hotkey));
   let hotkeyWorks = $derived(
     settingsLoaded && initialized && settings.hotkey_enabled && registeredHotkey === settings.hotkey,
+  );
+  let displayedHotkeyTargetError = $derived(
+    hotkeyWorks && !countdown && !recording && hotkeyTargetError !== null
+      ? [messages.reselectHotkeyTarget, localizeDiagnostic(hotkeyTargetError, locale)].filter(Boolean).join(" ")
+      : "",
   );
   let savedPrefix = $derived(
     savedByTimeLimit
@@ -408,16 +425,16 @@
   });
 
   async function initialize() {
-    const operation = recordingOperation;
-    busy = true;
+    otherBusy = true;
     errorMessage = "";
+    const initialStatus = pollRecordingState();
     const localeRequest = invoke<Locale>("system_locale").catch(() => "en");
 
     try {
       replaceSettings(await invoke<AppSettings>("get_settings"), true);
       settingsLoaded = true;
     } catch (error) {
-      errorMessage = formatError(error);
+      settingsError = formatError(error);
     }
     systemLocale = resolveLocale(await localeRequest);
     languageReady = true;
@@ -431,16 +448,10 @@
     }
 
     await loadTargetLists(true);
-
-    try {
-      const status = await invoke<RecordingStatus>("recording_status");
-      if (operation === recordingOperation) applyRecordingStatus(status);
-    } catch (error) {
-      if (operation === recordingOperation) reportRecordingStatusError(error);
-    } finally {
-      busy = false;
-      initialized = true;
-    }
+    await initialStatus;
+    if (disposed) return;
+    otherBusy = false;
+    initialized = true;
   }
 
   function cancelCountdown() {
@@ -491,6 +502,7 @@
   }
 
   async function toggleRecording() {
+    if (recordingControlBusy || selectingRegion) return;
     if (countdown) {
       cancelCountdown();
     } else if (recording) {
@@ -516,7 +528,22 @@
     await tick();
     const active = document.activeElement;
     const focusLost = !active || active === document.body || active === returnFocus;
-    if (focusLost) target()?.focus();
+    const element = focusLost ? target() : undefined;
+    element?.focus();
+    return element;
+  }
+
+  async function restoreOtherOperationFocus(
+    target: () => HTMLElement | undefined,
+    returnFocus: Element | null,
+  ) {
+    if (recordingBusy || countdown) return;
+    return restoreFocus(() => {
+      if (recordingBusy || countdown) return;
+      const element = target();
+      if (recording && element === recordButton) return settingsButton;
+      return element?.isConnected && !element.matches(":disabled") ? element : settingsButton;
+    }, returnFocus);
   }
 
   async function startRecording(expected?: RecordingRevision) {
@@ -528,8 +555,9 @@
     }
 
     let returnFocus = focusedOrNull(recordButton);
-    busy = true;
+    recordingBusy = true;
     errorMessage = "";
+    clearCurrentListErrors();
     updateError = "";
     completionError = "";
     revealError = "";
@@ -544,7 +572,7 @@
       errorMessage = formatError(error);
       if (showRecordingResult()) returnFocus = null;
     } finally {
-      busy = false;
+      recordingBusy = false;
     }
     await restoreFocus(() => recordButton, returnFocus);
   }
@@ -552,7 +580,7 @@
   async function stopRecording() {
     recordingOperation++;
     let returnFocus = focusedOrNull(recordButton);
-    busy = true;
+    recordingBusy = true;
     errorMessage = "";
     stopElapsedTimer();
 
@@ -563,38 +591,43 @@
       errorMessage = formatError(error);
       if (showRecordingResult()) returnFocus = null;
     } finally {
-      busy = false;
+      recordingBusy = false;
     }
-    await restoreFocus(() => recordButton, returnFocus);
+    await restoreFocus(() => recordButton?.disabled ? settingsButton : recordButton, returnFocus);
   }
 
   async function refreshTargets() {
     const returnFocus = document.activeElement;
     const fromButton = returnFocus === refreshButton;
-    busy = true;
+    otherBusy = true;
     errorMessage = "";
+    clearCurrentListErrors();
 
     try {
       await loadTargetLists(false);
     } finally {
-      busy = false;
+      otherBusy = false;
     }
     // The refresh can replace its button. The keyboard shortcut can leave the focus anywhere.
-    await restoreFocus(
+    await restoreOtherOperationFocus(
       () => fromButton ? refreshButton : returnFocus instanceof HTMLElement ? returnFocus : undefined,
       returnFocus,
     );
   }
 
+  function clearCurrentListErrors() {
+    if (usesMonitorList) delete listErrors.monitors;
+    if (captureMode === "window") delete listErrors.windows;
+  }
+
   async function loadTargetLists(initial: boolean) {
-    let monitorError: string | undefined;
-    let windowError: string | undefined;
+    const errors: typeof listErrors = {};
     // A window-only session shows no monitor controls, so look for monitors here too.
-    if (initial || captureMode !== "window" || windowOnly) {
+    if (initial || usesMonitorList) {
       try {
         await loadMonitors();
       } catch (error) {
-        monitorError = formatError(error);
+        errors.monitors = formatError(error);
       }
     }
     // A successful monitor query can switch this refresh to window-only mode.
@@ -602,11 +635,10 @@
       try {
         await loadWindows();
       } catch (error) {
-        windowError = formatError(error);
+        errors.windows = formatError(error);
       }
     }
-    const error = captureMode === "window" ? windowError ?? monitorError : monitorError ?? windowError;
-    if (error !== undefined) errorMessage = error;
+    Object.assign(listErrors, errors);
   }
 
   async function loadMonitors() {
@@ -653,6 +685,7 @@
   }
 
   function showWindows(nextWindows: WindowInfo[]) {
+    delete listErrors.windows;
     windows = nextWindows;
     if (selectedWindowHwnd === undefined) {
       selectedWindowHwnd = windows[0]?.hwnd;
@@ -703,9 +736,10 @@
     if (pendingHotkeyTargets > 1) hotkeyTargetsOverlapped = true;
     try {
       await invoke("set_hotkey_target", { target });
+      if (!disposed && !hotkeyTargetsOverlapped) hotkeyTargetError = null;
     } catch (error) {
       // If these writes overlapped, report a failure only if the resend fails.
-      if (!disposed && !hotkeyTargetsOverlapped) errorMessage = formatError(error);
+      if (!disposed && !hotkeyTargetsOverlapped) hotkeyTargetError = formatError(error);
     } finally {
       pendingHotkeyTargets--;
       // Tauri can apply the earlier write last. Reapply the current selection
@@ -785,7 +819,7 @@
       ? document.activeElement
       : undefined;
     let focusTarget = returnFocus;
-    busy = true;
+    otherBusy = true;
     settingsError = "";
 
     try {
@@ -817,7 +851,7 @@
         settingsError = { saveError, reloadError: formatError(reloadError) };
       }
     } finally {
-      busy = false;
+      otherBusy = false;
     }
     await tick();
     const active = document.activeElement;
@@ -830,40 +864,42 @@
   }
 
   async function revealFile(path: string, button: HTMLButtonElement) {
+    const operation = recordingOperation;
     const returnFocus = focusedOrNull(button);
-    busy = true;
+    otherBusy = true;
     revealError = "";
     try {
       await invoke("reveal_in_folder", { path });
     } catch (error) {
-      revealError = formatError(error);
+      if (operation === recordingOperation && !recording) revealError = formatError(error);
     } finally {
-      busy = false;
+      otherBusy = false;
     }
-    await restoreFocus(() => button, returnFocus);
+    await restoreOtherOperationFocus(() => button, returnFocus);
   }
 
   async function restartForUpdate(button: HTMLButtonElement) {
     if (disposed || !updatesEnabled) return;
     const operation = updateOperation;
     const returnFocus = focusedOrNull(button);
-    busy = true;
+    otherBusy = true;
     updateError = "";
     try {
       await invoke("restart_for_update");
     } catch (error) {
       if (isCurrentUpdateOperation(operation)) updateError = formatError(error);
     } finally {
-      busy = false;
+      otherBusy = false;
     }
     if (!isCurrentUpdateOperation(operation)) return;
-    await restoreFocus(() => button, returnFocus);
-    await tick();
+    const restored = await restoreOtherOperationFocus(() => button, returnFocus);
     // The returned focus can scroll the error out of a small window.
-    updateErrorRow?.scrollIntoView({ block: "nearest" });
+    if (restored && document.activeElement === restored && isCurrentUpdateOperation(operation)) {
+      updateErrorRow?.scrollIntoView({ block: "nearest" });
+    }
   }
 
-  // This does not set busy, because a recording must stay stoppable meanwhile.
+  // Opening the download page also leaves the other controls available.
   async function openReleasePage() {
     const operation = updateOperation;
     if (disposed || !updatesEnabled || pendingReleasePage === operation) return;
@@ -913,16 +949,16 @@
   }
 
   async function pollRecordingState() {
-    if (polling || busy) return;
+    if (disposed || polling || recordingBusy) return;
     polling = true;
     const operation = recordingOperation;
 
     try {
       const status = await invoke<RecordingStatus>("recording_status");
-      if (operation !== recordingOperation || busy) return;
+      if (disposed || operation !== recordingOperation || recordingBusy) return;
       applyRecordingStatus(status);
     } catch (error) {
-      if (operation === recordingOperation && !busy) {
+      if (!disposed && operation === recordingOperation && !recordingBusy) {
         reportRecordingStatusError(error);
       }
     } finally {
@@ -977,6 +1013,8 @@
     lastFailureSerial = status.failure_serial;
     const ended = recording && !status.recording;
     const newSave = !status.recording && status.saved_path !== null && status.session_serial !== lastSavedSessionSerial;
+    // A new recording or result supersedes errors from older requests.
+    if (changedSession || newFailure || newSave || ended) recordingOperation++;
     const nextSavedPath = status.recording ? "" : status.saved_path ?? "";
     const nextCompletionError = !status.recording && status.error !== null &&
       (status.settings !== null || hasRecordingRecovery(status.error)) ? status.error : "";
@@ -1043,7 +1081,8 @@
 
   function showRecordingResult() {
     if (page !== "settings") return false;
-    void showMainPage(settingsPage?.contains(document.activeElement) ?? false);
+    const active = document.activeElement;
+    void showMainPage(active === document.body || (settingsPage?.contains(active) ?? false));
     return true;
   }
 
@@ -1179,13 +1218,13 @@
     hotkeyRuleError = "";
     settingsError = "";
     hotkeyError = "";
-    busy = true;
+    otherBusy = true;
     try {
       await invokeHotkey("apply_hotkey", { hotkey });
     } catch (error) {
       hotkeyError = formatError(error);
     } finally {
-      busy = false;
+      otherBusy = false;
       hotkeyCapture = "idle";
     }
     // Return focus that was lost to disabling during apply to the element that was used.
@@ -1431,7 +1470,9 @@
           {/if}
         </fieldset>
 
-        {#if savedPath || displayedCompletionError || displayedWarning || displayedError || displayedRevealError || displayedRecordingStatusError || displayedUpdateError}
+        {#if savedPath || displayedCompletionError || displayedWarning || displayedError ||
+          displayedHotkeyTargetError || displayedTargetListError || displayedSettingsLoadError ||
+          displayedRevealError || displayedRecordingStatusError || displayedUpdateError}
           <div class="status">
             {#if displayedCompletionError}
               <div class="error error-row">
@@ -1460,6 +1501,18 @@
               {#key failureAnnouncement}
                 <p class="error" role="alert">{displayedError}</p>
               {/key}
+            {/if}
+
+            {#if displayedHotkeyTargetError}
+              <p class="error" role="alert">{displayedHotkeyTargetError}</p>
+            {/if}
+
+            {#if displayedTargetListError}
+              <p class="error" role="alert">{displayedTargetListError}</p>
+            {/if}
+
+            {#if displayedSettingsLoadError}
+              <p class="error" role="alert">{displayedSettingsLoadError}</p>
             {/if}
 
             {#if displayedRevealError}
@@ -1779,20 +1832,24 @@
   {#if page === "main"}
     <div class="action-bar">
       <div class="action-details">
-        {#if countdown}
-          <p class="recording">{messages.countingDown(countdown)}</p>
-        {:else if recording && !busy}
-          <p class="recording">
-            <span class="dot" aria-hidden="true"></span>
-            {messages.recording}
-            <span class="elapsed">{formatElapsed(elapsedSeconds)}</span>
-          </p>
-        {/if}
-        {#if hotkeyWorks && !countdown}
-          <p class="hotkey-hint">
-            {recording ? messages.hotkeyStops(hotkeyDisplay) : messages.hotkeyStarts(hotkeyDisplay)}
-          </p>
-        {/if}
+        <div class="action-status">
+          {#if countdown}
+            <p class="recording">{messages.countingDown(countdown)}</p>
+          {:else if recording && !recordingBusy}
+            <p class="recording">
+              <span class="dot" aria-hidden="true"></span>
+              {messages.recording}
+              <span class="elapsed">{formatElapsed(elapsedSeconds)}</span>
+            </p>
+          {/if}
+          {#if hotkeyWorks && !countdown && (recording || hotkeyTargetError !== null || targetIsSelected())}
+            <p class="hotkey-hint">
+              {recording ? messages.hotkeyStops(hotkeyDisplay)
+                : hotkeyTargetError !== null ? messages.hotkeyTargetUpdateFailed
+                : messages.hotkeyStarts(hotkeyDisplay)}
+            </p>
+          {/if}
+        </div>
         {#if settingsLoaded || sessionSettings}
           <p class="summary">{settingsSummary}</p>
         {/if}
@@ -1803,11 +1860,11 @@
         class="record-button"
         class:stop={recording}
         bind:this={recordButton}
-        disabled={busy || selectingRegion || (!recording && !targetIsSelected())}
+        disabled={recordingControlBusy || selectingRegion || (!recording && !targetIsSelected())}
         onclick={toggleRecording}
       >
         <Icon name={countdown ? "close" : recording ? "stop" : "record"} />
-        {busy ? messages.processing
+        {recordingControlBusy ? messages.processing
           : countdown ? messages.cancel
           : recording ? messages.stopRecording
           : settings.start_countdown ? messages.delayedStart
@@ -2475,6 +2532,13 @@
   }
 
   .action-details {
+    display: grid;
+    align-self: center;
+    min-width: 0;
+    gap: 3px;
+  }
+
+  .action-status {
     min-width: 0;
     display: flex;
     flex-wrap: wrap;
@@ -2576,8 +2640,8 @@
     overflow-wrap: anywhere;
   }
 
-  .summary {
-    flex: 1 0 100%;
+  .action-status:empty {
+    display: none;
   }
 
   .recording {
@@ -2711,6 +2775,28 @@
 
     .checkbox-grid {
       grid-template-columns: minmax(0, 1fr);
+    }
+
+    /* Give the summary both columns so the shortcut and elapsed time leave
+       room to select a target even at the minimum window size. */
+    .action-bar {
+      row-gap: 3px;
+    }
+
+    .action-details {
+      display: contents;
+    }
+
+    .summary {
+      grid-area: 1 / 1 / 2 / -1;
+    }
+
+    .action-status {
+      grid-area: 2 / 1;
+    }
+
+    .record-button {
+      grid-area: 2 / 2;
     }
   }
 

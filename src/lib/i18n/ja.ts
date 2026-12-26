@@ -43,6 +43,8 @@ export const ja: Messages = {
   recording: "録画中",
   hotkeyStarts: (hotkey) => `${hotkey} で開始`,
   hotkeyStops: (hotkey) => `${hotkey} で停止`,
+  hotkeyTargetUpdateFailed: "ホットキーの対象が未更新です",
+  reselectHotkeyTarget: "別の対象に切り替えてから、録画したい対象を選び直してください。",
   saved: "保存先:",
   savedByHotkey: "ホットキーで録画を停止しました。保存先:",
   savedByTimeLimit: "制限時間に達したため録画を停止しました。保存先:",
