@@ -654,8 +654,12 @@ impl VideoBuffers {
     const MAX_PREVIOUS: usize = 8;
 
     fn has_spare(&self) -> bool {
+        // A long gap can put last_sent back in flight alongside the pending image.
+        // At the limit, defer submission until another buffer is free.
         self.previous.len() < Self::MAX_PREVIOUS
-            || self.previous.iter().any(|frame| Arc::strong_count(frame) == 1)
+            || self.previous.iter().enumerate().any(|(index, frame)| {
+                Some(index) != self.last_sent && Arc::strong_count(frame) == 1
+            })
     }
 
     fn writable(&mut self) -> &mut Vec<u8> {
@@ -6002,6 +6006,11 @@ pub(crate) mod tests {
         handler.timeline = Some(timeline);
         // The idle handler has no encoder. A submission here would fail.
         for slot in (VideoBuffers::MAX_PREVIOUS as u128 + 1)..=59 {
+            if slot == 59 {
+                // Only the last image has been released, and the gap now needs a repeat.
+                drop(consumer.pop().unwrap());
+                assert!(!handler.send_buffer.has_spare());
+            }
             let timestamp = timeline.timestamp(slot).unwrap();
             let plan = handler.timeline.unwrap().plan_frame(timestamp, None).unwrap();
             handler.advance_frame(plan).unwrap();
@@ -6012,7 +6021,7 @@ pub(crate) mod tests {
         let state = running(handler.timeline.unwrap());
         assert_eq!(state.final_slots(base + Duration::from_secs(1)), [Some(59), None]);
         assert_eq!(handler.send_buffer.current.as_slice(), [59]);
-        drop(consumer);
+        let released = consumer.remove(2).as_ptr();
         assert!(handler.send_buffer.has_spare());
 
         // Media Foundation would show the change early if the old image did not end the gap.
@@ -6024,6 +6033,17 @@ pub(crate) mod tests {
         // Shorter gaps stay as they are, so that a slow encoder gets no more images.
         assert_eq!(sent(&handler, last + 15), [(last + 15, vec![59])]);
         assert_eq!(sent(&handler, last + 16).len(), 2);
+
+        // Model submit_buffer with both images still in flight at the next readback.
+        let held: Vec<_> = handler.images_for(59).collect();
+        handler.send_buffer.last_sent = None;
+        let next = handler.send_buffer.writable();
+        assert_eq!(next.as_ptr(), released);
+        next[0] = 60;
+        assert!(handler.send_buffer.previous.len() <= VideoBuffers::MAX_PREVIOUS);
+        assert_eq!(held.len(), 2);
+        assert_eq!(held[0].1.as_slice(), [last as u8]);
+        assert_eq!(held[1].1.as_slice(), [59]);
     }
 
     #[cfg(windows)]
