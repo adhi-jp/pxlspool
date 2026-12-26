@@ -99,9 +99,12 @@ installer is provided.
    - **3-second countdown on record button** (off by default) gives you time to
      switch to the app you want to record. Click Cancel, press Esc in pxlspool,
      or open Settings to cancel. The hotkey and CLI still start immediately.
-   - **Minimize when recording starts** (on by default): the window comes back to the front when
-     you stop the recording with the button or the hotkey. A window that was already minimized or
-     in the tray before the start stays there.
+   - **Minimize when recording starts** (on by default): pxlspool requests minimization before
+     capture on Linux and for screen and region recordings on Windows. For a window recording on
+     Windows, it makes the request after capture starts. The minimize animation can still appear
+     at the start of the video. When you start and stop with the button or the hotkey, the window
+     pxlspool minimized comes back to the front. A window that was already minimized or in the
+     tray before the start stays there.
      If a recording that you started with the button or the hotkey ends by itself, for example
      because the drive is almost full, a window that is minimized or in the tray always comes to
      the front, also with this setting off.
@@ -593,13 +596,10 @@ $r.saved_path
   such as `:0` can also be written `:0.0` for its default screen. Supplying a
   different display prevents listing targets, starting a recording or bringing
   the GUI to the front. You can still use `status`, `stop`, and `quit`.
-- On **Windows**, when the GUI is open and a recording starts from the CLI,
-  if "Minimize when recording starts" is ON, the window is minimized without activating another
-  window, and however the recording stops, the window is not restored or brought to the front.
-  Even when a recording started with the record button in the app or the hotkey is ended by the CLI `stop`,
-  `status`, or `start`, the window is neither restored nor brought to the front.
-  A recording both started and stopped with the record button in the app or the hotkey brings back
-  the window that it minimized.
+- For a CLI recording, the GUI stays minimized if it was minimized for that start, even if
+  startup fails after the minimize request. On **Windows**, minimizing for a CLI start keeps
+  the focus where it is. When a CLI `stop`, `status` or `start` ends a recording, it leaves the
+  window where it is, also for recordings started with the record button or hotkey.
 - **Telling why a recording ended early**: if, before you run `stop` yourself, `status`
   returns `recording:false`, the recording has ended early (`--max-duration`
   elapsed, the target window was closed, or a person stopped it with the record button in the app or

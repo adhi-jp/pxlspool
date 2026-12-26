@@ -200,7 +200,7 @@ pub(crate) fn restore_and_wait(app: &AppHandle, timeout: Duration) -> Result<(),
 pub(crate) fn minimize_quietly(app: &AppHandle) {
     let handle = app.clone();
     if let Err(error) = app.run_on_main_thread(move || minimize_without_activation(&handle)) {
-        log_error!("Could not minimize the window after recording started: {error}");
+        log_error!("Could not minimize the window for recording: {error}");
     }
 }
 
@@ -209,7 +209,7 @@ fn minimize_without_activation(app: &AppHandle) {
         return;
     }
     let Some(window) = app.get_webview_window(crate::MAIN_WINDOW_LABEL) else {
-        log_error!("Could not find the main window to minimize after recording started");
+        log_error!("Could not find the main window to minimize for recording");
         return;
     };
     match window.hwnd() {

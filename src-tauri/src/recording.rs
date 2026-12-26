@@ -1627,14 +1627,25 @@ fn start_recording_internal(
         StartOrigin::Interactive => None,
         StartOrigin::Cli { max_duration_secs, .. } => Some(Duration::from_secs(max_duration_secs)),
     };
+    let minimized_on_start = Arc::new(AtomicBool::new(false));
+    let request_minimize = {
+        let app = app.clone();
+        let minimized = minimized_on_start.clone();
+        let enabled = settings.minimize_on_start;
+        let interactive = matches!(origin, StartOrigin::Interactive);
+        move || queue_minimize_for_recording(&app, enabled, interactive, &minimized)
+    };
     #[cfg(target_os = "linux")]
-    let result = linux::launch(target, settings, origin, limit)
+    let result = linux::launch(target, settings, origin, limit, request_minimize)
         .map(|session| lifecycle.session = Some(session));
+    // Minimizing a window can change or stop its WGC capture. Keep the old ordering for window targets.
     #[cfg(windows)]
-    let cursor_capture = if settings.with_cursor {
-        CursorCaptureSettings::WithCursor
-    } else {
-        CursorCaptureSettings::WithoutCursor
+    let minimize_before_capture = !matches!(&target, StartTarget::Selected(CaptureTarget::Window { .. }));
+    #[cfg(windows)]
+    let before_capture = || {
+        if minimize_before_capture {
+            request_minimize();
+        }
     };
     // Query WinRT here even for lossless, before the short-lived capture
     // and audio threads enter COM. windows-core caches the factory across
@@ -1651,10 +1662,10 @@ fn start_recording_internal(
                 monitor,
                 input_log::Target::Monitor(monitor.as_raw_hmonitor() as usize, None),
                 None,
-                cursor_capture,
                 settings,
                 origin,
                 &mut lifecycle.session,
+                before_capture,
             )
         }
         StartTarget::Selected(CaptureTarget::Window { hwnd }) => {
@@ -1669,10 +1680,10 @@ fn start_recording_internal(
                 window,
                 input_log::Target::Window(hwnd),
                 None,
-                cursor_capture,
                 settings,
                 origin,
                 &mut lifecycle.session,
+                before_capture,
             )
         }
         StartTarget::Selected(CaptureTarget::Region {
@@ -1700,10 +1711,10 @@ fn start_recording_internal(
                 monitor,
                 input_log::Target::Monitor(monitor.as_raw_hmonitor() as usize, Some(region)),
                 Some(region),
-                cursor_capture,
                 settings,
                 origin,
                 &mut lifecycle.session,
+                before_capture,
             )
         }
         StartTarget::PrimaryMonitor => {
@@ -1713,10 +1724,10 @@ fn start_recording_internal(
                 monitor,
                 input_log::Target::Monitor(monitor.as_raw_hmonitor() as usize, None),
                 None,
-                cursor_capture,
                 settings,
                 origin,
                 &mut lifecycle.session,
+                before_capture,
             )
         }
     });
@@ -1727,29 +1738,18 @@ fn start_recording_internal(
     }
     lifecycle.session_serial += 1;
     if let Some(session) = lifecycle.session.as_mut() {
+        session.minimized_on_start = minimized_on_start;
         #[cfg(windows)]
-        if let Some(watch) = watch {
-            if let Err(error) = session.arm_time_limit(lifecycle.session_serial, watch) {
-                log_error!("{error}");
+        {
+            if let Some(watch) = watch {
+                if let Err(error) = session.arm_time_limit(lifecycle.session_serial, watch) {
+                    log_error!("{error}");
+                }
+            }
+            if !minimize_before_capture {
+                request_minimize();
             }
         }
-        session.minimized_on_start = match origin {
-            StartOrigin::Interactive => minimize_after_start(app, settings.minimize_on_start),
-            StartOrigin::Cli { .. } if app.get_webview_window(crate::MAIN_WINDOW_LABEL).is_none() => Arc::default(),
-            // Whether or not it was minimized, no stop restores it.
-            #[cfg(windows)]
-            StartOrigin::Cli { .. } => {
-                if settings.minimize_on_start {
-                    crate::tray::minimize_quietly(app);
-                }
-                Arc::default()
-            }
-            #[cfg(target_os = "linux")]
-            StartOrigin::Cli { .. } => {
-                minimize_after_start(app, settings.minimize_on_start);
-                Arc::default()
-            }
-        };
     }
     #[cfg(windows)]
     if let Err(error) = accept_encoder_start(
@@ -1852,10 +1852,10 @@ fn launch_for_item<T>(
     item: T,
     target: input_log::Target,
     region: Option<CaptureRegion>,
-    cursor_capture: CursorCaptureSettings,
     recording_settings: &AppSettings,
     origin: StartOrigin<'_>,
     session_slot: &mut Option<ActiveSession>,
+    before_capture: impl FnOnce(),
 ) -> Result<(), String>
 where
     T: TryInto<GraphicsCaptureItemType> + Send + 'static,
@@ -1865,6 +1865,12 @@ where
         .transpose()?;
     let clock = input_log.as_ref().map(|log| log.clock.clone());
     let claim = claim_windows_output(recording_settings, origin, disk::available)?;
+    before_capture();
+    let cursor_capture = if recording_settings.with_cursor {
+        CursorCaptureSettings::WithCursor
+    } else {
+        CursorCaptureSettings::WithoutCursor
+    };
     let first_frame = clock.as_ref().map(|c| c.origin.clone()).unwrap_or_default();
     let end_boundary = clock.as_ref().map(|c| c.end.clone()).unwrap_or_default();
     let mut dimensions: Box<dyn Fn() -> Option<(u32, u32)> + Send> = Box::new(|| None);
@@ -2231,7 +2237,7 @@ fn stop_recording_internal(
         return lifecycle.completed_result();
     };
     let minimized_on_start = session.minimized_on_start.clone();
-    // A CLI recording never moves the window.
+    // Only a recording started in the GUI or by the hotkey restores the window on an unexpected end.
     let ended_by_itself = !lifecycle.from_cli && (session.capture.is_finished() || session.capture.ended_early());
     let result = stop_session(session);
     lifecycle.retain_completion(&result, cause);
@@ -3054,27 +3060,38 @@ fn claim_explicit_output(
 }
 
 // The caller holds the recording lock, so this only queues the work and never waits for the main thread.
-fn minimize_after_start(app: &AppHandle, enabled: bool) -> Arc<AtomicBool> {
-    let minimized = Arc::new(AtomicBool::new(false));
-    if !enabled {
-        return minimized;
+fn queue_minimize_for_recording(
+    app: &AppHandle,
+    enabled: bool,
+    interactive: bool,
+    minimized_on_start: &Arc<AtomicBool>,
+) {
+    if !enabled || app.get_webview_window(crate::MAIN_WINDOW_LABEL).is_none() {
+        return;
     }
-    let (handle, done) = (app.clone(), minimized.clone());
+    #[cfg(windows)]
+    if !interactive {
+        crate::tray::minimize_quietly(app);
+        return;
+    }
+    let handle = app.clone();
+    let minimized_on_start = Arc::clone(minimized_on_start);
     if let Err(error) = app.run_on_main_thread(move || {
+        if handle.state::<RecordingState>().is_closing() {
+            return;
+        }
         let Some(window) = handle.get_webview_window(crate::MAIN_WINDOW_LABEL) else {
-            log_error!("Could not find the main window to minimize after recording started");
             return;
         };
-        // A window in the tray is minimized too.
-        let was_open = !window.is_minimized().unwrap_or(false);
+        // An interactive stop restores a window only if this recording minimized it.
+        let restore_on_stop = interactive && !window.is_minimized().unwrap_or(false);
         match window.minimize() {
-            Ok(()) => done.store(was_open, Ordering::Release),
-            Err(error) => log_error!("Could not minimize the window after recording started: {error}"),
+            Ok(()) => minimized_on_start.store(restore_on_stop, Ordering::Release),
+            Err(error) => log_error!("Could not minimize the window for recording: {error}"),
         }
     }) {
-        log_error!("Could not minimize the window after recording started: {error}");
+        log_error!("Could not minimize the window for recording: {error}");
     }
-    minimized
 }
 
 #[cfg(windows)]
@@ -6438,13 +6455,12 @@ pub(crate) mod tests {
         }
 
         fn record(&self, codec: Codec, region: Option<CaptureRegion>, output: &Path) -> ActiveSession {
-            let settings = AppSettings { codec, with_audio: false, ..AppSettings::default() };
+            let settings = AppSettings { codec, with_audio: false, with_cursor: false, ..AppSettings::default() };
             let mut session = None;
             launch_for_item(
                 Window::from_raw_hwnd(self.0),
                 input_log::Target::Window(self.0 as usize),
                 region,
-                CursorCaptureSettings::WithoutCursor,
                 &settings,
                 StartOrigin::Cli {
                     max_duration_secs: u64::MAX,
@@ -6452,6 +6468,7 @@ pub(crate) mod tests {
                     disconnected: &|| false,
                 },
                 &mut session,
+                || {},
             )
             .unwrap();
             session.unwrap()
