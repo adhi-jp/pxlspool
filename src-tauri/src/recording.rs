@@ -2524,7 +2524,10 @@ fn time_limit_stop(capture: &ActiveCapture) -> (StopCause, WindowRestore) {
     if capture.ended_early() {
         (StopCause::Manual, WindowRestore::Allowed)
     } else {
-        (time_limit_stop_cause(capture.is_finished()), WindowRestore::Skipped)
+        let finished = capture.is_finished();
+        #[cfg(target_os = "linux")]
+        let finished = finished || capture.supervision_ended();
+        (time_limit_stop_cause(finished), WindowRestore::Skipped)
     }
 }
 

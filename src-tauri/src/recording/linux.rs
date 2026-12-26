@@ -35,6 +35,7 @@ pub(super) struct ActiveCapture {
     pub(super) dimensions: (u32, u32),
     stop: mpsc::Sender<()>,
     worker: JoinHandle<Result<(), Failure>>,
+    supervision_ended: Arc<AtomicBool>,
     pub(super) output: Arc<OutputClaim>,
 }
 
@@ -54,6 +55,11 @@ impl<T: Into<String>> From<T> for Failure {
 impl ActiveCapture {
     pub(super) fn is_finished(&self) -> bool {
         self.worker.is_finished()
+    }
+
+    // For the stop cause only. Status polling still waits for the worker to finish recovery.
+    pub(super) fn supervision_ended(&self) -> bool {
+        self.supervision_ended.load(Ordering::Acquire)
     }
 
     // Only on Windows does the time limit worker look for an early end. Here supervise() does.
@@ -381,6 +387,8 @@ fn start(
     let (started, ready) = mpsc::channel();
     let (stop, stopping) = mpsc::channel();
     let claim = Arc::clone(output);
+    let supervision_ended = Arc::new(AtomicBool::new(false));
+    let ended = Arc::clone(&supervision_ended);
     let window = command.get_args().any(|arg| arg == "-window_id");
     let worker = thread::Builder::new()
         .name("pxlspool-ffmpeg".into())
@@ -406,6 +414,7 @@ fn start(
                 watch.as_ref(),
                 timing,
             );
+            ended.store(true, Ordering::Release);
             if let Err(detail) = result {
                 // Nothing after the failure belongs to the recording.
                 drop(end);
@@ -439,6 +448,7 @@ fn start(
         dimensions,
         stop,
         worker,
+        supervision_ended,
         output: Arc::clone(output),
     };
     if ready.recv().is_err() {
@@ -842,6 +852,7 @@ impl Progress {
 mod tests {
     use super::*;
     use crate::recording::tests::{claim_output_file, temporary_directory};
+    use crate::recording::{time_limit_stop, StopCause};
     use crate::settings::{Audio, Preset, Quality, RecordingOverrides};
 
     #[test]
@@ -1295,6 +1306,7 @@ mod tests {
         let capture = fixture
             .run(&format!("{UNTIL_STOP}\nprintf 'trailer error' >&2; exit 2"))
             .unwrap();
+        assert_eq!(time_limit_stop(&capture).0, StopCause::TimeLimit);
         let error = recording_error(&fixture.0, capture.finish().unwrap_err());
         assert!(error.contains("trailer error"));
         assert!(error.ends_with(fixture.0.path.to_str().unwrap()));
@@ -1457,10 +1469,19 @@ mod tests {
     #[test]
     fn an_encoder_that_ignores_sigterm_is_killed_and_reaped() {
         let fixture = Fixture::new();
-        let error = ends_by_itself(&fixture, Codec::H264, r#"
+        let capture = fixture.run_until_stall(Codec::H264, r#"
             trap '' TERM
             printf '%s' "$$"; printf 'frame=1\n' >&2
-            while :; do sleep 0.05; done"#);
+            while :; do sleep 0.05; done"#, Duration::from_millis(500)).unwrap();
+        // The limit expires while conclude() is still waiting on the failed encoder.
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !capture.supervision_ended() && !capture.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(POLL);
+        }
+        let cause = time_limit_stop(&capture).0;
+        let error = failure(&fixture, capture);
+        assert_eq!(cause, StopCause::Manual);
         assert!(error.contains("Output reserved"), "{error}");
         let pid = fs::read_to_string(&fixture.0.path).unwrap().parse().unwrap();
         assert!(matches!(
