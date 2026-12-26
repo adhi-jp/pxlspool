@@ -1311,6 +1311,14 @@ impl RecordingLifecycle {
         Ok(())
     }
 
+    #[cfg(windows)]
+    fn confirm_encoder(&mut self, limit: Option<Duration>) -> Result<(), String> {
+        // A failed start here has already stopped the session. A close requested
+        // during encoder setup must report that failure and any recovery paths.
+        accept_encoder_start(&mut self.session, limit, FIRST_IMAGE_WAIT, ENCODER_SETUP_WAIT)
+            .inspect_err(|error| self.retain_completion(&Err(error.clone()), StopCause::Manual))
+    }
+
     fn mark_started(&mut self, settings: &AppSettings) -> RecordingTargets {
         let targets = settings.recording_targets();
         self.status.recording = true;
@@ -1778,13 +1786,7 @@ fn start_recording_internal(
         }
     }
     #[cfg(windows)]
-    if let Err(error) = accept_encoder_start(
-        &mut lifecycle.session, limit, FIRST_IMAGE_WAIT, ENCODER_SETUP_WAIT,
-    ) {
-        lifecycle.record_start_error(error.clone());
-        show_failure();
-        return Err(error);
-    }
+    lifecycle.confirm_encoder(limit).inspect_err(|_| show_failure())?;
     lifecycle.from_cli = matches!(origin, StartOrigin::Cli { .. });
     Ok(lifecycle.mark_started(settings))
 }
@@ -3904,6 +3906,14 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn exit_ignores_a_start_error_without_a_stopped_session() {
+        let state = RecordingState::default();
+        assert_eq!(state.begin_closing(), Some(0));
+        state.lifecycle().record_start_error("Could not resolve the target".into());
+        assert_eq!(finalize_on_exit(&state), Ok(()));
+    }
+
+    #[test]
     fn time_limit_flags_only_a_recording_that_was_still_capturing() {
         assert_eq!(time_limit_stop_cause(false), StopCause::TimeLimit);
         assert_eq!(time_limit_stop_cause(true), StopCause::Manual);
@@ -5093,6 +5103,50 @@ pub(crate) mod tests {
                 Err(error.to_string())
             );
             assert!(session.is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_encoder_start_counts_as_a_completion_for_exit_and_hotkey() {
+        let error = "Recording failed: encoder rejected startup";
+        let mut start_failure = RecordingLifecycle { session_serial: 1, ..Default::default() };
+        start_failure.record_start_error(error.into());
+        let expected_status = serde_json::to_value(start_failure.snapshot()).unwrap();
+
+        for closing_first in [true, false] {
+            let state = RecordingState::default();
+            let mut handler = idle_handler(EndBoundary::default());
+            handler.record_pipeline_error("encoder rejected startup".into());
+            let session = stand_in_session(handler, Path::new("encoder-start-close.mp4"), false);
+            finish_stand_in_capture(&session);
+
+            let mut lifecycle = state.lifecycle();
+            lifecycle.session_serial = 1;
+            lifecycle.session = Some(session);
+            let before = HotkeyPress::now(&state, false);
+            if closing_first {
+                assert_eq!(state.begin_closing(), Some(0));
+            }
+            assert_eq!(lifecycle.confirm_encoder(None), Err(error.to_string()));
+            assert!(lifecycle.session.is_none());
+            let completions = state.completions.load(Ordering::SeqCst);
+            assert_eq!(completions, 1);
+            assert_eq!(before.action_for_session(None, completions), HotkeyAction::Ignore);
+            let after = HotkeyPress::now(&state, false);
+            assert_eq!(after.action_for_session(None, completions), HotkeyAction::Start);
+            assert_eq!(serde_json::to_value(lifecycle.snapshot()).unwrap(), expected_status);
+            drop(lifecycle);
+
+            if !closing_first {
+                assert_eq!(state.begin_closing(), Some(1));
+            }
+            let exit_result = if closing_first { Err(error.to_string()) } else { Ok(()) };
+            for _ in 0..2 {
+                assert_eq!(finalize_on_exit(&state), exit_result);
+                assert_eq!(state.completions.load(Ordering::SeqCst), 1);
+                assert_eq!(serde_json::to_value(state.lifecycle().snapshot()).unwrap(), expected_status);
+            }
         }
     }
 
