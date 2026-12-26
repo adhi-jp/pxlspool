@@ -1458,11 +1458,23 @@ impl RecordingState {
 
     // A start or a stop in progress holds the lock and counts as a recording.
     pub(crate) fn is_idle(&self) -> bool {
+        self.try_lifecycle().is_some_and(|lifecycle| lifecycle.session.is_none())
+    }
+
+    fn try_lifecycle(&self) -> Option<MutexGuard<'_, RecordingLifecycle>> {
         match self.lifecycle.try_lock() {
-            Ok(lifecycle) => lifecycle.session.is_none(),
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().session.is_none(),
-            Err(TryLockError::WouldBlock) => false,
+            Ok(lifecycle) => Some(lifecycle),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
         }
+    }
+
+    fn try_poll_recording(&self, collect: impl FnOnce(&mut RecordingLifecycle)) -> bool {
+        // A start or a stop holding the lock is active for the idle timeout.
+        self.try_lifecycle().is_none_or(|mut lifecycle| {
+            collect(&mut lifecycle);
+            lifecycle.status.recording
+        })
     }
 
     // The UI can begin closing without the recording lock, including during setup.
@@ -2403,14 +2415,24 @@ pub(crate) fn status_snapshot(
     window_restore: WindowRestore,
 ) -> StatusSnapshot {
     let mut lifecycle = state.lifecycle();
-    if lifecycle
-        .session
-        .as_ref()
-        .is_some_and(|session| session.capture.is_finished())
-    {
-        let _ = stop_recording_internal(&mut lifecycle, app, StopCause::Manual, window_restore);
-    }
+    finalize_finished_recording(&mut lifecycle, app, window_restore);
     lifecycle.snapshot()
+}
+
+pub(crate) fn poll_headless_recording(app: &AppHandle, state: &RecordingState) -> bool {
+    state.try_poll_recording(|lifecycle| {
+        finalize_finished_recording(lifecycle, app, WindowRestore::Skipped);
+    })
+}
+
+fn finalize_finished_recording(
+    lifecycle: &mut RecordingLifecycle,
+    app: &AppHandle,
+    window_restore: WindowRestore,
+) {
+    if lifecycle.session.as_ref().is_some_and(|session| session.capture.is_finished()) {
+        let _ = stop_recording_internal(lifecycle, app, StopCause::Manual, window_restore);
+    }
 }
 
 // Returns the saved path and whether that recording stopped at the time limit. The latter is read in
@@ -3809,6 +3831,28 @@ pub(crate) mod tests {
         assert!(!state.is_idle());
         drop(lifecycle);
         assert!(state.is_idle());
+    }
+
+    #[test]
+    fn headless_poll_treats_a_locked_lifecycle_as_recording_and_checks_again_after_release() {
+        let state = RecordingState::default();
+        let lifecycle = state.lifecycle();
+        std::thread::scope(|scope| {
+            let (send, receive) = mpsc::channel();
+            let state = &state;
+            let poll = scope.spawn(move || {
+                let recording = state.try_poll_recording(|_| panic!("the lock is held"));
+                send.send(recording).unwrap();
+            });
+            let busy = receive.recv_timeout(Duration::from_secs(5));
+            drop(lifecycle);
+            poll.join().unwrap();
+            assert_eq!(busy, Ok(true));
+        });
+
+        let mut collected = false;
+        assert!(!state.try_poll_recording(|_| collected = true));
+        assert!(collected);
     }
 
     #[test]

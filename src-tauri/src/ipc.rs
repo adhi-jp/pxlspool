@@ -54,24 +54,20 @@ const CLI_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 // Returns None if the app is to exit because no client came.
 async fn wait_for_client<T>(app: &AppHandle, accept: impl Future<Output = T>) -> Option<T> {
-    if app.get_webview_window(crate::MAIN_WINDOW_LABEL).is_some()
-        || app.state::<recording::RecordingState>().is_closing()
-    {
+    if app.get_webview_window(crate::MAIN_WINDOW_LABEL).is_some() {
         return Some(accept.await);
     }
 
     let mut accept = std::pin::pin!(accept);
+    let state = app.state::<recording::RecordingState>();
     loop {
+        if state.is_closing() {
+            return Some(accept.await);
+        }
         // Without the GUI's status polling, collect an early capture end here.
         let handle = app.clone();
         let recording = tauri::async_runtime::spawn_blocking(move || {
-            recording::status_snapshot(
-                &handle,
-                &handle.state::<recording::RecordingState>(),
-                recording::WindowRestore::Skipped,
-            )
-            .status
-            .recording
+            recording::poll_headless_recording(&handle, &handle.state::<recording::RecordingState>())
         })
         .await
         .unwrap_or(true);
@@ -84,8 +80,7 @@ async fn wait_for_client<T>(app: &AppHandle, accept: impl Future<Output = T>) ->
             return Some(client);
         }
         if !recording {
-            let closing = app.state::<recording::RecordingState>().begin_closing_if_idle();
-            match closing {
+            match state.begin_closing_if_idle() {
                 Ok(true) => return None,
                 // The app is already exiting for another reason.
                 Ok(false) => return Some(accept.await),
