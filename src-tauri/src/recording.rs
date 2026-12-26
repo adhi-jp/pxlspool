@@ -1407,7 +1407,7 @@ pub struct RecordingState {
     hotkey_busy: AtomicBool,
     // Number of times a recording result has been retained, shared with RecordingLifecycle.
     completions: Arc<AtomicU64>,
-    // The completions value when the app began closing. Once set, the app is closing and no recording starts.
+    // Completions at the start of closing. Checked before setup and again before capture.
     closing_since: OnceLock<u64>,
 }
 
@@ -1465,7 +1465,7 @@ impl RecordingState {
         }
     }
 
-    // No recording starts while closing. The recording status is not written; only the caller gets the refusal.
+    // The UI can begin closing without the recording lock, including during setup.
     pub(crate) fn is_closing(&self) -> bool {
         self.closing_since.get().is_some()
     }
@@ -1474,6 +1474,13 @@ impl RecordingState {
         if self.is_closing() {
             return Err("Cannot start recording because the app is closing".to_string());
         }
+        Ok(())
+    }
+
+    // Resolving the target or checking the drive can outlast a close request.
+    fn prepare_capture(&self, minimize: impl FnOnce()) -> Result<(), String> {
+        self.refuse_start_while_closing()?;
+        minimize();
         Ok(())
     }
 
@@ -1705,18 +1712,23 @@ fn start_recording_internal(
         move || queue_minimize_for_recording(&app, enabled, interactive, &minimized)
     };
     #[cfg(target_os = "linux")]
-    let result = linux::launch(target, settings, origin, limit, request_minimize)
-        .map(|session| lifecycle.session = Some(session));
+    let result = {
+        let app = app.clone();
+        linux::launch(target, settings, origin, limit, move || {
+            app.state::<RecordingState>().prepare_capture(request_minimize)
+        })
+        .map(|session| lifecycle.session = Some(session))
+    };
     // Minimizing a window can change or stop its WGC capture. Keep the old ordering for window targets.
     #[cfg(windows)]
     let minimize_before_capture =
         !matches!(&target, StartTarget::Selected(CaptureTarget::Window { .. }, _));
     #[cfg(windows)]
-    let before_capture = || {
+    let before_capture = || state.prepare_capture(|| {
         if minimize_before_capture {
             request_minimize();
         }
-    };
+    });
     // Query WinRT here even for lossless, before the short-lived capture
     // and audio threads enter COM. windows-core caches the factory across
     // recordings. See the Windows test instructions in docs/development.md.
@@ -1985,7 +1997,7 @@ fn launch_for_item<T>(
     recording_settings: &AppSettings,
     origin: StartOrigin<'_>,
     session_slot: &mut Option<ActiveSession>,
-    before_capture: impl FnOnce(),
+    before_capture: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), LaunchError>
 where
     T: TryInto<GraphicsCaptureItemType> + Send + 'static,
@@ -1995,7 +2007,18 @@ where
         .transpose()?;
     let clock = input_log.as_ref().map(|log| log.clock.clone());
     let claim = claim_windows_output(recording_settings, origin, disk::available)?;
-    before_capture();
+    let mp4_id = match recording_settings.codec {
+        Codec::H264 | Codec::Hevc => FileIdentity::read(&claim.file),
+        Codec::Lossless => None,
+    };
+    if let Err(error) = before_capture() {
+        // A lossless reservation is deleted on close. Release an MP4 only if still ours and empty.
+        drop(claim.file);
+        if let Some(id) = mp4_id {
+            let _ = remove_empty_mp4_claim(&claim.path, id);
+        }
+        return Err(error.into());
+    }
     let cursor_capture = if recording_settings.with_cursor {
         CursorCaptureSettings::WithCursor
     } else {
@@ -2010,7 +2033,6 @@ where
     match recording_settings.codec {
         Codec::H264 | Codec::Hevc => {
             let output_path = claim.path.clone();
-            let mp4_id = FileIdentity::read(&claim.file);
             let settings = CaptureSettings::new(
                 item,
                 cursor_capture,
@@ -4512,6 +4534,44 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn closing_after_reservation_refuses_capture_and_releases_the_name() {
+        let directory = temporary_directory("closing-before-capture");
+        for codec in [Codec::Lossless, Codec::H264, Codec::Hevc] {
+            let output = directory.join(format!("retry.{}", output_extension(codec)));
+            let settings = AppSettings { codec, with_input_log: false, ..AppSettings::default() };
+            let state = RecordingState::default();
+            let mut lifecycle = state.lifecycle();
+            // A placeholder window must never reach WGC.
+            let failure = launch_for_item(
+                Window::from_raw_hwnd(std::ptr::null_mut()),
+                input_log::Target::Window(0),
+                None,
+                &settings,
+                StartOrigin::Cli { max_duration_secs: 5, output: Some(&output), disconnected: &|| false },
+                &mut lifecycle.session,
+                || {
+                    assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+                    assert_eq!(state.begin_closing(), Some(0));
+                    state.prepare_capture(|| panic!("must not minimize while closing"))
+                },
+            ).unwrap_err();
+            assert!(lifecycle.session.is_none());
+            let error = lifecycle.record_launch_error(failure);
+            assert_eq!(error, "Cannot start recording because the app is closing");
+            drop(lifecycle);
+            assert_eq!(state.completions.load(Ordering::SeqCst), 0);
+            assert_eq!(finalize_on_exit(&state), Ok(()));
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+            drop(claim_output_file(codec, &output).expect("immediate retry"));
+            if codec != Codec::Lossless {
+                fs::remove_file(&output).unwrap();
+            }
+        }
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn refusing_a_full_drive_releases_the_lossless_name_for_an_immediate_retry() {
         let directory = temporary_directory("lossless-free-space");
         let output = directory.join("retry.mkv");
@@ -6923,7 +6983,7 @@ pub(crate) mod tests {
                     disconnected: &|| false,
                 },
                 &mut session,
-                || {},
+                || Ok(()),
             )
             .unwrap();
             session.unwrap()

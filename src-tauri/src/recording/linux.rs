@@ -84,7 +84,7 @@ pub(super) fn launch(
     settings: &AppSettings,
     origin: StartOrigin<'_>,
     limit: Option<Duration>,
-    before_capture: impl FnOnce() + Send + 'static,
+    before_capture: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Result<ActiveSession, String> {
     let source = x11::resolve(match &target {
         StartTarget::Selected(target, _expected_monitor) => Some(target),
@@ -382,7 +382,7 @@ fn start(
     codec: Codec,
     with_audio: bool,
     timing: Timing<impl FnMut() -> SystemTime + Send + 'static>,
-    before_capture: impl FnOnce() + Send + 'static,
+    before_capture: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Result<ActiveCapture, String> {
     let (started, ready) = mpsc::channel();
     let (stop, stopping) = mpsc::channel();
@@ -400,8 +400,8 @@ fn start(
             if timing.start_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(ffmpeg_error("Timed out waiting for video", with_audio).into());
             }
-            // The target is still valid and the deadline has not passed. The hook only queues window work.
-            before_capture();
+            // Recheck closing after target and deadline checks, before minimization and spawn.
+            before_capture()?;
             let mut child = spawn_ffmpeg(&mut command, &claim)?;
             let mut progress = Progress::default();
             let timeout = timing.timeout;
@@ -1140,7 +1140,7 @@ mod tests {
         let capture = start(command, &fixture.0, (320, 240), None, Codec::H264, false, Timing {
             start_deadline: None, timeout: Duration::from_secs(1), stall: STALL, wall_time: SystemTime::now, clock: Some(clock.clone()),
             low_space: Arc::default(),
-        }, || {}).unwrap();
+        }, || Ok(())).unwrap();
         assert_eq!(clock.failure.get().unwrap(), "FFmpeg did not report the X11 start time");
         assert!(clock.origin.get().is_none());
         capture.finish().unwrap();
@@ -1182,7 +1182,7 @@ mod tests {
                 codec,
                 true,
                 Timing { start_deadline: None, timeout: Duration::from_millis(500), stall, wall_time, clock: None, low_space: Arc::default() },
-                || {},
+                || Ok(()),
             )
         }
     }
@@ -1221,6 +1221,34 @@ mod tests {
     }
 
     #[test]
+    fn closing_during_preparation_cancels_before_spawn_and_releases_the_name() {
+        let fixture = Fixture::new();
+        let clock = Clock::default();
+        let state = crate::recording::RecordingState::default();
+        let result = start(
+            Command::new(fixture.0.path.with_extension("missing")),
+            &fixture.0,
+            (320, 240),
+            None,
+            Codec::H264,
+            false,
+            Timing {
+                start_deadline: None, timeout: Duration::from_secs(1), stall: STALL,
+                wall_time: SystemTime::now, clock: Some(clock.clone()), low_space: Arc::default(),
+            },
+            move || {
+                state.begin_closing();
+                state.prepare_capture(|| panic!("must not minimize while closing"))
+            },
+        );
+        let error = start_error(&fixture.0, result.err().unwrap());
+        assert_eq!(error, "Recording failed: Cannot start recording because the app is closing");
+        assert!(clock.end.get().is_some());
+        assert!(clock.origin.get().is_none());
+        drop(claim_output_file(Codec::H264, &fixture.0.path).expect("immediate retry"));
+    }
+
+    #[test]
     fn capture_preparation_runs_before_spawning_the_encoder() {
         let fixture = Fixture::new();
         // Spawning fails if the working directory does not exist yet.
@@ -1232,6 +1260,7 @@ mod tests {
             clock: None, low_space: Arc::default(),
         }, move || {
             fs::create_dir(working_directory).unwrap();
+            Ok(())
         }).unwrap();
         capture.finish().unwrap();
     }
@@ -1594,7 +1623,7 @@ mod tests {
                 jumped = true;
                 UNIX_EPOCH + JUMP
             },
-        }, || {}).unwrap();
+        }, || Ok(())).unwrap();
         capture.finish().unwrap();
         assert_eq!(fs::read(&fixture.0.path).unwrap(), b"videotrailer");
     }
@@ -1644,7 +1673,7 @@ mod tests {
         let capture = start(command, &fixture.0, (320, 240), None, Codec::H264, true, Timing {
             start_deadline: None, timeout: Duration::from_millis(500), stall: STALL, wall_time: SystemTime::now, clock: None,
             low_space: Arc::new(AtomicBool::new(true)),
-        }, || {}).unwrap();
+        }, || Ok(())).unwrap();
         assert_eq!(
             failure(&fixture, capture),
             format!(
@@ -1668,7 +1697,7 @@ mod tests {
             let capture = start(command, &fixture.0, (320, 240), None, Codec::Lossless, false, Timing {
                 start_deadline: None, timeout: Duration::from_millis(500), stall: STALL, wall_time: SystemTime::now, clock: None,
                 low_space: Arc::default(),
-            }, || {}).unwrap();
+            }, || Ok(())).unwrap();
             let error = failure(&fixture, capture);
             let reserved = format!(" / Output reserved. Check the file and retry with another name: {}", fixture.0.path.display());
             if named {
