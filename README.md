@@ -593,7 +593,9 @@ Replace the sample HWND with one from `list windows`.
 From bash in WSL:
 
 ```bash
-CLI="$(wslpath -u "$(cmd.exe /c 'echo %LOCALAPPDATA%' | tr -d '\r')")/pxlspool/pxlspool-cli.exe"
+local_app_data=$(cmd.exe /u /d /c 'echo %LOCALAPPDATA%' |
+  iconv -f UTF-16LE -t UTF-8 | tr -d '\r')
+CLI="$(wslpath -u "$local_app_data")/pxlspool/pxlspool-cli.exe"
 
 "$CLI" list windows | jq -r '.windows[] | "\(.hwnd)\t\(.title)"'
 
@@ -623,9 +625,11 @@ $r.saved_path
 
 - `start` and `list` launch the adjacent `pxlspool` or `pxlspool.exe` if needed
   and wait up to about 10 seconds to connect. If the app ends with an error
-  meanwhile, they fail at once with its exit status. Opening the app normally at
-  any point shows the window, enables the configured hotkey and keeps the
-  app open after `stop`. An already open app also stays open.
+  meanwhile, they fail at once with its exit status. If the CLI cannot connect
+  during Windows Setup, finish Setup before retrying the command. If you
+  canceled Setup, run it again first. Opening the app normally at any point
+  shows the window, enables the configured hotkey and keeps the app open
+  after `stop`. An already open app also stays open.
 - Wait for the `start` response. If the app detects that the CLI has fully
   disconnected before it reserves the output file, it can cancel the start.
   Recording can continue if the CLI disconnects after that check. Use `status`

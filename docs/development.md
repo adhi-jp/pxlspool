@@ -151,8 +151,11 @@ After updating windows-core, Tauri, Wry or windows-capture, also test
 repeated recordings in one process. Start with an MP4 with audio, then
 record without audio, then with audio again. Check that each file closes
 and plays. Run this sequence once from a fresh GUI and once from the CLI
-with the GUI closed. The first WinRT support check runs before the capture
-and audio threads start. If only a short-lived thread keeps COM initialized
+with the GUI closed. For the CLI run, let each recording reach its
+`--max-duration` and use `status` to check that it ended. Start the next
+recording within 60 seconds. A `stop` command would exit the CLI-only app.
+The first WinRT support check runs before the capture and audio threads
+start. If only a short-lived thread keeps COM initialized
 during that check, a cached WinRT factory can outlive its module. Watch
 for a crash at the next start or while closing the previous file.
 
