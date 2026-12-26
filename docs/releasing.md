@@ -104,6 +104,11 @@ only after an installation. `tools/ffmpeg/stage.ps1` checks both installers,
 installs the setup EXE silently, compares every installed file with the build
 and packs the folder.
 
+For the MSI, staging checks every file extracted from the cabinet against the
+expected checksums, including the number of copies with each checksum. Verify
+installation paths and custom actions separately using the MSI's internal tables
+or a test installation.
+
 **Run `stage.ps1` only on a disposable machine**, such as the release runner or
 Windows Sandbox. The silent installer ends every running pxlspool of the user and
 registers the new folder. The script stops if pxlspool is already installed.

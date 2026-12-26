@@ -24,6 +24,34 @@ function Expand-Payload($archive, $destination) {
     if ($LASTEXITCODE -ne 0) { throw "Cannot inspect $archive" }
 }
 
+# Different files can have identical contents, so consume one expected hash per file.
+function Assert-MsiPayload([string]$Directory, [hashtable]$Expected) {
+    $remaining = @{}
+    $paths = @{}
+    foreach ($entry in $Expected.GetEnumerator()) {
+        $hash = $entry.Value
+        $remaining[$hash] = 1 + $remaining[$hash]
+        $paths[$hash] += @($entry.Key)
+    }
+    $problems = @()
+    foreach ($file in Get-ChildItem -LiteralPath $Directory -Force -File -Recurse -ErrorAction Stop) {
+        $hash = (Get-FileHash -LiteralPath $file.FullName -ErrorAction Stop).Hash
+        if ($remaining[$hash] -gt 0) {
+            $remaining[$hash] -= 1
+        } elseif ($paths.ContainsKey($hash)) {
+            $problems += "Duplicate $($file.FullName) matches $($paths[$hash] -join ' or ')"
+        } else {
+            $problems += "Unexpected $($file.FullName) ($hash)"
+        }
+    }
+    foreach ($hash in $remaining.Keys) {
+        if ($remaining[$hash] -gt 0) {
+            $problems += "Missing $($remaining[$hash]) x $($paths[$hash] -join ' or ')"
+        }
+    }
+    if ($problems.Count) { throw "MSI payload mismatch. $(($problems | Sort-Object) -join '. ')" }
+}
+
 $exe = 'ffmpeg-x86_64-pc-windows-msvc.exe'
 $hash = (Get-FileHash -LiteralPath "$binaries/$exe").Hash
 Expand-Payload "$binaries/ffmpeg-source.zip" "$work/source"
@@ -64,7 +92,6 @@ $installedHashes = @{ 'ffmpeg.exe' = $hash }
 foreach ($file in $expectedFiles.GetEnumerator()) {
     $installedHashes[$file.Key] = (Get-FileHash -LiteralPath $file.Value).Hash
 }
-$expectedHashes = Get-FileHash -LiteralPath @($expectedFiles.Values)
 foreach ($installer in ($msi + $nsis)) {
     $dir = Join-Path $work $installer.BaseName
     Expand-Payload $installer.FullName $dir
@@ -83,11 +110,17 @@ foreach ($installer in ($msi + $nsis)) {
     if ((Get-FileHash -LiteralPath "$dir/$guiName").Hash -ne $guiHash) {
         throw "Wrong pxlspool.exe in $installer"
     }
-    if (-not $isMsi) { $installedHashes['pxlspool.exe'] = $guiHash }
+    if ($isMsi) {
+        $msiHashes = $installedHashes.Clone()
+        $msiHashes['pxlspool.exe'] = $guiHash
+        Assert-MsiPayload -Directory $dir -Expected $msiHashes
+        continue
+    }
+    $installedHashes['pxlspool.exe'] = $guiHash
     $payloadHashes = (Get-ChildItem -LiteralPath $dir -File -Recurse | Get-FileHash).Hash
-    foreach ($expected in $expectedHashes) {
-        if ($payloadHashes -notcontains $expected.Hash) {
-            throw "Missing or outdated $($expected.Path) in $installer"
+    foreach ($expected in $expectedFiles.GetEnumerator()) {
+        if ($payloadHashes -notcontains $installedHashes[$expected.Key]) {
+            throw "Missing or outdated $($expected.Value) in $installer"
         }
     }
 }
