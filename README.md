@@ -68,6 +68,8 @@ installer is provided.
    window. The record button is available once you select a target.
    After you connect, remove or change a monitor, press "Refresh monitor list" in
    Monitor or Region mode, and choose again if the selected monitor is gone or replaced.
+   On Windows, the app also checks that the selection still matches the connected
+   display when you press "Select region" or start recording.
    In a window-only session, "Refresh window list" also looks for monitors.
    - **Region**: choose a monitor and press "Select region", and the screen of that monitor
      dims. Drag to draw a region, drag inside it to move it, and use the corner and edge
@@ -488,10 +490,11 @@ pxlspool-cli --help
   window title and use the listed handle to select the intended window.
   The monitor `index` is the Windows display number (starting at 1) or the
   Linux X11 output identifier. Numbers can be skipped. Pass the value shown
-  to `--monitor` as is. On Linux, pass the numeric `hwnd` from `list windows`
-  to `--window`. The running app assigns this handle to a particular window
-  because X11 can reuse a window ID. List the windows again after reopening
-  the target or restarting pxlspool.
+  to `--monitor` as is. Pass the numeric `hwnd` from `list windows` to
+  `--window`. List the windows again after closing and reopening the target.
+  Windows can reuse a handle for another window. On Linux, the running app
+  assigns handles because X11 can reuse a window ID. List the windows again
+  after restarting pxlspool on Linux.
 - `--help` or no arguments: prints the usage to stderr and exits with code 2.
 
 The app itself (`pxlspool`) only answers `--help` (`-h`) and `--version`.

@@ -98,6 +98,22 @@ pub struct MonitorInfo {
     pub(crate) height: u32,
 }
 
+#[cfg(windows)]
+#[derive(Serialize)]
+pub struct GuiMonitorInfo {
+    #[serde(flatten)]
+    info: MonitorInfo,
+    #[serde(rename = "devicePath")]
+    device_path: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpectedMonitor {
+    name: String,
+    device_path: String,
+}
+
 #[derive(Serialize)]
 pub struct WindowInfo {
     pub(crate) hwnd: usize,
@@ -106,8 +122,9 @@ pub struct WindowInfo {
     pub(crate) process: Option<String>,
 }
 
+#[derive(Clone)]
 enum StartTarget {
-    Selected(CaptureTarget),
+    Selected(CaptureTarget, Option<ExpectedMonitor>),
     PrimaryMonitor,
 }
 
@@ -1345,7 +1362,7 @@ impl RecordingLifecycle {
 
 pub struct RecordingState {
     lifecycle: Mutex<RecordingLifecycle>,
-    hotkey_target: Mutex<Option<CaptureTarget>>,
+    hotkey_target: Mutex<Option<StartTarget>>,
     hotkey_busy: AtomicBool,
     // Number of times a recording result has been retained, shared with RecordingLifecycle.
     completions: Arc<AtomicU64>,
@@ -1442,16 +1459,15 @@ impl RecordingState {
             Ok(target) => target.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
-        .map(StartTarget::Selected)
         .ok_or_else(|| "Select a recording target before using the hotkey".to_string())
     }
 
-    fn set_hotkey_target(&self, target: Option<CaptureTarget>) {
+    fn set_hotkey_target(&self, target: Option<CaptureTarget>, expected_monitor: Option<ExpectedMonitor>) {
         let mut stored = match self.hotkey_target.lock() {
             Ok(target) => target,
             Err(poisoned) => poisoned.into_inner(),
         };
-        *stored = target;
+        *stored = target.map(|target| StartTarget::Selected(target, expected_monitor));
     }
 }
 
@@ -1470,6 +1486,9 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) use self::list_monitors as list_monitors_for_cli;
+
+#[cfg(target_os = "linux")]
 #[tauri::command(async)]
 pub fn list_windows(_app: AppHandle) -> Result<Vec<WindowInfo>, String> {
     crate::x11::windows()
@@ -1477,7 +1496,7 @@ pub fn list_windows(_app: AppHandle) -> Result<Vec<WindowInfo>, String> {
 
 #[cfg(windows)]
 #[tauri::command(async)]
-pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
+pub fn list_monitors() -> Result<Vec<GuiMonitorInfo>, String> {
     let primary = Monitor::primary().ok();
     Monitor::enumerate()
         .map_err(|error| format!("Could not get the monitor list: {error}"))?
@@ -1486,8 +1505,8 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
             let index = monitor
                 .index()
                 .map_err(|error| format!("Could not get the monitor index: {error}"))?;
-            let name = monitor
-                .name()
+            let (name, device_path) = monitor
+                .name_and_path()
                 .map_err(|error| format!("Could not get the monitor name: {error}"))?;
             let width = monitor
                 .width()
@@ -1496,15 +1515,23 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
                 .height()
                 .map_err(|error| format!("Could not get the monitor height: {error}"))?;
 
-            Ok(MonitorInfo {
-                index,
-                name,
-                primary: Some(monitor) == primary,
-                width,
-                height,
+            Ok(GuiMonitorInfo {
+                info: MonitorInfo {
+                    index,
+                    name,
+                    primary: Some(monitor) == primary,
+                    width,
+                    height,
+                },
+                device_path,
             })
         })
         .collect()
+}
+
+#[cfg(windows)]
+pub(crate) fn list_monitors_for_cli() -> Result<Vec<MonitorInfo>, String> {
+    list_monitors().map(|monitors| monitors.into_iter().map(|monitor| monitor.info).collect())
 }
 
 // Windows keeps the hidden frames of suspended apps and of its own input panel. They have a title,
@@ -1557,6 +1584,7 @@ pub fn list_windows(_app: AppHandle) -> Result<Vec<WindowInfo>, String> {
 pub fn start_recording(
     target: CaptureTarget,
     expected: Option<RecordingRevision>,
+    expected_monitor: Option<ExpectedMonitor>,
     app: AppHandle,
     state: State<'_, RecordingState>,
     settings: State<'_, SettingsState>,
@@ -1565,7 +1593,7 @@ pub fn start_recording(
     let mut lifecycle = state.lifecycle();
     lifecycle.start_if_current(expected, |lifecycle| {
         start_recording_internal(
-            StartTarget::Selected(target),
+            StartTarget::Selected(target, expected_monitor),
             &settings,
             StartOrigin::Interactive,
             lifecycle,
@@ -1640,7 +1668,8 @@ fn start_recording_internal(
         .map(|session| lifecycle.session = Some(session));
     // Minimizing a window can change or stop its WGC capture. Keep the old ordering for window targets.
     #[cfg(windows)]
-    let minimize_before_capture = !matches!(&target, StartTarget::Selected(CaptureTarget::Window { .. }));
+    let minimize_before_capture =
+        !matches!(&target, StartTarget::Selected(CaptureTarget::Window { .. }, _));
     #[cfg(windows)]
     let before_capture = || {
         if minimize_before_capture {
@@ -1656,8 +1685,8 @@ fn start_recording_internal(
         GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(true),
     )
     .and_then(|()| match target {
-        StartTarget::Selected(CaptureTarget::Monitor { monitor_index }) => {
-            let monitor = find_monitor(monitor_index)?;
+        StartTarget::Selected(CaptureTarget::Monitor { monitor_index }, expected_monitor) => {
+            let monitor = find_selected_monitor(monitor_index, expected_monitor.as_ref())?;
             launch_for_item(
                 monitor,
                 input_log::Target::Monitor(monitor.as_raw_hmonitor() as usize, None),
@@ -1668,7 +1697,7 @@ fn start_recording_internal(
                 before_capture,
             )
         }
-        StartTarget::Selected(CaptureTarget::Window { hwnd }) => {
+        StartTarget::Selected(CaptureTarget::Window { hwnd }, _) => {
             let window = Window::from_raw_hwnd(hwnd as *mut std::ffi::c_void);
             if !window.is_valid() {
                 return Err(
@@ -1686,20 +1715,17 @@ fn start_recording_internal(
                 before_capture,
             )
         }
-        StartTarget::Selected(CaptureTarget::Region {
-            monitor_index,
-            x,
-            y,
-            width,
-            height,
-        }) => {
+        StartTarget::Selected(
+            CaptureTarget::Region { monitor_index, x, y, width, height },
+            expected_monitor,
+        ) => {
             let region = CaptureRegion {
                 x,
                 y,
                 width,
                 height,
             };
-            let monitor = find_monitor(monitor_index)?;
+            let monitor = find_selected_monitor(monitor_index, expected_monitor.as_ref())?;
             let monitor_width = monitor
                 .width()
                 .map_err(|error| format!("Could not get the monitor width: {error}"))?;
@@ -1828,16 +1854,42 @@ fn accept_encoder_start(
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+const MONITOR_NOT_FOUND: &str =
+    "Could not get the selected monitor: Monitor not found. It may have been disconnected. Refresh the monitor list and select the monitor again";
+
 #[cfg(windows)]
-pub(crate) fn find_monitor(monitor_index: usize) -> Result<Monitor, String> {
+fn find_monitor(monitor_index: usize) -> Result<Monitor, String> {
     Monitor::enumerate()
         .map_err(|error| format!("Could not get the selected monitor: {error}"))?
         .into_iter()
         .find(|monitor| monitor.index().ok() == Some(monitor_index))
-        .ok_or_else(|| {
-            "Could not get the selected monitor: Monitor not found. It may have been disconnected. Refresh the monitor list and select the monitor again"
-                .to_string()
-        })
+        .ok_or_else(|| MONITOR_NOT_FOUND.to_string())
+}
+
+#[cfg(windows)]
+pub(crate) fn find_selected_monitor(
+    monitor_index: usize,
+    expected_monitor: Option<&ExpectedMonitor>,
+) -> Result<Monitor, String> {
+    let monitor = find_monitor(monitor_index)?;
+    check_monitor_identity(expected_monitor, || monitor.name_and_path().ok())?;
+    Ok(monitor)
+}
+
+#[cfg(any(windows, test))]
+fn check_monitor_identity(
+    expected: Option<&ExpectedMonitor>,
+    identify: impl FnOnce() -> Option<(String, String)>,
+) -> Result<(), String> {
+    let Some(expected) = expected else { return Ok(()) };
+    if identify().is_some_and(|(name, device_path)| {
+        expected.name == name && expected.device_path == device_path
+    }) {
+        Ok(())
+    } else {
+        Err(MONITOR_NOT_FOUND.to_string())
+    }
 }
 
 #[cfg(windows)]
@@ -2338,7 +2390,7 @@ pub(crate) fn start_for_cli(
         let mut lifecycle = state.lifecycle_for_cli_start(origin)?;
         let start_target = target
             .clone()
-            .map_or(StartTarget::PrimaryMonitor, StartTarget::Selected);
+            .map_or(StartTarget::PrimaryMonitor, |target| StartTarget::Selected(target, None));
         // A successful CLI start must never leave an unbounded recording.
         let timer = prepare_time_limit(app, max_duration_secs)?;
         let targets = start_recording_internal(
@@ -2569,8 +2621,12 @@ fn target_dimensions(target: Option<&CaptureTarget>) -> Option<(u32, u32)> {
 
 // null means "there is no target to record" and makes the hotkey refuse to start a recording.
 #[tauri::command]
-pub fn set_hotkey_target(target: Option<CaptureTarget>, state: State<'_, RecordingState>) {
-    state.set_hotkey_target(target);
+pub fn set_hotkey_target(
+    target: Option<CaptureTarget>,
+    expected_monitor: Option<ExpectedMonitor>,
+    state: State<'_, RecordingState>,
+) {
+    state.set_hotkey_target(target, expected_monitor);
 }
 
 #[tauri::command(async)]
@@ -5384,27 +5440,89 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_reassigned_monitor_number_requires_the_selected_name_and_device_path() {
+        let expected: ExpectedMonitor = serde_json::from_value(serde_json::json!({
+            "name": "Display", "devicePath": "monitor-a",
+        }))
+        .unwrap();
+        for (name, device_path, same) in [
+            ("Display", "monitor-a", true),
+            ("Display", "monitor-b", false),
+            ("Other", "monitor-a", false),
+            ("Display", "", false),
+        ] {
+            let result = check_monitor_identity(Some(&expected), || {
+                Some((name.to_string(), device_path.to_string()))
+            });
+            assert_eq!(result, if same { Ok(()) } else { Err(MONITOR_NOT_FOUND.to_string()) });
+        }
+        assert_eq!(
+            check_monitor_identity(Some(&expected), || None),
+            Err(MONITOR_NOT_FOUND.to_string())
+        );
+
+        let expected = ExpectedMonitor { device_path: String::new(), ..expected };
+        assert!(check_monitor_identity(Some(&expected), || Some(("Display".into(), "".into()))).is_ok());
+        assert!(check_monitor_identity(Some(&expected), || Some(("Other".into(), "".into()))).is_err());
+        assert!(check_monitor_identity(Some(&expected), || Some(("Display".into(), "monitor-b".into()))).is_err());
+        assert!(check_monitor_identity(None, || panic!("CLI start does not look up identity")).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_gui_monitor_listing_includes_the_device_path() {
+        let info = MonitorInfo { index: 1, name: "Display".into(), primary: true, width: 800, height: 600 };
+        let mut expected = serde_json::json!({
+            "index": 1, "name": "Display", "primary": true, "width": 800, "height": 600,
+        });
+        assert_eq!(serde_json::to_value(&info).unwrap(), expected);
+        expected["devicePath"] = serde_json::json!("monitor-a");
+        let entry = GuiMonitorInfo { info, device_path: "monitor-a".into() };
+        assert_eq!(serde_json::to_value(entry).unwrap(), expected);
+    }
+
+    #[test]
+    fn hotkey_keeps_the_monitor_identity_from_the_target_at_the_press() {
+        let state = RecordingState::default();
+        let first = CaptureTarget::Monitor { monitor_index: 1 };
+        let second = CaptureTarget::Region { monitor_index: 2, x: 0, y: 0, width: 20, height: 20 };
+        let expected = ExpectedMonitor { name: "Display".into(), device_path: "monitor-a".into() };
+        let other = ExpectedMonitor { device_path: "monitor-b".into(), ..expected.clone() };
+        state.set_hotkey_target(Some(first.clone()), Some(expected.clone()));
+        let press = HotkeyPress::now(&state, false);
+        state.set_hotkey_target(Some(second.clone()), Some(other.clone()));
+        assert!(matches!(
+            press.target, Ok(StartTarget::Selected(target, Some(identity)))
+                if target == first && identity == expected
+        ));
+        assert!(matches!(
+            state.hotkey_start_target(), Ok(StartTarget::Selected(target, Some(identity)))
+                if target == second && identity == other
+        ));
+    }
+
+    #[test]
     fn hotkey_requires_a_gui_target_at_startup_and_after_clearing() {
         let state = RecordingState::default();
         assert!(state.hotkey_start_target().is_err());
 
         let window = CaptureTarget::Window { hwnd: 42 };
-        state.set_hotkey_target(Some(window.clone()));
+        state.set_hotkey_target(Some(window.clone()), None);
         assert!(matches!(
             state.hotkey_start_target(),
-            Ok(StartTarget::Selected(target)) if target == window
+            Ok(StartTarget::Selected(target, None)) if target == window
         ));
 
-        state.set_hotkey_target(None);
+        state.set_hotkey_target(None, None);
         assert_eq!(
             state.hotkey_start_target().err().as_deref(),
             Some("Select a recording target before using the hotkey")
         );
 
-        state.set_hotkey_target(Some(window.clone()));
+        state.set_hotkey_target(Some(window.clone()), None);
         assert!(matches!(
             state.hotkey_start_target(),
-            Ok(StartTarget::Selected(target)) if target == window
+            Ok(StartTarget::Selected(target, None)) if target == window
         ));
     }
 
@@ -5430,10 +5548,10 @@ pub(crate) mod tests {
     fn a_selection_after_the_hotkey_press_does_not_count() {
         let state = RecordingState::default();
         let window = CaptureTarget::Window { hwnd: 42 };
-        state.set_hotkey_target(Some(window.clone()));
+        state.set_hotkey_target(Some(window.clone()), None);
         let press = HotkeyPress::now(&state, false);
-        state.set_hotkey_target(Some(CaptureTarget::Window { hwnd: 43 }));
-        assert!(matches!(press.target, Ok(StartTarget::Selected(target)) if target == window));
+        state.set_hotkey_target(Some(CaptureTarget::Window { hwnd: 43 }), None);
+        assert!(matches!(press.target, Ok(StartTarget::Selected(target, None)) if target == window));
     }
 
     #[cfg(windows)]

@@ -174,6 +174,13 @@ impl Monitor {
     /// - [`Error::NameNotFound`] when no matching path/device name is found for this monitor
     #[inline]
     pub fn name(&self) -> Result<String, Error> {
+        // pxlspool patch: Share the target lookup with name_and_path.
+        self.name_and_path().map(|(name, _)| name)
+    }
+
+    // pxlspool patch: Use the same target query for the friendly name and monitor device path.
+    /// Returns the friendly name and device path. The path is empty when it is unavailable.
+    pub fn name_and_path(&self) -> Result<(String, String), Error> {
         let device_name = self.device_name()?;
         let mut number_of_paths = 0;
         let mut number_of_modes = 0;
@@ -225,7 +232,8 @@ impl Monitor {
                     header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                         r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
                         size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
-                        adapterId: path.sourceInfo.adapterId,
+                        // pxlspool patch: The target ID belongs to the target adapter.
+                        adapterId: path.targetInfo.adapterId,
                         id: path.targetInfo.id,
                     },
                     flags: DISPLAYCONFIG_TARGET_DEVICE_NAME_FLAGS::default(),
@@ -240,15 +248,14 @@ impl Monitor {
                 if unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } != 0 {
                     continue;
                 }
-                return Ok(String::from_utf16(
-                    &target
-                        .monitorFriendlyDeviceName
-                        .as_slice()
-                        .iter()
-                        .take_while(|ch| **ch != 0x0000)
-                        .copied()
-                        .collect::<Vec<u16>>(),
-                )?);
+                // pxlspool patch: Decode both strings without their NUL terminators.
+                let decode = |wide: &[u16]| {
+                    let end = wide.iter().position(|ch| *ch == 0).unwrap_or(wide.len());
+                    String::from_utf16(&wide[..end])
+                };
+                let name = decode(&target.monitorFriendlyDeviceName)?;
+                let device_path = decode(&target.monitorDevicePath).unwrap_or_default();
+                return Ok((name, device_path));
             }
         }
 

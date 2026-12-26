@@ -306,7 +306,7 @@ fn handle_request(
         }
         Request::Quit => return quit(&app.state::<recording::RecordingState>()),
         Request::ListMonitors => {
-            recording::list_monitors().map(|monitors| json!({ "monitors": monitors }))
+            recording::list_monitors_for_cli().map(|monitors| json!({ "monitors": monitors }))
         }
         Request::ListWindows => {
             recording::list_windows(app.clone()).map(|windows| json!({ "windows": windows }))

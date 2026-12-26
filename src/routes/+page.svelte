@@ -10,6 +10,7 @@
   type MonitorInfo = {
     index: number;
     name: string;
+    devicePath?: string;
     width: number;
     height: number;
     primary: boolean;
@@ -33,6 +34,11 @@
     | { kind: "monitor"; monitor_index: number }
     | { kind: "window"; hwnd: number }
     | ({ kind: "region" } & Region);
+
+  type TargetSelection = {
+    target: CaptureTarget;
+    expectedMonitor?: { name: string; devicePath: string };
+  };
 
   type Codec = "h264" | "hevc" | "lossless";
   type Preset = "low" | "standard" | "high";
@@ -93,7 +99,8 @@
   const linux = typeof navigator !== "undefined" && navigator.platform.startsWith("Linux");
   let windowOnly = $state(false);
   // null keeps a lost selection distinct from an initially empty list.
-  let selectedMonitorIndex = $state<number | null | undefined>(undefined);
+  let selectedMonitor = $state.raw<MonitorInfo | null | undefined>(undefined);
+  let selectedMonitorIndex = $derived(selectedMonitor === null ? null : selectedMonitor?.index);
   let selectedWindowHwnd = $state<number | null | undefined>(undefined);
   let selectedRegion = $state<Region | null>(null);
   let selectingRegion = $state(false);
@@ -383,9 +390,8 @@
 
   $effect(() => {
     if (!initialized) return;
-    // Never start on a hidden target when the record button has no selection.
-    const target = selectedTarget() ?? null;
-    untrack(() => void publishHotkeyTarget(target));
+    const selection = selectedTarget();
+    untrack(() => void publishHotkeyTarget(selection));
   });
 
   // When the page is destroyed, restore the hotkey if a capture is in progress.
@@ -548,8 +554,8 @@
 
   async function startRecording(expected?: RecordingRevision) {
     recordingOperation++;
-    const target = selectedTarget();
-    if (target === undefined) {
+    const selection = selectedTarget();
+    if (selection === undefined) {
       errorMessage = { selectTarget: captureMode };
       return;
     }
@@ -566,7 +572,7 @@
     savedByTimeLimit = false;
 
     try {
-      const status = await invoke<RecordingStatus>("start_recording", { target, expected });
+      const status = await invoke<RecordingStatus>("start_recording", { ...selection, expected });
       if (applyRecordingStatus(status)) returnFocus = null;
     } catch (error) {
       errorMessage = formatError(error);
@@ -644,13 +650,14 @@
   async function loadMonitors() {
     const previous = monitors;
     monitors = await invoke<MonitorInfo[]>("list_monitors");
-    // Windows can give another monitor the same number, so the name must match too.
+    // Windows can give another monitor the same display number or friendly name.
     const kept = monitors.filter((monitor) =>
-      previous.some(({ index, name }) => index === monitor.index && name === monitor.name));
-    if (selectedMonitorIndex === undefined) {
-      selectedMonitorIndex = (monitors.find((monitor) => monitor.primary) ?? monitors[0])?.index;
-    } else if (!kept.some((monitor) => monitor.index === selectedMonitorIndex)) {
-      selectedMonitorIndex = null;
+      previous.some(({ index, name, devicePath }) => index === monitor.index &&
+        name === monitor.name && (devicePath ?? "") === (monitor.devicePath ?? "")));
+    if (selectedMonitor === undefined) {
+      selectedMonitor = monitors.find((monitor) => monitor.primary) ?? monitors[0];
+    } else if (selectedMonitor && !kept.some((monitor) => monitor.index === selectedMonitorIndex)) {
+      selectedMonitor = null;
     }
     const region = selectedRegion;
     if (region && !kept.some((monitor) =>
@@ -663,6 +670,14 @@
     // Linux returns an empty list when only X11 windows can be recorded.
     windowOnly = linux && monitors.length === 0;
     if (windowOnly) captureMode = "window";
+  }
+
+  function selectMonitor(index: number | null | undefined) {
+    selectedMonitor = index == null ? index : monitors.find((monitor) => monitor.index === index) ?? null;
+  }
+
+  function monitorExpectation({ name, devicePath }: MonitorInfo): Pick<TargetSelection, "expectedMonitor"> {
+    return linux ? {} : { expectedMonitor: { name, devicePath: devicePath ?? "" } };
   }
 
   async function loadWindows() {
@@ -696,13 +711,15 @@
 
   // Wait until the selection overlay closes. On cancel (null), keep the previous region.
   async function selectRegion() {
-    if (selectedMonitorIndex == null) return;
+    const monitor = selectedMonitor;
+    if (!monitor) return;
     const returnFocus = focusedOrNull(regionButton);
     selectingRegion = true;
     errorMessage = "";
     try {
       const region = await invoke<Region | null>("select_region", {
-        monitorIndex: selectedMonitorIndex,
+        monitorIndex: monitor.index,
+        ...monitorExpectation(monitor),
       });
       if (region) selectedRegion = region;
     } catch (error) {
@@ -713,29 +730,30 @@
     await restoreFocus(() => regionButton, returnFocus);
   }
 
-  function selectedTarget(): CaptureTarget | undefined {
-    if (captureMode === "monitor") {
-      return selectedMonitorIndex == null
+  function selectedTarget(): TargetSelection | undefined {
+    if (captureMode === "window") {
+      return selectedWindowHwnd == null
         ? undefined
-        : { kind: "monitor", monitor_index: selectedMonitorIndex };
+        : { target: { kind: "window", hwnd: selectedWindowHwnd } };
     }
-    if (captureMode === "region") {
-      return currentRegion ? { kind: "region", ...currentRegion } : undefined;
-    }
-    return selectedWindowHwnd == null
-      ? undefined
-      : { kind: "window", hwnd: selectedWindowHwnd };
+    const monitor = selectedMonitor;
+    if (!monitor) return;
+    const target: CaptureTarget | undefined = captureMode === "monitor"
+      ? { kind: "monitor", monitor_index: monitor.index }
+      : currentRegion ? { kind: "region", ...currentRegion } : undefined;
+    return target && { target, ...monitorExpectation(monitor) };
   }
 
   function targetIsSelected() {
     return selectedTarget() !== undefined;
   }
 
-  async function publishHotkeyTarget(target: CaptureTarget | null) {
+  async function publishHotkeyTarget(selection: TargetSelection | undefined) {
     pendingHotkeyTargets++;
     if (pendingHotkeyTargets > 1) hotkeyTargetsOverlapped = true;
     try {
-      await invoke("set_hotkey_target", { target });
+      await invoke("set_hotkey_target", selection ??
+        (linux ? { target: null } : { target: null, expectedMonitor: null }));
       if (!disposed && !hotkeyTargetsOverlapped) hotkeyTargetError = null;
     } catch (error) {
       // If these writes overlapped, report a failure only if the resend fails.
@@ -746,7 +764,7 @@
       // after the whole group settles, without delaying new selections.
       if (pendingHotkeyTargets === 0 && hotkeyTargetsOverlapped) {
         hotkeyTargetsOverlapped = false;
-        if (!disposed) void publishHotkeyTarget(selectedTarget() ?? null);
+        if (!disposed) void publishHotkeyTarget(selectedTarget());
       }
     }
   }
@@ -1401,7 +1419,7 @@
               <div class="inline">
                 <select
                   id="monitor"
-                  bind:value={selectedMonitorIndex}
+                  bind:value={() => selectedMonitorIndex, selectMonitor}
                   disabled={monitors.length === 0}
                 >
                   {@render selectButton(monitorSelectLabel)}

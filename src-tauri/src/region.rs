@@ -15,9 +15,9 @@ use tokio::sync::oneshot;
 use crate::i18n::{self, Locale};
 #[cfg(target_os = "linux")]
 use crate::ipc_protocol::CaptureTarget;
-use crate::recording::CaptureRegion;
 #[cfg(target_os = "windows")]
-use crate::recording::find_monitor;
+use crate::recording::find_selected_monitor;
+use crate::recording::{CaptureRegion, ExpectedMonitor};
 use crate::settings::SettingsState;
 
 // Prefix of the overlay labels. capabilities/region.json also matches on this name.
@@ -104,10 +104,11 @@ impl RegionState {
 pub async fn select_region(
     app: AppHandle,
     monitor_index: usize,
+    expected_monitor: Option<ExpectedMonitor>,
 ) -> Result<Option<SelectedRegion>, String> {
     let state = app.state::<RegionState>();
     let (label, receiver) = state.begin()?;
-    let result = match monitor_rect(&app, monitor_index) {
+    let result = match monitor_rect(&app, monitor_index, expected_monitor.as_ref()) {
         Ok((position, size)) => {
             minimize_main_window(&app);
             let result = open_and_wait(&app, &label, position, size, receiver).await;
@@ -148,9 +149,10 @@ pub fn finish_region_select(
 fn monitor_rect(
     app: &AppHandle,
     monitor_index: usize,
+    expected_monitor: Option<&ExpectedMonitor>,
 ) -> Result<(PhysicalPosition<i32>, PhysicalSize<u32>), String> {
     let not_found = |detail: String| format!("Could not get the position of the selected monitor: {detail}");
-    let device_name = find_monitor(monitor_index)?
+    let device_name = find_selected_monitor(monitor_index, expected_monitor)?
         .device_name()
         .map_err(|error| not_found(error.to_string()))?;
     app.available_monitors()
@@ -165,6 +167,7 @@ fn monitor_rect(
 fn monitor_rect(
     _app: &AppHandle,
     monitor_index: usize,
+    _expected_monitor: Option<&ExpectedMonitor>,
 ) -> Result<(PhysicalPosition<i32>, PhysicalSize<u32>), String> {
     let source = crate::x11::resolve(Some(&CaptureTarget::Monitor { monitor_index }))?;
     Ok((

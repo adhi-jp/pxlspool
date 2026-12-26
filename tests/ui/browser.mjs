@@ -1187,7 +1187,9 @@ await test("region mode records only the selected region", async () => {
   const first = deferred();
   mock.handlers.set("select_region", () => first.promise);
   await click(regionButton());
-  assert(same(argsOf("select_region")[0], { monitorIndex: 1 }), "Selection did not name the chosen display");
+  assert(argsOf("select_region")[0].monitorIndex === 1 &&
+    same(argsOf("select_region")[0].expectedMonitor, { name: "Monitor", devicePath: "" }),
+    "Selection did not include the chosen display with an empty device path");
   first.resolve(firstRegion);
   await settle();
   const target = { kind: "region", ...firstRegion };
@@ -1299,9 +1301,9 @@ await test("switching display hides the selected region", async () => {
 function holdHotkeyTargetWrites() {
   const writes = [];
   let applied = hotkeyTarget();
-  mock.handlers.set("set_hotkey_target", ({ target }) => {
+  mock.handlers.set("set_hotkey_target", ({ target, expectedMonitor }) => {
     const write = deferred();
-    writes.push({ target, ...write });
+    writes.push({ target, expectedMonitor, ...write });
     return write.promise.then(() => { applied = target; });
   });
   return { writes, applied: () => applied };
@@ -1314,10 +1316,13 @@ for (const [latestMode, latestTarget] of [
   await test(`out-of-order hotkey writes restore the latest ${latestMode} selection`, async () => {
     const { writes, applied } = holdHotkeyTargetWrites();
     const windowTarget = { kind: "window", hwnd: 42 };
+    const expectedMonitor = latestMode === "monitor" ? { name: "Monitor", devicePath: "" } : null;
     await click(modeRadio("window"));
     await click(modeRadio(latestMode));
     assert(writes.length === 2 && same(writes[0].target, windowTarget) && same(writes[1].target, latestTarget),
       "The new selection waited for the old write");
+    assert(writes[0].expectedMonitor === undefined && same(writes[1].expectedMonitor, expectedMonitor),
+      "An expectation was sent with the wrong target");
 
     writes[1].resolve();
     await settle();
@@ -1326,6 +1331,7 @@ for (const [latestMode, latestTarget] of [
     await settle();
     assert(same(applied(), windowTarget), "The fixture did not apply the older target last");
     assert(writes.length === 3 && same(writes[2].target, latestTarget), "The overlap did not resend the current target once");
+    assert(same(writes[2].expectedMonitor, expectedMonitor), "The resend paired the target with an earlier expectation");
 
     if (latestMode === "monitor") {
       await click(modeRadio("region"));
@@ -1448,6 +1454,55 @@ const chooseMonitor = async (index) => {
   await settle();
 };
 const monitorSizes = (...sizes) => () => sizes.map(([index, width, height]) => ({ index, name: `Monitor ${index}`, width, height }));
+
+await test("a Windows monitor with the same number and name needs reselection when its device path changes", async () => {
+  const original = { name: "Monitor", devicePath: "test-display-a" };
+  const replacement = { name: "Monitor", devicePath: "test-display-b" };
+  const expectedHotkey = () => argsOf("set_hotkey_target").at(-1).expectedMonitor;
+  assert(same(expectedHotkey(), original), "The default monitor was published without its identity");
+  await click(modeRadio("region"));
+  mock.handlers.set("select_region", () => firstRegion);
+  await click(regionButton());
+  assert(same(argsOf("select_region").at(-1).expectedMonitor, original), "The region selector used the wrong monitor identity");
+  assert(same(expectedHotkey(), original), "The region hotkey used the wrong monitor identity");
+  await click(find(".record-button"));
+  assert(same(argsOf("start_recording").at(-1).expectedMonitor, original), "The region start lost its monitor identity");
+  await click(find(".record-button"));
+
+  mock.handlers.set("list_monitors", () => [{ index: 1, width: 1920, height: 1080, ...replacement }]);
+  await click(refreshMonitors());
+  assert(hotkeyTarget() === null && expectedHotkey() === null && regionButton().disabled,
+    "The replacement monitor kept the old selection");
+  await chooseMonitor(1);
+  assert(regionSummary() === "No region selected", "The old region survived monitor replacement");
+  await click(modeRadio("monitor"));
+  assert(same(expectedHotkey(), replacement), "Reselection published the previous monitor identity");
+  await click(find(".record-button"));
+  assert(same(argsOf("start_recording").at(-1).expectedMonitor, replacement), "Start ignored the replacement monitor identity");
+  assert(!document.body.textContent.includes("test-display-"), "The device path appeared in the UI");
+}, {
+  setup: () => mock.handlers.set("list_monitors", () => [
+    { index: 1, name: "Monitor", width: 1920, height: 1080, devicePath: "test-display-a" },
+  ]),
+});
+
+await test("a previously unknown Windows monitor path needs confirmation when it becomes available", async () => {
+  mock.handlers.set("list_monitors", () => [
+    { index: 1, name: "Monitor", width: 1920, height: 1080, devicePath: "test-display-b" },
+  ]);
+  await click(refreshMonitors());
+  assert(hotkeyTarget() === null && find(".record-button").disabled, "An unknown path matched a known monitor");
+}, {
+  setup: () => mock.handlers.set("list_monitors", () => [
+    { index: 1, name: "Monitor", width: 1920, height: 1080, devicePath: "" },
+  ]),
+});
+
+await test("Linux monitor selection sends no Windows expectation", async () => {
+  await click(find(".record-button"));
+  assert(!("expectedMonitor" in argsOf("set_hotkey_target")[0]) && !("expectedMonitor" in argsOf("start_recording")[0]),
+    "Linux sent a Windows monitor expectation");
+}, { setup: () => { mock.platform = "Linux x86_64"; } });
 
 await test("refreshing monitors keeps a connected selection and returns focus", async () => {
   await chooseMonitor(1);

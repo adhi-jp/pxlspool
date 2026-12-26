@@ -81,7 +81,7 @@ pub(super) fn launch(
     before_capture: impl FnOnce() + Send + 'static,
 ) -> Result<ActiveSession, String> {
     let source = x11::resolve(match &target {
-        StartTarget::Selected(target) => Some(target),
+        StartTarget::Selected(target, _expected_monitor) => Some(target),
         StartTarget::PrimaryMonitor => None,
     })?;
     // Even an empty fourth plane cannot make room for three 32-bit words

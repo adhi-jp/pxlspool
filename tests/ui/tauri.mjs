@@ -67,7 +67,10 @@ export async function invoke(command, args) {
   switch (command) {
     case "system_locale": return "en";
     case "get_settings": return { ...mock.settings };
-    case "list_monitors": return [{ index: 1, name: "Monitor", width: 1920, height: 1080, primary: true }];
+    case "list_monitors": return [{
+      index: 1, name: "Monitor", width: 1920, height: 1080, primary: true,
+      ...(mock.platform.startsWith("Win") ? { devicePath: "" } : {}),
+    }];
     case "list_windows": return [{ hwnd: 42, title: "Window" }];
     case "recording_status": return { ...mock.status };
     case "start_recording": return startMockRecording(args.expected);
