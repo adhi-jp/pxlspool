@@ -80,7 +80,9 @@ and frontend builds are much slower.
   Create the marker by hand only after checking that the directory is a
   dedicated, disposable copy.
 - `CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target` keeps Rust build output
-  out of the mirror and preserves the build cache across syncs.
+  out of the mirror and preserves the build cache across syncs. A `set` inside
+  `cmd.exe /c` applies only to that command and its child processes. Set the
+  variable again in the shell you use to [stage a release](releasing.md#update-archive).
 - In bash, quote Windows command strings with **single quotes**. Double
   quotes collapse `\\` to `\` and break UNC paths.
 
@@ -187,9 +189,15 @@ Debug builds and builds with an empty `plugins.updater.pubkey` never look for
 updates. To try one, build two release versions with a configuration overlay that
 sets a throwaway key and a local server. Do not commit the overlay or the key.
 
-This example uses Linux and needs `jq`. Set `RUSTFLAGS` as for the
-[Linux package](releasing.md#linux-x64), then run it from the checkout root. The
-installed copy calls itself 0.0.1, so the version of the checkout is newer.
+This example uses Linux and needs `jq`. Run the two `export` commands from
+[Linux x64](releasing.md#linux-x64) in Bash at the checkout root, then run
+the example in that shell. The old overlay sets the version used by the
+updater to 0.0.1, so the version of the checkout is newer.
+
+`pxlspool --version` reports Cargo's package version, which the overlay leaves
+unchanged. The updater checks that this command exits successfully before it
+exchanges files. The command exits before reading settings, serving CLI
+requests or opening a window. Launch the app normally to check GUI startup.
 
 ```sh
 work=$(mktemp -d)
@@ -217,15 +225,27 @@ jq -n --arg version "${version%-linux-x64.tar.gz}" --arg url "http://127.0.0.1:8
 python3 -m http.server 8765 --bind 127.0.0.1
 ```
 
-Close every other pxlspool. In a second terminal, extract the archive in the
-folder `old` beside `new` and start the app from there. Set `XDG_CONFIG_HOME` to an empty folder
-to keep your own settings out of the test. The window shows that the new
-version is ready, and the next start opens it.
+Close every other pxlspool. In a second terminal, extract the archive from
+`old` in an empty folder. Set `XDG_CONFIG_HOME` to a fresh directory and
+start the extracted app. Wait for the window to show that the new version
+is ready and choose "Restart now". Compare `sha256sum` of the installed
+`pxlspool` with that of the executable extracted separately from the new
+archive. The hashes should match.
 
-On Windows, pass the same overlay to the [release build](releasing.md#windows-x64)
-and use the key `windows-x86_64` in `latest.json`. Make the
-[update archive](releasing.md#update-archive) and try the installation in Windows
-Sandbox, because the setup EXE ends a running pxlspool.
+On Windows, pass the overlays to the [release build](releasing.md#windows-x64)
+and build each version into its own target directory. Stage the newer build's
+[update archive](releasing.md#update-archive) on a clean disposable machine.
+Copy `pxlspool-<version>-windows-x64-update.tar.gz` out of `release-prep`
+before discarding the machine. Sign that archive with the test key.
+In `latest.json`, set `version` to the version from `package.json`. Use the
+Windows archive's URL and signature under `platforms.windows-x86_64`.
+
+Use a separate Windows Sandbox session with Python 3 and the WebView2
+Runtime. Copy only the archive and `latest.json` into an empty directory
+and run `python -m http.server 8765 --bind 127.0.0.1` there. Install the
+old setup EXE in that session and open the app. After "Restart now",
+use `Get-FileHash` to compare the installed `pxlspool.exe` with the one
+extracted separately from the new update archive.
 
 ## Vendored dependency: windows-capture
 

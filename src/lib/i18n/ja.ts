@@ -80,7 +80,9 @@ export const ja: Messages = {
   invalidHotkey: "このキーはホットキーに使用できません",
   hotkeyModifierRule: "Ctrl、Alt、Shift、Win のいずれかが必要です（F13～F24 は単独で使用できます）",
   autoUpdate: "自動的に更新する",
-  autoUpdateHint: "新しいバージョンを GitHub で確認し、次回の起動から使えるように準備します。",
+  autoUpdateHint: (linux) => linux
+    ? "GitHub で更新を確認し、次回の起動に向けて準備します。インストール先を更新できない場合はダウンロード先を表示します。"
+    : "GitHub で更新を確認し、次回の起動に向けて準備します。MSI 版とポータブル版ではダウンロード先を表示します。",
   updateStatus: {
     ready: (version) => `pxlspool ${version} の準備ができました。次回の起動から使われます。`,
     available: (version) => `pxlspool ${version} を利用できます。`,

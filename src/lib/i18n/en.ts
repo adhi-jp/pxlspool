@@ -88,7 +88,9 @@ export const en = {
   invalidHotkey: "This key cannot be used as a hotkey",
   hotkeyModifierRule: "A hotkey must include Ctrl, Alt, Shift, or Win (F13 to F24 can be used alone)",
   autoUpdate: "Update automatically",
-  autoUpdateHint: "Checks GitHub for new versions and gets them ready for the next start.",
+  autoUpdateHint: (linux: boolean): string => linux
+    ? "Checks GitHub and prepares updates for the next start. If the app can't update this folder, it shows a download link."
+    : "Checks GitHub and prepares updates for the next start. MSI and portable installations show a download link.",
   updateStatus: {
     ready: (version: string) => `pxlspool ${version} is ready. It opens at the next start.`,
     available: (version: string) => `pxlspool ${version} is available.`,

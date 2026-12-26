@@ -69,7 +69,8 @@ const USAGE_LAUNCH: &str =
 #[cfg(target_os = "linux")]
 const USAGE_LAUNCH: &str = "start and list launch pxlspool next to the CLI when it is not running.\n";
 
-const USAGE_START: &str = "A CLI-launched app runs without a window and exits after stop. After list or
+const USAGE_START: &str = "An app launched by start or list can install a prepared update.
+A CLI-launched app runs without a window and exits after stop. After list or
 an automatic stop, it stays available for 60 idle seconds.
 Open pxlspool normally to keep it running and enable the configured hotkey.
 

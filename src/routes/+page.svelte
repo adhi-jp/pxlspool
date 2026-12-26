@@ -1798,7 +1798,7 @@
                 />
                 {messages.autoUpdate}
               </label>
-              <p id="auto-update-hint">{messages.autoUpdateHint}</p>
+              <p id="auto-update-hint">{messages.autoUpdateHint(linux)}</p>
             </div>
           </div>
 

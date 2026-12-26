@@ -1,5 +1,5 @@
 # Run after a verified Tauri build, only on a disposable machine. Both installers are inspected first.
-# Then the NSIS installer runs, which ends a running pxlspool.
+# Start with no installation and no running app or CLI. The setup EXE can close a running app.
 $ErrorActionPreference = 'Stop'
 if (Test-Path -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\pxlspool') {
     throw 'pxlspool is installed here. The installer would take over that installation.'

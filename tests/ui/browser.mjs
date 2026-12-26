@@ -3249,22 +3249,29 @@ for (const outcome of ["resolve", "reject"]) {
   }, withUpdate("available"));
 }
 
-for (const [language, label, hint] of [
-  ["en", "Update automatically", "Checks GitHub for new versions and gets them ready for the next start."],
-  ["ja", "自動的に更新する", "新しいバージョンを GitHub で確認し、次回の起動から使えるように準備します。"],
+for (const [language, label, platform, terms] of [
+  ["en", "Update automatically", "Win32", ["next start", "MSI", "portable", "download link"]],
+  ["ja", "自動的に更新する", "Win32", ["次回の起動", "MSI", "ポータブル", "ダウンロード先"]],
+  ["en", "Update automatically", "Linux x86_64", ["next start", "folder", "download link"]],
+  ["ja", "自動的に更新する", "Linux x86_64", ["次回の起動", "インストール先", "ダウンロード先"]],
 ]) {
-  await test(`automatic updates are the last checkbox, on by default and saved on change in ${language}`, async () => {
+  await test(`automatic updates explain manual downloads and save changes in ${language} on ${platform}`, async () => {
     await click(gear(language));
     const checkbox = [...document.querySelectorAll('.checkbox-grid input[type="checkbox"]')].at(-1);
     assert(checkbox.labels[0].textContent.trim() === label && checkbox.checked, "Option missing, misplaced or off by default");
     const description = document.getElementById(checkbox.getAttribute("aria-describedby"));
-    assert(description?.getClientRects().length && description.textContent === hint, "Hint missing");
+    assert(description?.getClientRects().length &&
+      ["GitHub", ...terms].every((term) => description.textContent.includes(term)), "Update hint missing or incorrect");
+    await atAppSize(320, 200, async () => {
+      assert(description.scrollWidth <= description.clientWidth &&
+        description.scrollHeight <= description.clientHeight, "Update hint clipped");
+    });
     const off = await oneSettingsSave(() => click(checkbox));
     assert(off.auto_update === false && !checkbox.checked, "Switching off was not saved");
     assert(document.activeElement === checkbox, "The save lost keyboard focus");
     const on = await oneSettingsSave(() => click(checkbox));
     assert(on.auto_update === true && checkbox.checked, "Switching on was not saved");
-  }, { setup: () => { mock.settings.language = language; } });
+  }, { setup: () => { mock.settings.language = language; mock.platform = platform; } });
 }
 
 for (const ratio of [1, 1.5]) {

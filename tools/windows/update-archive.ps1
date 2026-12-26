@@ -1,6 +1,8 @@
-# Install the NSIS installer silently and pack the folder that it creates as the update archive.
-# Only an installation creates uninstall.exe. The installer ends a running pxlspool and registers the
-# new folder for the user, so run this only on a disposable machine.
+# Install the setup EXE silently and pack the folder it creates, including uninstall.exe.
+# Use tools/ffmpeg/stage.ps1 to pass the build's file hashes and output folder to this helper.
+# Run only on a disposable Windows machine with no installed or running pxlspool and no running CLI.
+# Setup can close the app and registers an installation for the current user.
+# Use an existing RUNNER_TEMP directory that has no update-archive subdirectory.
 param(
     [Parameter(Mandatory)][string]$Installer,
     # SHA-256 by path relative to the installation folder, for every file except uninstall.exe.

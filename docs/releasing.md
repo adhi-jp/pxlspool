@@ -22,8 +22,17 @@ repository rulesets. Only the publish job requests `contents: write`.
 
 1. Match the version in `package.json`, `src-tauri/tauri.conf.json`,
    `src-tauri/Cargo.toml` and the pxlspool entry in `src-tauri/Cargo.lock`.
+   Update the release link, archive name and directory name in the
+   [Linux install instructions](../README.md#linux-x64) to match.
 2. Push to `main`.
-3. When ready to publish, tag that commit and push just the new tag.
+3. Draft English release notes from the changes since the previous release.
+   Summarize what users gain, explain changes that affect existing workflows,
+   and use the README at the release commit to check the details.
+4. Find a successful run on `main` with the same commit SHA you plan to tag.
+   If the push skipped the workflow, run it manually while `main` points to
+   that commit. Download and extract its `release-prep` artifact (the five
+   downloads and `SHA256SUMS`). [Check those packages](#checking-the-packages).
+5. When ready to publish, tag that commit and push just the new tag.
    For example, use `git tag -a v0.4.0 <commit> -m "pxlspool 0.4.0"`
    followed by `git push origin refs/tags/v0.4.0`.
 
@@ -34,12 +43,12 @@ environment `release` on GitHub, the run stops and publishes nothing.
 The tag must be `vMAJOR.MINOR.PATCH` and point to a commit on `main`'s
 history. The workflow stops if a draft or release already exists for the tag.
 If a failed upload left an incomplete draft, review and discard that draft
-before retrying the failed job. Use a new version for corrections to an already
-published release, and also when a tag run failed because of the code, since the
-tag cannot be moved.
+before retrying the failed job. Use a new version to correct packages after
+publication or to fix code that failed a tag run, since the tag cannot be moved.
 
-The tag run rebuilds and verifies the packages, generates release notes and
-uploads seven files. Releases after `v0.1.1` use hyphens in the download names.
+The tag run rebuilds and verifies the packages, publishes the fixed download
+paragraph with GitHub's generated notes, and uploads seven files.
+Releases after `v0.1.1` use hyphens in the download names.
 
 - Windows installers — `pxlspool-<version>-windows-x64.exe` and `pxlspool-<version>-windows-x64.msi`
 - Linux archive — `pxlspool-<version>-linux-x64.tar.gz`, which extracts to `pxlspool-<version>-linux-x64/`.
@@ -51,14 +60,52 @@ uploads seven files. Releases after `v0.1.1` use hyphens in the download names.
 - Update information — `latest.json`, which names the version and holds the download
   addresses and signatures of the two archives for the app's update check
 
+After the tag run publishes the release, add the English notes to its body.
+Keep the original download paragraph under `## Downloads`, preserve any
+existing human-written notes, and leave the generated compare link on the last
+line. Use `gh release edit <tag> --notes-file <file>` to update the body.
+
+Before calling the release complete, open it and check the title
+(`pxlspool <tag>`), the tag, the seven uploaded files listed above, and the
+published notes and links.
+
+Download the seven published files from that tag. The tag run rebuilds the
+packages, so [check them again](#checking-the-packages).
+
+### Checking the packages
+
+Run `sha256sum --check --strict SHA256SUMS` in the download directory on
+Linux. All five files must pass.
+
+- Install the setup EXE and the MSI in separate clean Windows Sandbox
+  sessions. Open pxlspool and check that the main window responds.
+- In a disposable Ubuntu 24.04 X11 session, install the
+  [runtime dependencies](../README.md#linux-x64), extract the Linux archive
+  into an empty folder and run `./pxlspool` in the extracted directory.
+  Check that the main window responds.
+
+For each installation, quit the app completely. From its directory run
+`.\pxlspool-cli.exe list monitors` (PowerShell) or
+`./pxlspool-cli list monitors` (Linux). Check that it exits with code 0 and
+returns `"ok":true` and a monitor list. Run the same CLI with `quit`.
+
+After publication, also check the update from the previous release if it
+supports automatic updates. In fresh sessions, open the previous Windows
+setup EXE installation and the previous Linux archive installation. Wait for
+each to report the new version is ready. Quit, run the same `list monitors`
+check with the installed CLI, then open the app and check the window and
+installed version.
+
 ## Linux x64
 
 Use Ubuntu 24.04 with the Rust `rust-docs` component. After
 [installing dependencies](development.md#linux-and-wslg), build from the
-checkout root. Use an empty output directory.
+checkout root in Bash. Use an absolute Cargo target path and an empty output
+directory for the archive.
 
 ```sh
-export RUSTFLAGS="--remap-path-prefix=$HOME=. --remap-path-prefix=$PWD=."
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/src-tauri/target}"
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=."$'\x1f'"--remap-path-prefix=$PWD=."$'\x1f'"--remap-path-prefix=$CARGO_TARGET_DIR=./target"
 pnpm tauri build --ci --no-bundle --target x86_64-unknown-linux-gnu -- --locked
 bash tools/linux/package.sh /tmp/pxlspool-release
 ```
@@ -99,23 +146,40 @@ Before sharing the packages, check the following.
 ### Update archive
 
 Automatic updates on Windows use `pxlspool-<version>-windows-x64-update.tar.gz`.
-It holds the folder that the setup EXE creates, because `uninstall.exe` exists
-only after an installation. `tools/ffmpeg/stage.ps1` checks both installers,
-installs the setup EXE silently, compares every installed file with the build
-and packs the folder.
+It contains the installed files, including `uninstall.exe`.
+`tools/ffmpeg/stage.ps1` checks both installers and installs the setup EXE
+silently. It checks the installed files against the build, adds the installed
+uninstaller to the checksums, then packs the folder and checks the extracted
+archive.
 
 For the MSI, staging checks every file extracted from the cabinet against the
 expected checksums, including the number of copies with each checksum. Verify
 installation paths and custom actions separately using the MSI's internal tables
 or a test installation.
 
-**Run `stage.ps1` only on a disposable machine**, such as the release runner or
-Windows Sandbox. The silent installer ends every running pxlspool of the user and
-registers the new folder. The script stops if pxlspool is already installed.
-It needs 7-Zip in `%ProgramFiles%\7-Zip`, the build in `CARGO_TARGET_DIR` and an
-empty folder in `RUNNER_TEMP`. It writes the release files to `%RUNNER_TEMP%\release-prep`.
+**Run `stage.ps1` only on a disposable Windows machine**, such as the release
+runner or a clean build VM that permits PowerShell scripts. Start with no
+installed copy and no running pxlspool or CLI commands. The silent installer
+can close a running app and registers the new installation for that user.
 
-When the set of installed files changes, change the list in `stage.ps1` as well.
+Use a checkout or build mirror with the sidecar and notices from the same
+build. Staging needs 7-Zip in `%ProgramFiles%\7-Zip`, both installers in the
+target-specific release folder, and a fresh `RUNNER_TEMP` directory. For the
+build paths above, open PowerShell on that disposable machine and run the
+following.
+
+```powershell
+Set-Location "$env:LOCALAPPDATA\pxlspool-mirror"
+$env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\pxlspool-target"
+$env:RUNNER_TEMP = Join-Path $env:TEMP ("pxlspool-release-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $env:RUNNER_TEMP | Out-Null
+& .\tools\ffmpeg\stage.ps1
+```
+
+Use the actual mirror and target paths if your build is elsewhere. Copy the
+Windows release files from `$env:RUNNER_TEMP\release-prep` before discarding
+the machine. When the set of installed files changes, update the list in
+`stage.ps1` as well.
 
 ## Signing key for updates
 

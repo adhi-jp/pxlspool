@@ -25,8 +25,16 @@ Check the [Windows recording requirements](#windows-recording-requirements),
 then run the setup EXE or the MSI. Only an installation by the setup EXE
 [updates itself](#automatic-updates). The Windows programs are not code-signed.
 
+To update an existing setup EXE installation by hand, quit pxlspool and wait
+for all `pxlspool-cli.exe` commands to finish before running Setup over it.
+If Setup offers Retry, wait for any other update to finish and make sure
+the app and CLI have closed before choosing it. If you cancel, run Setup
+again before opening pxlspool.
+
 For a portable copy, keep `pxlspool.exe`, `pxlspool-cli.exe`, `ffmpeg.exe` and the
-complete `licenses/` folder of an installation together.
+complete `licenses/` folder of an installation together. The PC also needs the
+[Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)
+to open the app window.
 
 ### Linux x64
 
@@ -48,8 +56,8 @@ cd pxlspool-0.4.0-linux-x64
 ./pxlspool
 ```
 
-Keep both executables and the `licenses/` directory together. In a folder that
-you can write to, the app [updates itself](#automatic-updates).
+Keep both executables and the `licenses/` directory together. Use a writable
+folder you own for [automatic updates](#automatic-updates).
 Use `./pxlspool-cli` in the same directory for the [CLI](#typical-workflow).
 See the [Linux recording requirements](#linux-recording-requirements) for
 X11, XWayland and system audio. The app uses the system FFmpeg. No Linux
@@ -139,7 +147,9 @@ installer is provided.
    A collision adds `_2`, `_3`, and so on before the extension. On Windows,
    lossless recordings also skip names with temporary files from an earlier recording.
 
-pxlspool runs once per Windows user or per Linux user and installation.
+pxlspool normally runs once per user on Windows and once per user on each
+Linux system. Copies in different folders on the same system share the
+running instance.
 Launching it again in the same session asks the running app to come to the
 front, also from the tray. A second `--background` launch from the CLI exits without showing anything.
 
@@ -180,7 +190,9 @@ is `pxlspool` under the configured videos folder or `~/Videos`.
 If the app cannot read `settings.json`, it starts with the default settings and
 renames the file to `settings.json.broken` when it next saves the settings.
 Settings from v0.3.0 and earlier are moved from `jp.adhi.pxlspool` to
-`app.adhi.pxlspool` at the first start.
+`app.adhi.pxlspool` at the first start. If you return to v0.3.0 by hand, it may
+use its defaults again, including system audio on. Check the settings before
+recording.
 
 Recordings can also be started and stopped from the command line (for AI agents and scripts;
 see "CLI" below). Open the app during a CLI recording to stop it with
@@ -190,7 +202,8 @@ the record button or the configured hotkey.
 
 pxlspool prepares updates in the background. The window shows which version
 is ready. Choose "Restart now" to install it, or wait until the next time you
-start the app. Starting it from the CLI also installs a prepared update.
+start the app. This includes a background start, such as when the CLI
+launches the app for `start` or `list`.
 
 During a recording, "Restart now" is disabled. The app can save the download,
 but waits for recording to end before it unpacks it. If you start recording
@@ -198,9 +211,9 @@ while it unpacks, the app stops unpacking and tries again later. Only a startup
 can replace the installed files.
 
 - **Requests** go to GitHub at startup and every 6 hours, or 30 minutes after
-  a failed attempt. If a newer version is available, the app downloads it from
-  the GitHub Release. The requests carry no settings or recordings. As with
-  any download, GitHub sees your IP address.
+  a failed attempt. For an automatic update the app downloads the newer
+  version from the GitHub Release. The requests carry no settings or
+  recordings. As with any download, GitHub sees your IP address.
 - **Download checks** use the signing key built into the app. If the signature
   fails, the app keeps any version already prepared or offers a download link
   if none is ready. The app also checks that the new program can run
@@ -208,21 +221,43 @@ can replace the installed files.
 - **Turning it off** in "Settings" by clearing "Update automatically" stops
   further requests and discards unused downloads. If an update was interrupted
   while replacing files, the next start can still restore the previous version.
-- **Update by hand** if you installed the MSI, copied the Windows program
-  folder or cannot write to the installation folder. The window links to the
-  download page. The app also offers this link if space is low, the download
-  exceeds 256 MiB or installation fails three times.
-- **Recovery** starts automatically if the new program starts three times
-  without finishing setup. The next start restores the previous version.
-  If the program cannot start at all, install it again by hand.
+- **Manual updates** are needed for Windows MSI and portable installations,
+  and when the app cannot use its update folder. With update checks enabled,
+  the app offers a download link when a new version is available. It can
+  also offer the link if space is low, the download exceeds 256 MiB or
+  installation fails three times. Quit the app and let any CLI commands
+  finish before updating.
+  - For an MSI installation, run the new MSI. To update a portable copy,
+    put the [complete set of files](#windows) from an updated installation
+    into an empty folder.
+  - On Linux, extract the new archive as your user into an empty folder.
+  - If you changed folders, update your shortcuts and scripts to use the
+    new app and CLI.
+- **Recovery** is automatic if the new program starts three times without
+  finishing setup. The next start tries to restore the previous version.
+  A background start can finish setup without opening the window. After
+  that, a failure to open the window will not restore the previous version.
+- **If an update was interrupted**, open pxlspool again to let it recover.
+  If Windows Setup was interrupted, run Setup again first.
+- **If the app still won't open**, quit any running copy. If you used the
+  setup EXE or MSI, uninstall and reinstall pxlspool. For a portable Windows
+  copy or a Linux archive, follow the manual steps above in a new, empty
+  folder. If you return to an earlier release that supports automatic updates,
+  turn off "Update automatically" in Settings until a fixed version is available.
 - **v0.3.0 and earlier** cannot update themselves. Install a newer version by
   hand once.
 
 The app keeps updates in `.update` inside the installation folder. After
-successful setup and cleanup, only a lock file remains there. The Windows
-uninstaller removes the folder. On Linux, a complete copy of the extracted
-archive can also update itself. The folder keeps its name, even if it contains
-the older version number. The system FFmpeg is unchanged.
+a successful automatic update and cleanup, only a lock file remains.
+On Windows, quit the app and let any CLI commands finish before uninstalling
+so that the uninstaller can remove this folder.
+
+On Linux, a complete copy of the extracted archive can also update itself.
+Keep the installation folder and its `.update` contents under your account.
+If other users or groups have more write access to the update files than
+to the installation folder, the app can skip automatic installation.
+An automatic update leaves the folder name unchanged, even when the name
+contains an older version number. The system FFmpeg is unchanged.
 
 ## Input log
 
@@ -428,8 +463,9 @@ pxlspool-cli --help
       network share (`\\server\share\...`), an extended UNC path (`\\?\UNC\...`),
       a mapped network drive, or a link that resolves to
       a network location.
-      These destinations are rejected both as the save folder setting and with `--output`
-      before recording starts, and the CLI `start` returns `ok:false` immediately.
+      You can save an absolute network path in Settings. The app checks the
+      saved folder or `--output` before creating the output folder or file.
+      If the path is rejected, CLI `start` returns `ok:false`.
       Save on a local drive, or use lossless. When the CLI runs in a folder on the Linux side, a relative
       `--output` resolves to `\\wsl.localhost\...`, so with H.264 / HEVC it is
       rejected.
@@ -501,10 +537,10 @@ pxlspool-cli --help
   after restarting pxlspool on Linux.
 - `--help` or no arguments: prints the usage to stderr and exits with code 2.
 
-The app itself (`pxlspool`) only answers `--help` (`-h`) and `--version`.
-Use `pxlspool-cli` for all other commands. On Windows, `pxlspool.exe` is a
-windowed program, so you only see its help and version text when you redirect
-stdout, for example through a pipe.
+Use `pxlspool --help` (`-h`) or `pxlspool --version` for the app's help
+or version. Use `pxlspool-cli` to control the app. On Windows,
+`pxlspool.exe` is a windowed program, so you only see its help and version
+text when you redirect stdout, for example through a pipe.
 
 ### Output and exit codes
 
