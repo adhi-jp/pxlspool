@@ -51,8 +51,8 @@ to open the app window.
 ### Linux x64
 
 The Linux x64 build is tested on Ubuntu 24.04. Download
-`pxlspool-0.4.0-linux-x64.tar.gz` and `SHA256SUMS` from the
-[same release](https://github.com/adhi-jp/pxlspool/releases/tag/v0.4.0).
+`pxlspool-0.4.1-linux-x64.tar.gz` and `SHA256SUMS` from the
+[same release](https://github.com/adhi-jp/pxlspool/releases/tag/v0.4.1).
 In the download directory, install the runtime dependencies and check the archive.
 
 ```sh
@@ -63,8 +63,8 @@ sha256sum --check --ignore-missing SHA256SUMS
 Once the Linux archive reports `OK`, extract it and start the app.
 
 ```sh
-tar -xzf pxlspool-0.4.0-linux-x64.tar.gz
-cd pxlspool-0.4.0-linux-x64
+tar -xzf pxlspool-0.4.1-linux-x64.tar.gz
+cd pxlspool-0.4.1-linux-x64
 ./pxlspool
 ```
 

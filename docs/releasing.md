@@ -15,7 +15,7 @@ and test the app and [Windows FFmpeg sidecar](../tools/ffmpeg/README.md), verify
 both installers and the extracted Linux archive, and save a `release-prep`
 artifact without publishing.
 
-**Pushing a new stable tag such as `v0.4.0` publishes a GitHub Release
+**Pushing a new stable tag such as `v0.4.1` publishes a GitHub Release
 automatically after all checks pass.** If one fails, nothing is published.
 Restrict who can create `v*` tags and block tag updates and deletions in the
 repository rulesets. Only the publish job requests `contents: write`.
@@ -33,8 +33,8 @@ repository rulesets. Only the publish job requests `contents: write`.
    that commit. Download and extract its `release-prep` artifact (the five
    downloads and `SHA256SUMS`). [Check those packages](#checking-the-packages).
 5. When ready to publish, tag that commit and push just the new tag.
-   For example, use `git tag -a v0.4.0 <commit> -m "pxlspool 0.4.0"`
-   followed by `git push origin refs/tags/v0.4.0`.
+   For example, use `git tag -a v0.4.1 <commit> -m "pxlspool 0.4.1"`
+   followed by `git push origin refs/tags/v0.4.1`.
 
 A tag run needs the [signing key for updates](#signing-key-for-updates).
 Without its public half in `src-tauri/tauri.conf.json` or its secret half in the
