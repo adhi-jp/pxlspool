@@ -807,10 +807,11 @@ With an older FFmpeg the unfinished file is unplayable.
   If it outgrows the 4 GiB limit of standard WAV (about 6 hours and 13 minutes),
   pxlspool finalizes it as RF64. If you need to recover audio from a file
   this large, open it in an application that supports RF64.
-- **Audio at recording boundaries** can start later than the video while the
-  audio device opens. Start recording before the sound you need and leave
-  a margin after it ends. Audio the device has yet to deliver when you stop
-  is lost. Late delivery can also cause gaps or delay the sound.
+- **Audio timing** can shift around a silent interval if the device or
+  pxlspool falls behind. Audio can also start later than the video while
+  the device opens. Start recording before the sound you need and leave
+  a margin after it ends. Audio that pxlspool has yet to read when you stop
+  is lost.
 - **Resizing the recording target** can delay the first image. Lossless
   window recording starts with an image that matches the current window
   size. If you stop before the first usable image, there is no video to save.
@@ -835,9 +836,10 @@ With an older FFmpeg the unfinished file is unplayable.
   may not finish before Windows ends the process.
 - **Audio device**: system audio recording follows the default output device. If the default
   changes or the device is disconnected during recording, a short gap (usually under a second)
-  is silent until recording continues from the new default. If system audio is still unavailable
-  at stop, or was unavailable for 2 seconds or more in total, stopping reports it as an error and
-  the video is still saved. An app set to play on a device other than the default is not recorded.
+  is silent until recording continues from the new default. If the device is still unavailable
+  at stop, or the gaps from device changes or failures total 2 seconds or more, stopping reports
+  an error and the video is still saved. An app set to play on a device other than the default
+  is not recorded.
 
 ## Development
 
