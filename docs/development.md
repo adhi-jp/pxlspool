@@ -49,7 +49,7 @@ pnpm build
   cargo clippy --locked -- -D warnings &&
   cargo test --locked &&
   xvfb-run -a cargo test --locked --lib a_reused_xid_cannot_revive_a_closed_window_handle -- --ignored &&
-  xvfb-run -a cargo test --locked --lib input_log::linux -- --ignored &&
+  xvfb-run -a cargo test --locked --lib input_log::linux -- --ignored --test-threads=1 &&
   xvfb-run -a cargo test --locked --lib update::tests::http -- --ignored
 )
 pnpm tauri build --debug --no-bundle

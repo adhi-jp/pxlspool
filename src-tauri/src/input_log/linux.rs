@@ -264,6 +264,18 @@ mod tests {
     };
     use x11rb::protocol::xtest::ConnectionExt as _;
 
+    // A queued event can satisfy recv_timeout even with a zero timeout.
+    fn receive_before<T>(
+        rx: &mpsc::Receiver<T>,
+        deadline: Instant,
+    ) -> Result<T, mpsc::RecvTimeoutError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(mpsc::RecvTimeoutError::Timeout);
+        }
+        rx.recv_timeout(deadline - now)
+    }
+
     #[test]
     fn a_key_delivered_late_is_not_fresh_whatever_the_clock_origins() {
         let mut delay = None;
@@ -299,34 +311,40 @@ mod tests {
         let capture = Capture { clock: clock.clone(), tx, tick: Duration::from_secs(1) };
         let worker = std::thread::spawn(move || target.run(&capture, ready).unwrap());
         setup.recv_timeout(Duration::from_secs(2))?;
-        // Skip the focus lines of the window target.
-        let pointer = |timeout| loop {
-            if let Event::Pointer(event, pos) = rx.recv_timeout(timeout).unwrap().event {
-                return (event, pos);
+        // Skip focus notifications and, when waiting for buttons, periodic motion reports.
+        let pointer = |deadline, include_motion| -> Result<_, mpsc::RecvTimeoutError> {
+            loop {
+                match receive_before(&rx, deadline)?.event {
+                    Event::Pointer(event, pos) if include_motion || !matches!(event, Pointer::Move) => {
+                        return Ok((event, pos));
+                    }
+                    _ => {}
+                }
             }
         };
-        pointer(Duration::from_secs(2));
+        pointer(Instant::now() + Duration::from_secs(2), true)?;
         let grab = conn.grab_pointer(false, window, CoreMask::BUTTON_PRESS, GrabMode::ASYNC,
             GrabMode::ASYNC, 0u32, 0u32, 0u32)?.reply()?;
         assert_eq!(grab.status, GrabStatus::SUCCESS);
         conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, 55, 71, 0)?.check()?;
         let expected = Position { x: 35, y: 41 };
-        let sample = pointer(Duration::from_millis(500));
+        let sample = pointer(Instant::now() + Duration::from_millis(500), true)?;
         assert!(matches!(sample, (Pointer::Move, pos) if pos == expected));
         for button in [1, 4, 7] {
             for kind in [BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT] {
                 conn.xtest_fake_input(kind, button, 0, root, 0, 0, 0)?.check()?;
             }
         }
-        let receive = || {
-            let (event, pos) = pointer(Duration::from_secs(2));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let receive = || -> Result<_, mpsc::RecvTimeoutError> {
+            let (event, pos) = pointer(deadline, false)?;
             assert_eq!(pos, expected);
-            event
+            Ok(event)
         };
-        assert!(matches!(receive(), Pointer::ButtonDown { button: Button::Left }));
-        assert!(matches!(receive(), Pointer::ButtonUp { button: Button::Left }));
-        assert!(matches!(receive(), Pointer::Wheel { dx: 0.0, dy: -1.0 }));
-        assert!(matches!(receive(), Pointer::Wheel { dx: 1.0, dy: 0.0 }));
+        assert!(matches!(receive()?, Pointer::ButtonDown { button: Button::Left }));
+        assert!(matches!(receive()?, Pointer::ButtonUp { button: Button::Left }));
+        assert!(matches!(receive()?, Pointer::Wheel { dx: 0.0, dy: -1.0 }));
+        assert!(matches!(receive()?, Pointer::Wheel { dx: 1.0, dy: 0.0 }));
         clock.stop();
         worker.join().unwrap();
         Ok(())
@@ -358,7 +376,7 @@ mod tests {
         let worker = std::thread::spawn(move || target.run(&capture, ready).unwrap());
         setup.recv_timeout(Duration::from_secs(2))?;
         // Ticks keep sending motion, so wait against a deadline.
-        let receive = |deadline: Instant| rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        let receive = |deadline| receive_before(&rx, deadline);
         let next = || {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
@@ -402,8 +420,13 @@ mod tests {
         conn.ungrab_server()?.check()?;
         key(38, true)?;
         key(38, false)?;
-        let sample = rx.iter().find(|sample| matches!(sample.event, Event::Key(..))).unwrap();
-        assert!(matches!(sample.event, Event::Key(Key { code: Some("KeyA"), native: 0x61, .. }, Press::Down)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let first_key = loop {
+            if let Event::Key(key, press) = receive(deadline)?.event {
+                break (key, press);
+            }
+        };
+        assert!(matches!(first_key, (Key { code: Some("KeyA"), native: 0x61, .. }, Press::Down)));
         assert_eq!(next(), "KeyA Up");
         key(39, true)?;
         std::thread::sleep(Duration::from_millis(900));
