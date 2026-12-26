@@ -2036,7 +2036,9 @@ where
                 return AudioSinkResult::Failed;
             }
             let send_result = match &mut handler.encoder {
-                EncoderSlot::Active(encoder) => encoder.send_audio_buffer(buffer, 0),
+                EncoderSlot::Active(encoder) => {
+                    crate::audio::send_mp4_audio(buffer, |chunk| encoder.send_audio_buffer(chunk, 0))
+                }
                 EncoderSlot::Pending => return AudioSinkResult::Pending,
                 EncoderSlot::Done => return AudioSinkResult::Done,
             };

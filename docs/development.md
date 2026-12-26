@@ -131,6 +131,18 @@ at a time because they inject failures into the capture and encoder APIs.
 cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe test --locked --lib -- --ignored --test-threads=1 --nocapture'
 ```
 
+When changing Windows MP4 or audio handling, record the same moving frame
+counter at 60 fps with H.264 and HEVC. Use a test window and an isolated
+audio device. Compare these runs on the same machine.
+
+- Turn off **Record system audio**.
+- Turn it on with nothing playing.
+- Leave it on and start and stop a test tone during the recording.
+
+Decode the video and compare how often the counter advances. Watch for
+longer freezes during silence, including after the tone stops. Frame counts
+and timestamps alone can look normal when the images repeat.
+
 If cargo changes `src-tauri/Cargo.lock` in the mirror, copy it back to the
 WSL repo, or the next sync overwrites it:
 

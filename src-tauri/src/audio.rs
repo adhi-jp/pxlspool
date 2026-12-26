@@ -116,6 +116,24 @@ pub enum AudioSinkResult {
     Failed,
 }
 
+// Large PCM packets, including 100 ms of silence, caused MP4 video frames to
+// disappear in tests. Sending those bursts in 5 ms pieces reduced the losses.
+// Keep ordinary 10 ms packets intact and let the encoder count the same samples.
+pub(crate) fn send_mp4_audio<E>(
+    buffer: &[u8],
+    mut send: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    const TEN_MS: usize = SAMPLE_RATE_HZ / 100 * BLOCK_ALIGN;
+    const FIVE_MS: usize = SAMPLE_RATE_HZ / 200 * BLOCK_ALIGN;
+    if buffer.is_empty() {
+        Ok(())
+    } else if buffer.len() <= TEN_MS {
+        send(buffer)
+    } else {
+        buffer.chunks(FIVE_MS).try_for_each(send)
+    }
+}
+
 pub struct AudioCapture {
     thread: JoinHandle<()>,
     stop: EndBoundary,
@@ -834,6 +852,41 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::io::Cursor;
     use std::rc::Rc;
+
+    #[test]
+    fn mp4_splits_only_long_packets_and_preserves_whole_pcm_frames_in_order() {
+        for (frames, expected_bytes) in [
+            (0, vec![]),
+            (1, vec![4]),
+            (480, vec![1_920]),
+            (481, vec![960, 960, 4]),
+            (4_800, vec![960; 20]),
+        ] {
+            let pcm: Vec<u8> = (0..frames).flat_map(u32::to_le_bytes).collect();
+            let mut lengths = Vec::new();
+            let mut rejoined = Vec::new();
+            send_mp4_audio(&pcm, |chunk| {
+                assert!(chunk.len().is_multiple_of(BLOCK_ALIGN));
+                lengths.push(chunk.len());
+                rejoined.extend_from_slice(chunk);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+            assert_eq!(lengths, expected_bytes);
+            assert_eq!(rejoined, pcm);
+        }
+    }
+
+    #[test]
+    fn mp4_stops_sending_a_burst_at_the_first_error() {
+        let mut calls = 0;
+        let result = send_mp4_audio(&[0; PUSH_CHUNK_BYTES], |_| {
+            calls += 1;
+            if calls == 2 { Err("encoder stopped") } else { Ok(()) }
+        });
+        assert_eq!(result, Err("encoder stopped"));
+        assert_eq!(calls, 2);
+    }
 
     #[test]
     fn the_wav_sink_keeps_accepting_pcm_past_four_gib() {
