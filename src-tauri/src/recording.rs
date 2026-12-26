@@ -1128,11 +1128,30 @@ impl ActiveSession {
         self.early_first_frame_at = first_frame.get().copied().filter(|&at| at < self.started_at);
     }
 
+    // An early capture can finish readback while we check the encoder or estimate
+    // the file size. Sample the first frame once more just before arming the CLI timer.
+    #[cfg(windows)]
+    fn finish_cli_setup(&mut self) {
+        if let Some(first) = self.capture.end_boundary().finish_setup(Instant::now()) {
+            self.account_for_first_frame(&first);
+        }
+    }
+
     fn arm_time_limit(&mut self, serial: u64, timer: mpsc::Sender<(u64, Instant)>) -> Result<(), &'static str> {
         timer.send((serial, self.recording_started_at()))
             .map_err(|_| "Could not arm the recording time limit")?;
         self.time_limit = Some(timer);
         Ok(())
+    }
+
+    // A CLI limit reached during setup also wins when a status poll, hotkey
+    // or exit finalizes the recording before the timer runs.
+    fn stop_options(&self, cause: StopCause, restore: WindowRestore) -> (StopCause, WindowRestore) {
+        #[cfg(windows)]
+        if self.time_limit.is_some() && self.capture.end_boundary().setup_timed_out() {
+            return (StopCause::TimeLimit, WindowRestore::Skipped);
+        }
+        (cause, restore)
     }
 }
 
@@ -1984,6 +2003,9 @@ where
     };
     let first_frame = clock.as_ref().map(|c| c.origin.clone()).unwrap_or_default();
     let end_boundary = clock.as_ref().map(|c| c.end.clone()).unwrap_or_default();
+    if let StartOrigin::Cli { max_duration_secs, .. } = origin {
+        end_boundary.limit_setup(&first_frame, Duration::from_secs(max_duration_secs));
+    }
     let mut dimensions: Box<dyn Fn() -> Option<(u32, u32)> + Send> = Box::new(|| None);
     match recording_settings.codec {
         Codec::H264 | Codec::Hevc => {
@@ -2063,8 +2085,7 @@ where
             end_boundary.end(Instant::now(), Some(disk::ALMOST_FULL));
         },
     );
-    // Capture can already be active while audio initializes. Read the signal once;
-    // a first frame after installation does not reset the clock.
+    // Include video captured during audio setup in the encoder wait budget.
     session.account_for_first_frame(&first_frame);
     Ok(())
 }
@@ -2303,6 +2324,7 @@ fn stop_recording_internal(
         // Keep the result of the same stop so that a later stop does not lose the original error.
         return lifecycle.completed_result();
     };
+    let (cause, window_restore) = session.stop_options(cause, window_restore);
     let minimized_on_start = session.minimized_on_start.clone();
     // Only a recording started in the GUI or by the hotkey restores the window on an unexpected end.
     let ended_by_itself = !lifecycle.from_cli && (session.capture.is_finished() || session.capture.ended_early());
@@ -2417,14 +2439,6 @@ pub(crate) fn start_for_cli(
         )?;
         let serial = lifecycle.session_serial;
         let session = lifecycle.session.as_mut().expect("successful start installed a session");
-        if let Err(error) = session.arm_time_limit(serial, timer) {
-            return Err(match stop_recording_internal(
-                &mut lifecycle, app, StopCause::Manual, WindowRestore::Skipped,
-            ) {
-                Ok(path) => format!("{error} / Video saved: {path}"),
-                Err(reason) => format!("{error} / {reason}"),
-            });
-        }
         #[cfg(windows)]
         let output = session.output_path.clone();
         #[cfg(target_os = "linux")]
@@ -2434,6 +2448,16 @@ pub(crate) fn start_for_cli(
         #[cfg(target_os = "linux")]
         let dimensions = || Some(session.capture.dimensions);
         let warning = size_warning(&settings, dimensions, max_duration_secs);
+        #[cfg(windows)]
+        session.finish_cli_setup();
+        if let Err(error) = session.arm_time_limit(serial, timer) {
+            return Err(match stop_recording_internal(
+                &mut lifecycle, app, StopCause::Manual, WindowRestore::Skipped,
+            ) {
+                Ok(path) => format!("{error} / Video saved: {path}"),
+                Err(reason) => format!("{error} / {reason}"),
+            });
+        }
         lifecycle.status.warning = warning.clone();
         (output, targets, warning)
     };
@@ -2773,8 +2797,9 @@ pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
     // the exit check (so the process does not end during finalize and corrupt the recording).
     let mut lifecycle = state.lifecycle();
     if let Some(session) = lifecycle.session.take() {
+        let (cause, _) = session.stop_options(StopCause::Manual, WindowRestore::Skipped);
         let result = stop_session(session);
-        lifecycle.retain_completion(&result, StopCause::Manual);
+        lifecycle.retain_completion(&result, cause);
         return result.map(|_| ());
     }
     // If another stop (button, hotkey, CLI, time limit, and so on) ended the recording after closing
@@ -4946,6 +4971,48 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_limit_reached_during_setup_wins_even_if_another_stop_beats_the_timer() {
+        let first = FirstFrameSignal::default();
+        let installed = Instant::now();
+        first.set(installed - Duration::from_secs(2)).unwrap();
+        let end = EndBoundary::default();
+        end.limit_setup(&first, Duration::from_secs(1));
+        let mut session = stand_in_session(idle_handler(end), Path::new("demo.mp4"), true);
+        session.account_for_first_frame(&first);
+        session.finish_cli_setup();
+
+        // If arming fails the start itself failed, even with an early video.
+        let (timer, receiver) = mpsc::channel();
+        drop(receiver);
+        assert!(session.arm_time_limit(1, timer).is_err());
+        assert_eq!(session.stop_options(StopCause::Manual, WindowRestore::Skipped).0, StopCause::Manual);
+
+        let (timer, _receiver) = mpsc::channel();
+        session.arm_time_limit(1, timer).unwrap();
+        finish_stand_in_capture(&session);
+        for (cause, restore) in [
+            time_limit_stop(&session.capture),
+            (StopCause::Manual, WindowRestore::Allowed),
+            (StopCause::Manual, WindowRestore::Skipped),
+            (StopCause::Hotkey, WindowRestore::Allowed),
+        ] {
+            let (actual, restore) = session.stop_options(cause, restore);
+            assert_eq!(actual, StopCause::TimeLimit);
+            assert!(!restore.should_restore(true, true));
+        }
+
+        let state = RecordingState::default();
+        state.lifecycle().session = Some(session);
+        state.begin_closing();
+        assert_eq!(finalize_on_exit(&state), Ok(()));
+        let lifecycle = state.lifecycle();
+        assert_eq!(lifecycle.status.saved_path.as_deref(), Some("demo.mp4"));
+        assert!(lifecycle.status.stopped_by_time_limit);
+        assert!(!lifecycle.status.saved_by_hotkey);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_closed_target_wins_over_the_time_limit_while_capture_is_exiting() {
         let mut handler = idle_handler(EndBoundary::default());
         handler.on_closed().unwrap();
@@ -5380,22 +5447,75 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_setup_timeout_during_encoder_wait_accepts_a_pending_image_but_not_an_error() {
+        let limit = Duration::from_secs(1);
+        for failed in [false, true] {
+            let end = EndBoundary::default();
+            let handler = idle_handler(end.clone());
+            let first = handler.first_frame.clone();
+            end.limit_setup(&first, limit);
+            let mut session = stand_in_session(handler, Path::new("demo.mp4"), !failed);
+            session.started_at = Instant::now() - Duration::from_secs(2);
+            session.account_for_first_frame(&first);
+            assert_eq!(session.recording_started_at(), session.started_at);
+
+            // The first image was captured before installation but published during the wait.
+            let early = session.started_at - Duration::from_millis(600);
+            let ActiveCapture::Lossy { control, .. } = &session.capture else { unreachable!() };
+            {
+                let callback = control.callback();
+                let mut handler = callback.lock();
+                first.set(early).unwrap();
+                handler.timeline = Some(timeline_from(early, 0));
+                assert_eq!(end.observe(Instant::now()), Some(&(early + limit)));
+                if failed {
+                    handler.record_pipeline_error("encoder rejected startup".into());
+                }
+            }
+            finish_stand_in_capture(&session);
+            let mut lifecycle = RecordingLifecycle { session: Some(session), ..Default::default() };
+            let result = lifecycle.confirm_encoder(Some(limit));
+            if failed {
+                assert_eq!(result, Err("Recording failed: encoder rejected startup".into()));
+                assert!(lifecycle.session.is_none());
+                assert!(!lifecycle.status.stopped_by_time_limit);
+                continue;
+            }
+            result.unwrap();
+            let mut session = lifecycle.session.take().unwrap();
+            session.finish_cli_setup();
+            let (timer, receiver) = mpsc::channel();
+            session.arm_time_limit(7, timer).unwrap();
+            assert_eq!(receiver.try_recv(), Ok((7, early)));
+            let (cause, _) = session.stop_options(StopCause::Manual, WindowRestore::Allowed);
+            assert_eq!(cause, StopCause::TimeLimit);
+            assert_eq!(stop_session(session), Ok("demo.mp4".into()));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn an_absent_or_late_first_frame_keeps_the_installation_clock() {
         for frame_already_published in [false, true] {
             let mut session = stand_in_session(idle_handler(EndBoundary::default()), Path::new("demo.mp4"), false);
             let installed = session.started_at;
             let later = installed + Duration::from_millis(100);
             let first_frame = FirstFrameSignal::default();
+            session.capture.end_boundary().limit_setup(&first_frame, Duration::from_secs(5));
             if frame_already_published {
                 first_frame.set(later).unwrap();
             }
             session.account_for_first_frame(&first_frame);
             assert_eq!(session.recording_started_at(), installed);
+            session.finish_cli_setup();
+            let (timer, receiver) = mpsc::channel();
+            session.arm_time_limit(7, timer).unwrap();
             if !frame_already_published {
-                // Publication after sampling cannot change the clock, even for an earlier frame.
+                // Publication after handoff cannot change the clock, even for an earlier frame.
                 first_frame.set(installed - Duration::from_millis(100)).unwrap();
-                assert_eq!(session.recording_started_at(), installed);
             }
+            assert_eq!(receiver.try_recv(), Ok((7, installed)));
+            assert_eq!(session.recording_started_at(), installed);
             assert!(stop_session(session).is_err());
         }
     }

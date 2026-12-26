@@ -52,6 +52,9 @@ struct Observed {
     last: Option<Instant>,
     // Last observation before the most recent short pause and first one after it.
     latest_pause: Option<(Instant, Instant)>,
+    // Before the CLI timer can be armed, all observers share the first frame's deadline.
+    setup_limit: Option<(FirstFrameSignal, Duration)>,
+    setup_timed_out: bool,
     // Why the recording ended before anyone asked it to.
     reason: Option<&'static str>,
 }
@@ -84,6 +87,18 @@ impl VideoEnd {
         self.lock().latest_pause
     }
 
+    pub(crate) fn limit_setup(&self, first_frame: &FirstFrameSignal, limit: Duration) {
+        self.lock().setup_limit = Some((first_frame.clone(), limit));
+    }
+
+    pub(crate) fn finish_setup(&self, now: Instant) -> Option<FirstFrameSignal> {
+        self.advance(now).setup_limit.take().map(|(first, _)| first)
+    }
+
+    pub(crate) fn setup_timed_out(&self) -> bool {
+        self.lock().setup_timed_out
+    }
+
     fn advance(&self, now: Instant) -> MutexGuard<'_, Observed> {
         let mut observed = self.lock();
         let last = observed.last.unwrap_or(now);
@@ -92,6 +107,13 @@ impl VideoEnd {
             if gap >= SUSPEND_GAP {
                 let _ = self.at.set(last);
                 observed.reason = Some(SUSPENDED);
+            } else if let Some(deadline) = observed.setup_limit.as_ref()
+                .and_then(|(first, limit)| first.get()?.checked_add(*limit))
+                .filter(|&deadline| deadline <= last.max(now))
+            {
+                // Publication can lag the first frame. Never retract time already used.
+                let _ = self.at.set(observed.last.map_or(deadline, |at| at.max(deadline)));
+                observed.setup_timed_out = true;
             } else if gap >= PAUSE_GAP {
                 observed.latest_pause = Some((last, now));
             }
@@ -2014,6 +2036,73 @@ mod tests {
         let waiting = record(Script { first_frame: 60_000, stop: 70_000, sleep_at: Some(600), ..Script::default() });
         assert_eq!(waiting.runs, []);
         assert_eq!(waiting.errors, [""; 0]);
+    }
+
+    #[test]
+    fn the_cli_setup_limit_starts_at_the_first_frame_without_retracting_observed_time() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let limit = Duration::from_secs(1);
+        for (prior, expected) in [(None, 1_000), (Some(500), 1_000), (Some(1_200), 1_200)] {
+            let end = VideoEnd::default();
+            let first = FirstFrameSignal::default();
+            end.limit_setup(&first, limit);
+            if let Some(prior) = prior {
+                assert_eq!(end.observe(at(prior)), None);
+            }
+            first.set(start).unwrap();
+            // Setup itself may be the first observer after the limit.
+            let signal = end.finish_setup(at(2_250)).unwrap();
+            assert!(Arc::ptr_eq(&signal, &first));
+            assert!(end.finish_setup(at(2_250)).is_none());
+            assert_eq!(end.get(), Some(&at(expected)));
+            assert_eq!(end.end(at(2_500), Some("later error")), at(expected));
+            assert_eq!(end.reason(), None);
+            assert!(end.setup_timed_out());
+        }
+    }
+
+    #[test]
+    fn the_setup_limit_respects_earlier_ends_sleep_and_handoff_to_the_timer() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let setup = |secs| {
+            let end = VideoEnd::default();
+            let first = FirstFrameSignal::default();
+            first.set(start).unwrap();
+            end.limit_setup(&first, Duration::from_secs(secs));
+            end
+        };
+        let end = setup(1);
+        assert_eq!(end.observe(at(999)), None);
+        assert_eq!(end.observe(at(1_000)), Some(&at(1_000)));
+        assert!(end.finish_setup(at(1_200)).is_some());
+        assert!(end.setup_timed_out());
+
+        let end = setup(1);
+        assert_eq!(end.end(at(1_200), Some("later error")), at(1_000));
+        assert!(end.setup_timed_out());
+        assert_eq!(end.reason(), None);
+
+        let end = setup(1);
+        end.end(at(900), None);
+        assert!(end.finish_setup(at(1_200)).is_some());
+        assert_eq!(end.get(), Some(&at(900)));
+        assert!(!end.setup_timed_out());
+
+        let end = setup(1);
+        end.observe(start);
+        assert!(end.finish_setup(at(30_000)).is_some());
+        assert_eq!(end.get(), Some(&start));
+        assert_eq!(end.reason(), Some(SUSPENDED));
+        assert!(!end.setup_timed_out());
+
+        for (limit, handoff) in [(1, 900), (u64::MAX, 1_200)] {
+            let end = setup(limit);
+            assert!(end.finish_setup(at(handoff)).is_some());
+            assert_eq!(end.observe(at(2_000)), None);
+            assert!(!end.setup_timed_out());
+        }
     }
 
     #[test]
