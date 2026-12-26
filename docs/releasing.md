@@ -78,7 +78,8 @@ Run `sha256sum --check --strict SHA256SUMS` in the download directory on
 Linux. All five files must pass.
 
 - Install the setup EXE and the MSI in separate clean Windows Sandbox
-  sessions. Open pxlspool and check that the main window responds.
+  sessions. The MSI can reuse the setup EXE installation folder under the
+  same account. Open pxlspool and check that the main window responds.
 - In a disposable Ubuntu 24.04 X11 session, install the
   [runtime dependencies](../README.md#linux-x64), extract the Linux archive
   into an empty folder and run `./pxlspool` in the extracted directory.

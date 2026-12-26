@@ -31,6 +31,18 @@ If Setup offers Retry, wait for any other update to finish and make sure
 the app and CLI have closed before choosing it. If you cancel, run Setup
 again before opening pxlspool.
 
+Use the same installer type for updates. To switch types, quit pxlspool,
+wait for all CLI commands to finish and uninstall the current version before
+running the other installer. To keep your settings, leave the option to
+delete app data unchecked when uninstalling the setup EXE installation.
+
+If you installed both types in the same folder under one Windows account,
+remove the MSI first, regardless of which you installed first. Use the
+original MSI file to uninstall it. If needed, download the same file again
+from its release. Removing the MSI can leave the Setup entry and
+`uninstall.exe` even though the app is gone. Run that `uninstall.exe`,
+then reinstall pxlspool using just one installer.
+
 For a portable copy, keep `pxlspool.exe`, `pxlspool-cli.exe`, `ffmpeg.exe` and the
 complete `licenses/` folder of an installation together. The PC also needs the
 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)
@@ -343,8 +355,10 @@ app. Both can be run from bash in WSL. The Windows CLI also works from PowerShel
 
 Both Windows installers put `pxlspool-cli.exe` next to `pxlspool.exe`, by default in
 `%LOCALAPPDATA%\pxlspool` (setup EXE) or `%ProgramFiles%\pxlspool` (MSI). It is not
-added to PATH, so call it by its full path. On Linux, `pxlspool-cli` is in the
-extracted folder.
+added to PATH, so call it by its full path in the actual installation folder.
+A silent MSI install under the same Windows account can reuse the previous
+setup EXE folder even after you uninstall that version and specify a
+different `INSTALLDIR`. On Linux, `pxlspool-cli` is in the extracted folder.
 
 ### Commands
 
