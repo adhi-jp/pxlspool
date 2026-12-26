@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Seek, Write};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -127,7 +127,7 @@ pub struct PcmWavFile {
 
 struct PcmWavState {
     file: Option<BufWriter<File>>,
-    data_bytes: u32,
+    data_bytes: u64,
     error: Option<String>,
 }
 
@@ -136,7 +136,7 @@ impl PcmWavFile {
         // The original handle keeps the WAV reserved through finalization and muxing.
         let mut file = claim.try_clone()
             .map_err(|error| format!("Could not create the temporary WAV file: {error}"))?;
-        file.write_all(&wav_header(0))
+        file.write_all(&disk_wav_header(0))
             .map_err(|error| format!("Could not write the WAV header: {error}"))?;
 
         let state = Arc::new(Mutex::new(PcmWavState {
@@ -161,21 +161,9 @@ impl PcmWavFile {
                     return AudioSinkResult::Failed;
                 }
 
-                let byte_count = match u32::try_from(buffer.len())
-                    .ok()
-                    .and_then(|length| data_bytes.checked_add(length))
-                    .filter(|byte_count| byte_count.checked_add(36).is_some())
-                {
-                    Some(byte_count) => byte_count,
-                    None => {
-                        let error = "The WAV data size exceeded the 4 GiB limit".to_string();
-                        state.error = Some(error.clone());
-                        return report_wav_sink_error(&error_sink, error);
-                    }
-                };
                 match file.write_all(buffer) {
                     Ok(()) => {
-                        *data_bytes = byte_count;
+                        *data_bytes += buffer.len() as u64;
                         None
                     }
                     Err(write_error) => {
@@ -187,7 +175,8 @@ impl PcmWavFile {
             };
 
             if let Some(error) = error {
-                report_wav_sink_error(&error_sink, error)
+                error_sink(error);
+                AudioSinkResult::Failed
             } else {
                 AudioSinkResult::Sent
             }
@@ -196,39 +185,43 @@ impl PcmWavFile {
         Ok((Self { state }, sink))
     }
 
-    pub fn finalize(self) -> Result<(), String> {
+    // Keep write and header errors separate. The sink may already have
+    // reported the write error, but cannot have seen the header error.
+    pub fn finalize(self) -> Result<(), Vec<String>> {
         let mut state = match self.state.lock() {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let Some(mut writer) = state.file.take() else {
-            return state.error.clone().map_or(Ok(()), Err);
+        let Some(writer) = state.file.take() else {
+            return state.error.take().map_or(Ok(()), |error| Err(vec![error]));
         };
-        // A full drive can reject the last batch. Detach the writer before
-        // seeking so Drop cannot retry a buffered write over the header.
-        if let Err(error) = writer.flush() {
-            state.error.get_or_insert_with(|| format!("Could not flush PCM audio to the WAV file: {error}"));
-        }
-        let written = state.data_bytes.saturating_sub(writer.buffer().len() as u32);
-        let data_bytes = written - written % BLOCK_ALIGN as u32;
-        let (mut file, _) = writer.into_parts();
-        let patch_result = (|| -> Result<(), std::io::Error> {
-            file.seek(SeekFrom::Start(4))?;
-            file.write_all(&data_bytes.saturating_add(36).to_le_bytes())?;
-            file.seek(SeekFrom::Start(40))?;
-            file.write_all(&data_bytes.to_le_bytes())?;
-            file.flush()
-        })();
-
-        let patch_error = patch_result
-            .err()
-            .map(|error| format!("Could not finalize the WAV header size: {error}"));
-        match (state.error.take(), patch_error) {
-            (None, None) => Ok(()),
-            (Some(error), None) | (None, Some(error)) => Err(error),
-            (Some(write_error), Some(patch_error)) => Err(format!("{write_error} / {patch_error}")),
-        }
+        finalize_wav(writer, state.data_bytes, state.error.take())
     }
+}
+
+fn finalize_wav(
+    mut writer: BufWriter<impl Write + Seek>,
+    accepted: u64,
+    mut write_error: Option<String>,
+) -> Result<(), Vec<String>> {
+    // A full drive can reject the last batch. Detach the writer before
+    // seeking so Drop cannot retry a buffered write over the header.
+    if let Err(error) = writer.flush() {
+        write_error.get_or_insert_with(|| format!("Could not flush PCM audio to the WAV file: {error}"));
+    }
+    let written = accepted.saturating_sub(writer.buffer().len() as u64);
+    let data_bytes = written - written % BLOCK_ALIGN as u64;
+    let (mut file, _) = writer.into_parts();
+    let patch_result = (|| -> Result<(), std::io::Error> {
+        file.rewind()?;
+        file.write_all(&disk_wav_header(data_bytes))?;
+        file.flush()
+    })();
+    let patch_error = patch_result
+        .err()
+        .map(|error| format!("Could not finalize the WAV header size: {error}"));
+    let errors: Vec<_> = write_error.into_iter().chain(patch_error).collect();
+    if errors.is_empty() { Ok(()) } else { Err(errors) }
 }
 
 pub(crate) fn wav_header(data_bytes: u32) -> [u8; 44] {
@@ -250,9 +243,45 @@ pub(crate) fn wav_header(data_bytes: u32) -> [u8; 44] {
     header
 }
 
-fn report_wav_sink_error(error_sink: &AudioErrorSink, error: String) -> AudioSinkResult {
-    error_sink(error);
-    AudioSinkResult::Failed
+// The live pipe keeps the 44-byte streaming header. On disk, reserving a
+// 28-byte ds64 chunk as JUNK lets us switch to RF64 without moving the PCM.
+pub(crate) const WAV_HEADER_BYTES: usize = 80;
+
+pub(crate) fn disk_wav_header(data_bytes: u64) -> [u8; WAV_HEADER_BYTES] {
+    let streaming = wav_header(u32::MAX);
+    let mut header = [0; WAV_HEADER_BYTES];
+    header[..12].copy_from_slice(&streaming[..12]);
+    header[48..].copy_from_slice(&streaming[12..]);
+    header[16..20].copy_from_slice(&28_u32.to_le_bytes());
+    let riff_size = data_bytes + (WAV_HEADER_BYTES as u64 - 8);
+    if let Ok(size) = u32::try_from(riff_size) {
+        header[4..8].copy_from_slice(&size.to_le_bytes());
+        header[12..16].copy_from_slice(b"JUNK");
+        header[76..80].copy_from_slice(&(data_bytes as u32).to_le_bytes());
+    } else {
+        // Both 32-bit sizes stay at the streaming sentinel.
+        header[..4].copy_from_slice(b"RF64");
+        header[12..16].copy_from_slice(b"ds64");
+        header[20..28].copy_from_slice(&riff_size.to_le_bytes());
+        header[28..36].copy_from_slice(&data_bytes.to_le_bytes());
+        header[36..44].copy_from_slice(&(data_bytes / BLOCK_ALIGN as u64).to_le_bytes());
+    }
+    header
+}
+
+// A partial rewrite can leave a plausible data length and inconsistent
+// sizes elsewhere. Only trust an exact header we could have finalized.
+pub(crate) fn wav_data_bytes(header: &[u8; WAV_HEADER_BYTES], file_size: u64) -> Option<u64> {
+    let available = file_size.checked_sub(WAV_HEADER_BYTES as u64)?;
+    let bytes = if &header[..4] == b"RF64" {
+        u64::from_le_bytes(header[28..36].try_into().ok()?)
+    } else {
+        u64::from(u32::from_le_bytes(header[76..80].try_into().ok()?))
+    };
+    if bytes == 0 || bytes > available || !bytes.is_multiple_of(BLOCK_ALIGN as u64) {
+        return None;
+    }
+    (*header == disk_wav_header(bytes)).then_some(bytes)
 }
 
 impl AudioCapture {
@@ -803,7 +832,112 @@ enum PushResult {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+    use std::io::Cursor;
     use std::rc::Rc;
+
+    #[test]
+    fn the_wav_sink_keeps_accepting_pcm_past_four_gib() {
+        let path = crate::recording::tests::temporary_directory("large-wav").with_extension("wav");
+        let file = File::create_new(&path).unwrap();
+        let (wav, sink) = PcmWavFile::create(&file, Arc::new(|error| panic!("{error}"))).unwrap();
+        // Advance only the counter, then submit two real packets across the boundary.
+        wav.state.lock().unwrap().data_bytes = 4_294_967_220;
+        assert!(sink(&[1; 80]) == AudioSinkResult::Sent);
+        assert!(sink(&[2; 4]) == AudioSinkResult::Sent);
+        wav.finalize().unwrap();
+        drop(file);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(bytes[..WAV_HEADER_BYTES], disk_wav_header(4_294_967_304));
+        assert_eq!(bytes[WAV_HEADER_BYTES..WAV_HEADER_BYTES + 80], [1; 80]);
+        assert_eq!(bytes[WAV_HEADER_BYTES + 80..], [2; 4]);
+    }
+
+    #[test]
+    fn disk_wav_uses_rf64_from_the_first_frame_that_cannot_fit_in_riff() {
+        let live = wav_header(u32::MAX);
+        assert_eq!(live.len(), 44);
+        assert_eq!(&live[..4], b"RIFF");
+        assert_eq!(live[4..8], u32::MAX.to_le_bytes());
+        assert_eq!(live[40..44], u32::MAX.to_le_bytes());
+        for bytes in [4_u64, 4_294_967_220, 4_294_967_224, 4_294_967_296, 12_000_000_000] {
+            let mut header = disk_wav_header(0);
+            let writer = BufWriter::new(Cursor::new(&mut header[..]));
+            // Only patch the header. The simulated PCM never needs storage.
+            finalize_wav(writer, bytes, None).unwrap();
+            assert_eq!(header.len(), 80);
+            assert_eq!(&header[8..12], b"WAVE");
+            assert_eq!(header[16..20], 28_u32.to_le_bytes());
+            assert_eq!(header[48..76], live[12..40]);
+            if bytes <= 4_294_967_220 {
+                assert_eq!(&header[..4], b"RIFF");
+                assert_eq!(header[4..8], ((bytes + 72) as u32).to_le_bytes());
+                assert_eq!(&header[12..16], b"JUNK");
+                assert_eq!(header[20..48], [0; 28]);
+                assert_eq!(header[76..80], (bytes as u32).to_le_bytes());
+            } else {
+                assert_eq!(&header[..4], b"RF64");
+                assert_eq!(header[4..8], u32::MAX.to_le_bytes());
+                assert_eq!(&header[12..16], b"ds64");
+                assert_eq!(header[20..28], (bytes + 72).to_le_bytes());
+                assert_eq!(header[28..36], bytes.to_le_bytes());
+                assert_eq!(header[36..44], (bytes / 4).to_le_bytes());
+                assert_eq!(header[44..48], [0; 4]);
+                assert_eq!(header[76..80], u32::MAX.to_le_bytes());
+            }
+            assert_eq!(wav_data_bytes(&header, bytes + 80), Some(bytes));
+            assert_eq!(wav_data_bytes(&header, bytes + 84), Some(bytes));
+            assert_eq!(wav_data_bytes(&header, bytes + 79), None);
+        }
+    }
+
+    #[test]
+    fn wav_recovery_requires_consistent_sizes_and_complete_sample_frames() {
+        for bytes in [0, 3, 4_294_967_227] {
+            assert_eq!(wav_data_bytes(&disk_wav_header(bytes), u64::MAX), None);
+        }
+        let mut sentinel = disk_wav_header(960);
+        sentinel[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        sentinel[76..80].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(wav_data_bytes(&sentinel, u64::MAX), None);
+        for bytes in [960, 4_294_967_224, 12_000_000_000] {
+            let header = disk_wav_header(bytes);
+            assert_eq!(wav_data_bytes(&header, 79), None);
+            for index in 0..header.len() {
+                let mut damaged = header;
+                damaged[index] ^= 1;
+                assert_eq!(wav_data_bytes(&damaged, u64::MAX), None, "{bytes} at {index}");
+                let mut interrupted = disk_wav_header(0);
+                interrupted[..index].copy_from_slice(&header[..index]);
+                if interrupted != header {
+                    assert_eq!(wav_data_bytes(&interrupted, bytes + 80), None, "{bytes} at {index}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_partial_wav_flush_counts_only_whole_frames_and_preserves_the_pcm() {
+        // The last byte will not fit. It must not be retried after rewinding.
+        for accepted in [8, 4_294_967_224, 4_294_967_304] {
+            let mut bytes = [0; WAV_HEADER_BYTES + 7];
+            let mut file = Cursor::new(&mut bytes[..]);
+            file.set_position(WAV_HEADER_BYTES as u64);
+            let mut writer = BufWriter::new(file);
+            writer.write_all(&[42; 8]).unwrap();
+            let errors = finalize_wav(writer, accepted, None).unwrap_err();
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].starts_with("Could not flush PCM audio to the WAV file: "));
+            assert_eq!(bytes[..WAV_HEADER_BYTES], disk_wav_header(accepted - 4));
+            assert_eq!(bytes[WAV_HEADER_BYTES..], [42; 7]);
+        }
+        let mut short = [0; WAV_HEADER_BYTES - 1];
+        let writer = BufWriter::new(Cursor::new(&mut short[..]));
+        let errors = finalize_wav(writer, 960, Some("write failed".into())).unwrap_err();
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[0], "write failed");
+        assert!(errors[1].starts_with("Could not finalize the WAV header size: "));
+    }
 
     #[test]
     fn audio_cannot_run_past_the_video_end_while_waiting_for_a_device() {

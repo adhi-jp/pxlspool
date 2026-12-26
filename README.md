@@ -625,9 +625,10 @@ $r.saved_path
   If the app could not verify the temporary audio file,
   `Check for a WAV file: <path>` indicates where to look for recoverable audio.
   If the WAV header declares less audio than the file contains, the video
-  may include only that portion. If the video already has a longer audio
-  track, the app keeps that track. In either case it keeps the original WAV
-  and reports its path. Keep it for recovery even if the video plays with sound.
+  may include only that portion. The app keeps the existing audio track if
+  it is longer or if a pipe error prevents the app from ruling that out.
+  In either case it keeps the original WAV and reports its path. Keep it for
+  recovery even if the video plays with sound.
   If capture fails before muxing, `Check for temporary files` lists possible
   recovery paths. The app tries to remove an empty video or a WAV with only
   a header. A failure on the first frame can leave just the recorded audio.
@@ -797,8 +798,10 @@ With an older FFmpeg the unfinished file is unplayable.
   discarding a frame captured at least 2 seconds before the pause.
   See "When ok:false still leaves a file" above.
 - **Long lossless recordings with audio** use a temporary 48 kHz, 16-bit stereo
-  PCM WAV. Its 4 GiB limit is reached after about 6 hours and 13 minutes. Video continues, but
-  no more audio is written and stopping reports the audio error.
+  PCM WAV. Allow about 691 MB per hour for this file in addition to the video.
+  If it outgrows the 4 GiB limit of standard WAV (about 6 hours and 13 minutes),
+  pxlspool finalizes it as RF64. If you need to recover audio from a file
+  this large, open it in an application that supports RF64.
 - **Audio at recording boundaries**: about 0.4 seconds at the start and about 0.3 seconds at the end
   of a recording may have silent audio (the sync between video and audio itself is preserved).
 - **Resizing the recording target**: if the target window is resized during a lossless recording,

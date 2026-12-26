@@ -3253,11 +3253,7 @@ fn stop_lossless_session(
             .err()
             .map(|error| format!("Failed to stop the audio capture: {error}"))
     });
-    let wav_error = wav.and_then(|wav| {
-        wav.finalize()
-            .err()
-            .map(|error| format!("Failed to finalize the PCM audio file: {error}"))
-    });
+    let wav_errors = wav.and_then(|wav| wav.finalize().err());
     tail.stop_writer();
 
     // An early end is no failure of the pipeline, which would keep the video from its output path.
@@ -3278,8 +3274,8 @@ fn stop_lossless_session(
     if let Some(error) = audio_stop_error {
         push_unique_error(&mut audio_errors, error);
     }
-    if let Some(error) = wav_error {
-        push_unique_error(&mut audio_errors, error);
+    if let Some(errors) = wav_errors {
+        append_wav_errors(&mut audio_errors, errors);
     }
 
     if never_received || !pipeline_errors.is_empty() {
@@ -3354,6 +3350,16 @@ fn lossless_output_result(
 }
 
 #[cfg(windows)]
+fn append_wav_errors(errors: &mut Vec<String>, mut causes: Vec<String>) {
+    // A write failure reaches both the audio sink and the WAV finalizer.
+    causes.retain(|cause| !errors.contains(cause));
+    if !causes.is_empty() {
+        let error = causes.join(" / ");
+        push_unique_error(errors, format!("Failed to finalize the PCM audio file: {error}"));
+    }
+}
+
+#[cfg(windows)]
 fn push_unique_error(errors: &mut Vec<String>, error: String) {
     if !errors.contains(&error) {
         errors.push(error);
@@ -3363,6 +3369,8 @@ fn push_unique_error(errors: &mut Vec<String>, error: String) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::audio::WAV_HEADER_BYTES;
     use crate::settings::{Audio, Preset, Quality};
 
     pub(crate) fn claim_output_file(codec: Codec, output: &Path) -> Result<OutputClaim, String> {
@@ -3853,7 +3861,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(super) fn temporary_directory(label: &str) -> PathBuf {
+    pub(crate) fn temporary_directory(label: &str) -> PathBuf {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock should be after the Unix epoch")
@@ -3870,19 +3878,20 @@ pub(crate) mod tests {
         let directory = temporary_directory("failed-wav");
         fs::create_dir(&directory).unwrap();
         let path = directory.join("audio.wav");
-        for size in [0, 17, 44, 45] {
+        let header = WAV_HEADER_BYTES as u64;
+        for size in [0, 17, header, header + 1] {
             let file = fs::File::create_new(&path).unwrap();
             file.set_len(size).unwrap();
             let id = FileIdentity::read(&file);
             drop(file);
-            assert_eq!(remove_claim(&path, id, Some(44)).unwrap(), size <= 44);
-            assert_eq!(path.exists(), size > 44);
+            assert_eq!(remove_claim(&path, id, Some(header)).unwrap(), size <= header);
+            assert_eq!(path.exists(), size > header);
         }
         let replacement = directory.join("replacement.wav");
         fs::write(&replacement, b"unrelated").unwrap();
         let original = fs::File::open(&path).unwrap();
         let id = FileIdentity::read(&original);
-        assert!(remove_claim(&replacement, id, Some(44)).is_err());
+        assert!(remove_claim(&replacement, id, Some(header)).is_err());
         assert!(remove_claim(&replacement, id, None).is_err());
         assert!(remove_claim(&replacement, None, None).is_err());
         assert_eq!(fs::read(&replacement).unwrap(), b"unrelated");
@@ -4077,6 +4086,25 @@ pub(crate) mod tests {
             drop(tail);
             fs::remove_dir_all(directory).unwrap();
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wav_finalization_reports_only_errors_not_already_reported_by_the_sink() {
+        let write = "Could not write PCM audio to the WAV file: Device I/O error";
+        let header = "Could not finalize the WAV header size: Device I/O error";
+        let mut errors = vec![write.to_string()];
+        append_wav_errors(&mut errors, vec![write.into()]);
+        assert_eq!(errors, [write]);
+        append_wav_errors(&mut errors, vec![write.into(), header.into()]);
+        assert_eq!(errors, [write.to_string(), format!("Failed to finalize the PCM audio file: {header}")]);
+
+        let mut errors = vec!["device removed".to_string()];
+        append_wav_errors(&mut errors, vec![write.into(), header.into()]);
+        assert_eq!(errors, [
+            "device removed".to_string(),
+            format!("Failed to finalize the PCM audio file: {write} / {header}"),
+        ]);
     }
 
     #[cfg(windows)]
@@ -4933,7 +4961,7 @@ pub(crate) mod tests {
                 paths.push(video_path.display().to_string());
             }
             if pcm {
-                assert_eq!(fs::read(&wav_path).unwrap()[44..], [7; 4]);
+                assert_eq!(fs::read(&wav_path).unwrap()[WAV_HEADER_BYTES..], [7; 4]);
                 paths.push(wav_path.display().to_string());
             }
             if paths.is_empty() {

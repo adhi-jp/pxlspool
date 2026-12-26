@@ -89,9 +89,15 @@ export function checkDiagnostics(assert) {
   const temporaryFailure = fromRust(recording, "Recording failed: {} / Temporary files kept: {paths}", errorDetail, temporary);
   const possibleTemps = fromRust(recording, "Recording failed: {} / Check for temporary files: {}", errorDetail, temporary);
   const partialAudio = fromRust(lossless, "Only part of the WAV audio was muxed");
+  const write = fromRust(audio, "Could not write PCM audio to the WAV file: {write_error}", errorDetail);
+  const header = fromRust(audio, "Could not finalize the WAV header size: {error}", errorDetail);
+  const patch = fromRust(recording, "Failed to finalize the PCM audio file: {error}", header);
+  const failedWav = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", `${write} / ${patch}`, video, wavNote);
   const flush = fromRust(audio, "Could not flush PCM audio to the WAV file: {error}", errorDetail);
   const finalize = fromRust(recording, "Failed to finalize the PCM audio file: {error}", flush);
   const keptAudio = fromRust(lossless, "The WAV length was inconsistent, so the live audio was kept");
+  const uncertain = fromRust(lossless, "Could not verify the live audio length. The WAV was kept to avoid replacing the audio with a shorter track");
+  const keptBoth = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", uncertain, video, wavNote);
   const recovered = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", `${finalize} / ${keptAudio}`, video, wavNote);
   const saved = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", lag("", lagTail), video, wavNote);
   const ffmpegDetail = `${errorDetail}\n[flac] unsupported / additional information`;
@@ -200,7 +206,9 @@ export function checkDiagnostics(assert) {
     [temporaryFailure, `録画に失敗しました: ${errorDetail} / 一時ファイルの保存先: ${temporary}`],
     [possibleTemps, `録画に失敗しました: ${errorDetail} / 一時ファイルの有無を確認してください: ${temporary}`],
     [partialAudio, "WAV の音声は一部だけが動画に保存されました。"],
+    [failedWav, `録画に失敗しました: PCM 音声を WAV ファイルに書き込めませんでした: ${errorDetail} / PCM 音声ファイルを確定できませんでした: WAV ヘッダーのサイズ情報を確定できませんでした: ${errorDetail} / 動画の保存先: ${video} / 音声の WAV ファイル: ${wav}`],
     [fromRust(lossless, "Could not finalize the audio WAV"), "音声の WAV ファイルを確定できませんでした。"],
+    [keptBoth, `録画に失敗しました: 動画に記録済みの音声の長さを確認できませんでした。短い音声で上書きしないよう、WAV ファイルを別に残しました。 / 動画の保存先: ${video} / 音声の WAV ファイル: ${wav}`],
     [recovered, `録画に失敗しました: PCM 音声ファイルを確定できませんでした: 残りの PCM 音声を WAV ファイルに書き込めませんでした: ${errorDetail} / WAV の長さが一致しなかったため、動画に記録済みの音声を残しました。 / 動画の保存先: ${video} / 音声の WAV ファイル: ${wav}`],
     [uncSaved, `録画に失敗しました: ${errorDetail} / 動画の保存先: ${unc} / 音声の WAV ファイル: ${unc}.audio.tmp.wav`],
     [checkWav, `録画に失敗しました: ${errorDetail} / 一時 WAV ファイルを確認できませんでした。動画の音声が一部またはすべて欠けている可能性があります。 / 動画の保存先: ${video} / WAV ファイルの有無を確認してください: ${wav}`],

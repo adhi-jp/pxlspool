@@ -9,7 +9,10 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::audio::{wav_header, AudioErrorSink, AudioSink, AudioSinkResult, EndBoundary, FirstFrameSignal, PcmWavFile};
+use crate::audio::{
+    wav_data_bytes, wav_header, AudioErrorSink, AudioSink, AudioSinkResult, EndBoundary,
+    FirstFrameSignal, PcmWavFile, WAV_HEADER_BYTES,
+};
 use crate::recording::{
     pack_bgra_rows, read_back, readback_size, remove_claim, CaptureCadence, CaptureRegion, FileIdentity, OutputClaim,
 };
@@ -210,14 +213,35 @@ pub struct LosslessTail {
     with_audio: bool,
     audio_input: Option<mpsc::SyncSender<PipeReader>>,
     audio_pipe: Option<AudioPipe>,
-    streamed_bytes: Option<u64>,
+    streamed_bytes: StreamedBytes,
 }
 
 type PcmSender = Mutex<Option<mpsc::SyncSender<Vec<u8>>>>;
 
 struct AudioPipe {
     sender: std::sync::Weak<PcmSender>,
-    writer: JoinHandle<io::Result<u64>>,
+    writer: JoinHandle<StreamedBytes>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamedBytes {
+    Exact(u64),
+    AtMost(u64),
+}
+
+fn write_live_audio(mut pipe: impl Write, packets: impl IntoIterator<Item = Vec<u8>>) -> StreamedBytes {
+    if pipe.write_all(&wav_header(u32::MAX)).is_err() {
+        return StreamedBytes::AtMost(0);
+    }
+    let mut bytes = 0;
+    for packet in packets {
+        // write_all does not tell us how much of a failed packet reached FFmpeg.
+        bytes += packet.len() as u64;
+        if pipe.write_all(&packet).is_err() {
+            return StreamedBytes::AtMost(bytes);
+        }
+    }
+    StreamedBytes::Exact(bytes)
 }
 
 // Keep the WAV as a recovery copy, but normally write just one copy of the
@@ -226,20 +250,12 @@ fn stream_audio(
     input: mpsc::SyncSender<PipeReader>,
     wav: AudioSink,
 ) -> io::Result<(AudioSink, AudioPipe)> {
-    let (reader, mut pipe) = io::pipe()?;
+    let (reader, pipe) = io::pipe()?;
     // At most 128 packets of up to 100 ms (about 2.4 MiB total).
     let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(128);
     let writer = thread::Builder::new()
         .name("lossless-ffmpeg-audio".to_string())
-        .spawn(move || {
-            pipe.write_all(&wav_header(u32::MAX))?;
-            let mut bytes = 0;
-            for packet in receiver {
-                pipe.write_all(&packet)?;
-                bytes += packet.len() as u64;
-            }
-            Ok(bytes)
-        })?;
+        .spawn(move || write_live_audio(pipe, receiver))?;
     // Only enable FFmpeg's audio input once both the WAV and pipe are ready.
     let _ = input.send(reader);
     // The audio capture thread owns the only sender. Its exit closes the
@@ -270,6 +286,7 @@ pub struct SavedOutput {
     pub unmuxed_audio: Option<UnmuxedAudio>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum WavPayload {
     Complete,
     Prefix(u64),
@@ -816,7 +833,7 @@ impl LosslessTail {
             with_audio,
             audio_input,
             audio_pipe: None,
-            streamed_bytes: None,
+            streamed_bytes: StreamedBytes::AtMost(0),
         })
     }
 
@@ -829,7 +846,7 @@ impl LosslessTail {
                 Ok(wav)
             }
             Err(error) => {
-                claim.remove(Some(44));
+                claim.remove(Some(WAV_HEADER_BYTES as u64));
                 Err(error)
             }
         }
@@ -910,7 +927,7 @@ impl LosslessTail {
         }
         // Join after FFmpeg exits so its timeout also covers a blocked audio pipe.
         if let Some(pipe) = self.audio_pipe.take() {
-            self.streamed_bytes = pipe.writer.join().ok().and_then(Result::ok);
+            self.streamed_bytes = pipe.writer.join().unwrap_or(StreamedBytes::AtMost(u64::MAX));
         }
     }
 
@@ -980,13 +997,12 @@ impl LosslessTail {
         // FFmpeg has exited successfully. A failed WAV flush or header patch
         // can leave less usable PCM than is already in the video. Never
         // replace the live track with a shorter one, even on recovery.
-        // Some(0) is a clean end of the audio pipe before the first packet.
-        if let Some(streamed) = self.streamed_bytes {
-            let muxable = match payload {
-                WavPayload::Complete => size.checked_sub(44),
-                WavPayload::Prefix(declared) => Some(declared),
-            };
-            if muxable.is_some_and(|bytes| bytes <= streamed) {
+        let muxable = match payload {
+            WavPayload::Complete => size.checked_sub(WAV_HEADER_BYTES as u64),
+            WavPayload::Prefix(declared) => Some(declared),
+        };
+        match self.streamed_bytes {
+            StreamedBytes::Exact(streamed) if muxable.is_some_and(|bytes| bytes <= streamed) => {
                 self.publish(None)?;
                 if muxable == Some(streamed) && matches!(payload, WavPayload::Complete) {
                     self.remove_wav();
@@ -997,6 +1013,14 @@ impl LosslessTail {
                     wav_path: self.paths.audio_path.display().to_string(),
                 })));
             }
+            StreamedBytes::AtMost(limit) if muxable.unwrap_or(0) < limit => {
+                return self.save_video_keeping_wav(
+                    "Could not verify the live audio length. The WAV was kept to avoid replacing the audio with a shorter track".to_string(),
+                );
+            }
+            // Equality with an upper bound still needs a mux: the pipe
+            // may have stopped before the end of its last packet.
+            _ => {}
         }
         let mux = match self.prepare_mux() {
             Ok(mux) => mux,
@@ -1032,16 +1056,15 @@ impl LosslessTail {
         Ok(self.saved(None))
     }
 
-    // If the audio could not be muxed (e.g. free space ran out while writing the muxed copy),
-    // move the finished video to the output path and keep the recorded WAV.
+    // If muxing failed or could shorten the audio, keep both the finished video and the WAV.
     // If the video cannot be moved either, delete the output reservation and keep the video and WAV temporary files.
-    fn save_video_keeping_wav(&mut self, mux_error: String) -> Result<SavedOutput, KeptTemps> {
+    fn save_video_keeping_wav(&mut self, error: String) -> Result<SavedOutput, KeptTemps> {
         if let Err(mut kept) = self.publish(None) {
-            kept.error = format!("{mux_error} / {}", kept.error);
+            kept.error = format!("{error} / {}", kept.error);
             return Err(kept);
         }
         Ok(self.saved(Some(UnmuxedAudio::Kept {
-            error: mux_error,
+            error,
             wav_path: self.paths.audio_path.display().to_string(),
         })))
     }
@@ -1076,7 +1099,7 @@ impl LosslessTail {
         {
             remaining.push(self.paths.video_path.display().to_string());
         }
-        if self.wav.take().is_some_and(|wav| !wav.remove(Some(44))) {
+        if self.wav.take().is_some_and(|wav| !wav.remove(Some(WAV_HEADER_BYTES as u64))) {
             remaining.push(self.paths.audio_path.display().to_string());
         }
         (!remaining.is_empty()).then(|| remaining.join(" / "))
@@ -1131,24 +1154,14 @@ impl LosslessTail {
 
     fn muxable_audio(&self) -> Option<WavPayload> {
         let (mut file, size) = self.wav.as_ref()?.open().ok()?;
-        let mut header = [0_u8; 44];
+        let mut header = [0_u8; WAV_HEADER_BYTES];
         file.read_exact(&mut header).ok()?;
-        if header[0..4] != *b"RIFF"
-            || header[8..12] != *b"WAVE"
-            || header[12..16] != *b"fmt "
-            || header[36..40] != *b"data"
-        {
-            return None;
-        }
-        // PcmWavFile writes a fixed header followed by PCM, with no trailing chunks.
-        let available = size.checked_sub(header.len() as u64)?;
-        let declared = u32::from_le_bytes([header[40], header[41], header[42], header[43]]);
-        match u64::from(declared) {
-            0 => None,
-            n if n == available => Some(WavPayload::Complete),
-            n if n < available => Some(WavPayload::Prefix(n)),
-            _ => None,
-        }
+        let declared = wav_data_bytes(&header, size)?;
+        Some(if declared + WAV_HEADER_BYTES as u64 == size {
+            WavPayload::Complete
+        } else {
+            WavPayload::Prefix(declared)
+        })
     }
 }
 
@@ -1737,12 +1750,12 @@ fn move_without_overwrite(source: &Path, destination: &Path) -> Result<(), Strin
     Ok(())
 }
 
-// An unfinished 44-byte header can still be followed by recoverable PCM.
+// An unfinished header can still be followed by recoverable PCM.
 // A failed size query (e.g. on a share) is never evidence that the WAV is empty.
 fn recover_wav(wav: TempFile, size: std::io::Result<u64>) -> Option<UnmuxedAudio> {
     match size {
-        Ok(0..=44) => {
-            wav.remove(Some(44));
+        Ok(bytes) if bytes <= WAV_HEADER_BYTES as u64 => {
+            wav.remove(Some(WAV_HEADER_BYTES as u64));
             None
         }
         Ok(_) => Some(UnmuxedAudio::Kept {
@@ -1764,6 +1777,7 @@ fn hide_console(command: &mut Command) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::audio::disk_wav_header;
 
     struct TestDirectory(PathBuf);
 
@@ -2188,6 +2202,7 @@ pub(crate) mod tests {
         let rgb = publish_test_frame(&shared, Instant::now());
         tail.stop_writer();
         assert_eq!(tail.take_error(), None);
+        assert_eq!(tail.streamed_bytes, StreamedBytes::AtMost(0));
         let wav = fs::read(&tail.paths.audio_path).unwrap();
         fs::write(&tail.paths.finalizing_path, b"other mux").unwrap();
         let Ok(saved) = tail.finalize_output() else { panic!("video was not saved") };
@@ -2264,7 +2279,7 @@ pub(crate) mod tests {
         assert!(matches!(saved.unmuxed_audio, Some(UnmuxedAudio::Unverified { .. })));
         assert_eq!(fs::read(&tail.paths.final_path).unwrap(), b"finished video");
         assert_eq!(tail.cleanup_empty_temps(), Some(tail.paths.audio_path.display().to_string()));
-        assert_eq!(fs::read(&tail.paths.audio_path).unwrap(), wav_header(0));
+        assert_eq!(fs::read(&tail.paths.audio_path).unwrap(), disk_wav_header(0));
     }
 
     #[test]
@@ -2279,15 +2294,75 @@ pub(crate) mod tests {
             assert!(sink(&packet) == AudioSinkResult::Sent);
             expected.extend_from_slice(&packet);
             if i == 8 {
-                assert_eq!(fs::metadata(&path).unwrap().len(), 44);
+                assert_eq!(fs::metadata(&path).unwrap().len(), WAV_HEADER_BYTES as u64);
             }
         }
         wav.finalize().unwrap();
         assert!(sink(&[0; 4]) == AudioSinkResult::Done);
         let bytes = fs::read(path).unwrap();
-        assert_eq!(bytes[4..8], ((expected.len() + 36) as u32).to_le_bytes());
-        assert_eq!(bytes[40..44], (expected.len() as u32).to_le_bytes());
-        assert_eq!(&bytes[44..], expected);
+        assert_eq!(bytes[..WAV_HEADER_BYTES], disk_wav_header(expected.len() as u64));
+        assert_eq!(&bytes[WAV_HEADER_BYTES..], expected);
+    }
+
+    #[test]
+    fn bundled_ffmpeg_decodes_a_complete_rf64_wav_without_changing_the_pcm() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("audio.tmp.wav");
+        let pcm: Vec<_> = (-4_800_i16..4_800).flat_map(i16::to_le_bytes).collect();
+        let bytes = pcm.len() as u64;
+        // Keep the production RF64 layout, but size all three ds64 fields for 100 ms of PCM.
+        let mut wav = disk_wav_header(4_294_967_304).to_vec();
+        assert_eq!(&wav[..4], b"RF64");
+        wav[20..28].copy_from_slice(&(bytes + WAV_HEADER_BYTES as u64 - 8).to_le_bytes());
+        wav[28..36].copy_from_slice(&bytes.to_le_bytes());
+        wav[36..44].copy_from_slice(&(bytes / 4).to_le_bytes());
+        wav.extend_from_slice(&pcm);
+        fs::write(&path, wav).unwrap();
+        assert_eq!(decode_pcm(&path), pcm);
+    }
+
+    #[test]
+    fn a_failed_live_write_includes_the_whole_failed_packet_in_the_upper_bound() {
+        use StreamedBytes::{AtMost, Exact};
+        let header = wav_header(u32::MAX).len();
+        for (capacity, expected) in [
+            (header - 1, AtMost(0)),
+            (header, AtMost(8)),
+            (header + 4, AtMost(8)),
+            (header + 8, AtMost(20)),
+            (header + 16, AtMost(20)),
+            (header + 24, Exact(24)),
+        ] {
+            let mut output = vec![0; capacity];
+            let packets = [vec![1; 8], vec![2; 12], vec![3; 4]];
+            assert_eq!(write_live_audio(&mut output[..], packets), expected);
+        }
+        assert_eq!(write_live_audio(io::sink(), []), Exact(0));
+    }
+
+    #[test]
+    fn a_panicked_audio_writer_preserves_both_the_live_video_and_the_wav() {
+        let directory = TestDirectory::new();
+        let mut tail = LosslessTail::start(
+            LosslessShared::new(Arc::new(OnceLock::new())), Arc::new(AtomicBool::new(false)),
+            directory.output(), true, 30,
+        ).unwrap();
+        tail.audio_pipe = Some(AudioPipe {
+            sender: std::sync::Weak::new(),
+            writer: thread::spawn(|| panic!("unknown amount written")),
+        });
+        tail.stop_writer();
+        assert_eq!(tail.streamed_bytes, StreamedBytes::AtMost(u64::MAX));
+        write_test_video(&mut tail, b"live video");
+        let (wav, sink) = tail.create_wav(Arc::new(|e| panic!("{e}"))).unwrap();
+        assert!(sink(&[7; 1920]) == AudioSinkResult::Sent);
+        wav.finalize().unwrap();
+        let original = fs::read(&tail.paths.audio_path).unwrap();
+        let Ok(saved) = tail.finalize_output() else { panic!("video was not saved") };
+        assert!(matches!(saved.unmuxed_audio, Some(UnmuxedAudio::Kept { error, .. })
+            if error.contains("Could not verify the live audio length")));
+        assert_eq!(fs::read(&tail.paths.final_path).unwrap(), b"live video");
+        assert_eq!(fs::read(&tail.paths.audio_path).unwrap(), original);
     }
 
     #[test]
@@ -2312,7 +2387,7 @@ pub(crate) mod tests {
             tail.stop_writer();
             assert!(finished, "automatic stop left an input open");
             assert_eq!(tail.take_error(), None);
-            assert_eq!(tail.streamed_bytes, Some(pcm.len() as u64));
+            assert_eq!(tail.streamed_bytes, StreamedBytes::Exact(pcm.len() as u64));
             let original = fs::read(&tail.paths.video_path).unwrap();
             let Ok(saved) = tail.finalize_output() else { panic!("could not publish the MKV") };
             assert!(saved.unmuxed_audio.is_none());
@@ -2367,7 +2442,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_short_wav_or_partially_patched_header_cannot_truncate_live_audio() {
-        for available in [960, 1920] {
+        for (available, expected) in [
+            (960, Some(WavPayload::Complete)),
+            (1920, Some(WavPayload::Prefix(960))),
+            (1920, None),
+        ] {
             let directory = TestDirectory::new();
             let shared = LosslessShared::new(Arc::new(OnceLock::new()));
             let mut tail = LosslessTail::start(
@@ -2384,9 +2463,14 @@ pub(crate) mod tests {
             tail.stop_writer();
             assert_eq!(tail.take_error(), None);
             let original = fs::read(&tail.paths.video_path).unwrap();
-            let mut shortened = wav_header(960).to_vec();
+            let mut shortened = disk_wav_header(960).to_vec();
+            if expected.is_none() {
+                // The two length fields disagree after an interrupted rewrite.
+                shortened[4..8].copy_from_slice(&disk_wav_header(1920)[4..8]);
+            }
             shortened.extend_from_slice(&pcm[..available]);
             fs::write(&path, &shortened).unwrap();
+            assert_eq!(tail.muxable_audio(), expected);
             let Ok(saved) = tail.finalize_after_audio_error() else { panic!("failed to publish MKV") };
             assert!(matches!(saved.unmuxed_audio,
                 Some(UnmuxedAudio::Kept { wav_path, .. }) if Path::new(&wav_path) == path
@@ -2394,6 +2478,64 @@ pub(crate) mod tests {
             assert_eq!(fs::read(&path).unwrap(), shortened);
             assert_eq!(fs::read(&tail.paths.final_path).unwrap(), original);
             assert_eq!(decode_pcm(&tail.paths.final_path), pcm);
+        }
+    }
+
+    #[test]
+    fn a_failed_live_pipe_allows_a_mux_only_if_the_wav_cannot_shorten_the_audio() {
+        // FFmpeg receives 1920 bytes. Only half of the second packet fits,
+        // so the writer must allow for as many as 1924 when choosing a track.
+        for (declared, available) in [(960, 960), (1920, 1928), (1924, 1924), (1924, 1928), (1928, 1928)] {
+            let directory = TestDirectory::new();
+            let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+            let mut tail = LosslessTail::start(
+                shared.clone(), Arc::new(AtomicBool::new(false)), directory.output(), true, 30,
+            ).unwrap();
+            let (reader, mut pipe) = io::pipe().unwrap();
+            tail.audio_input.take().unwrap().send(reader).unwrap();
+            tail.audio_pipe = Some(AudioPipe {
+                sender: std::sync::Weak::new(),
+                writer: thread::spawn(move || {
+                    let mut live = vec![0; wav_header(u32::MAX).len() + 1920];
+                    let result = write_live_audio(&mut live[..], [vec![42; 1916], vec![42; 8]]);
+                    pipe.write_all(&live).unwrap();
+                    result
+                }),
+            });
+            let (wav, sink) = tail.create_wav(Arc::new(|e| panic!("{e}"))).unwrap();
+            assert!(sink(&vec![42; available]) == AudioSinkResult::Sent);
+            wav.finalize().unwrap();
+            let path = &tail.paths.audio_path;
+            let mut bytes = fs::read(path).unwrap();
+            bytes[..WAV_HEADER_BYTES].copy_from_slice(&disk_wav_header(declared as u64));
+            fs::write(path, &bytes).unwrap();
+            publish_test_frame(&shared, Instant::now());
+            tail.stop_writer();
+            assert_eq!(tail.take_error(), None);
+            assert_eq!(tail.streamed_bytes, StreamedBytes::AtMost(1924));
+            let original = fs::read(&tail.paths.video_path).unwrap();
+            let Ok(saved) = tail.finalize_after_audio_error() else { panic!("failed to publish video") };
+            let kept = match saved.unmuxed_audio {
+                Some(UnmuxedAudio::Kept { error, wav_path }) => {
+                    assert_eq!(Path::new(&wav_path), tail.paths.audio_path);
+                    assert_eq!(fs::read(&tail.paths.audio_path).unwrap(), bytes);
+                    Some(error)
+                }
+                Some(UnmuxedAudio::Unverified { .. }) => panic!("verified WAV lost"),
+                None => {
+                    assert!(!tail.paths.audio_path.exists());
+                    None
+                }
+            };
+            if declared < 1924 {
+                assert!(kept.unwrap().contains("Could not verify the live audio length"));
+                assert_eq!(fs::read(&tail.paths.final_path).unwrap(), original);
+                assert_eq!(decode_pcm(&tail.paths.final_path), [42; 1920]);
+            } else {
+                let partial = "Only part of the WAV audio was muxed";
+                assert_eq!(kept.as_deref(), (declared < available).then_some(partial));
+                assert_eq!(decode_pcm(&tail.paths.final_path), vec![42; declared]);
+            }
         }
     }
 
@@ -2443,7 +2585,8 @@ pub(crate) mod tests {
         wav.finalize().unwrap();
         tail.stop_writer();
         assert_eq!(tail.take_error(), None);
-        let streamed = tail.streamed_bytes.unwrap() as usize;
+        let StreamedBytes::Exact(streamed) = tail.streamed_bytes else { panic!("pipe write failed") };
+        let streamed = streamed as usize;
         assert!(streamed > 0 && streamed < pcm.len());
         assert_eq!(decode_pcm(&tail.paths.video_path), &pcm[..streamed]);
         let Ok(saved) = tail.finalize_output() else { panic!("could not publish the MKV") };
@@ -2457,7 +2600,11 @@ pub(crate) mod tests {
 
     #[test]
     fn audio_error_keeps_the_original_wav_when_only_a_prefix_can_be_muxed() {
-        for declared in [1920_u32, 9600, 9604] {
+        for (declared, expected) in [
+            (1920, Some(WavPayload::Prefix(1920))),
+            (9600, Some(WavPayload::Complete)),
+            (9604, None),
+        ] {
             let directory = TestDirectory::new();
             let shared = LosslessShared::new(Arc::new(OnceLock::new()));
             publish_test_frame(&shared, Instant::now() - Duration::from_millis(150));
@@ -2474,8 +2621,9 @@ pub(crate) mod tests {
             drop(sink);
             wav.finalize().unwrap();
             let mut bytes = fs::read(&path).unwrap();
-            bytes[40..44].copy_from_slice(&declared.to_le_bytes());
+            bytes[..WAV_HEADER_BYTES].copy_from_slice(&disk_wav_header(declared));
             fs::write(&path, &bytes).unwrap();
+            assert_eq!(tail.muxable_audio(), expected);
 
             let Ok(saved) = tail.finalize_after_audio_error() else { panic!("failed to publish video") };
             assert_eq!(decode_rgb_and_timestamps(&tail.paths.final_path), video);
@@ -2495,7 +2643,7 @@ pub(crate) mod tests {
                 .output().unwrap();
             if declared <= 9600 {
                 assert!(audio.status.success(), "{}", String::from_utf8_lossy(&audio.stderr));
-                assert_eq!(audio.stdout, &bytes[44..44 + declared as usize]);
+                assert_eq!(audio.stdout, &bytes[WAV_HEADER_BYTES..WAV_HEADER_BYTES + declared as usize]);
             } else {
                 assert!(!audio.status.success());
             }
@@ -2507,20 +2655,21 @@ pub(crate) mod tests {
         use std::io::ErrorKind;
         let directory = TestDirectory::new();
         let path = directory.0.join("audio.tmp.wav");
-        for length in [0, 44, 45] {
+        let header = WAV_HEADER_BYTES as u64;
+        for length in [0, header, header + 1] {
             let wav = TempFile::create(&path).unwrap();
             wav.file.set_len(length).unwrap();
             let recovery = recover_wav(wav, Ok(length));
-            assert_eq!(matches!(recovery, Some(UnmuxedAudio::Kept { .. })), length > 44);
-            assert_eq!(path.exists(), length > 44);
+            assert_eq!(matches!(recovery, Some(UnmuxedAudio::Kept { .. })), length > header);
+            assert_eq!(path.exists(), length > header);
         }
         for kind in [ErrorKind::PermissionDenied, ErrorKind::Other, ErrorKind::NotFound] {
             let path = directory.0.join(format!("{kind:?}.wav"));
             let mut wav = TempFile::create(&path).unwrap();
-            wav.file.write_all(&[1; 45]).unwrap();
+            wav.file.write_all(&[1; WAV_HEADER_BYTES + 1]).unwrap();
             let recovery = recover_wav(wav, Err(kind.into()));
             assert!(matches!(recovery, Some(UnmuxedAudio::Unverified { wav_path }) if Path::new(&wav_path) == path));
-            assert_eq!(fs::read(&path).unwrap(), [1; 45]);
+            assert_eq!(fs::read(&path).unwrap(), [1; WAV_HEADER_BYTES + 1]);
         }
     }
 
