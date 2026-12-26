@@ -153,6 +153,8 @@ was set back.
 A recording also ends with an error shortly before its drive is full. The app keeps
 64 MB plus about 5 seconds of recording free, so that it can finish the file. While
 other programs fill the drive quickly, it keeps up to about 1 GB free.
+On Windows, a lossless recording cannot start if the drive reports less than
+64 MB free.
 
 Audio is 48 kHz stereo, recorded as AAC in MP4 and as FLAC (lossless) in MKV.
 On Windows, lossless recording normally writes both tracks into the MKV as
@@ -620,7 +622,7 @@ $r.saved_path
   was removed, for example), an MP4 recording that ended early with an error but whose file was completed,
   a failed lossless audio mux, and lossless encoding that could not keep up
   (the message contains `Lossless encoding could not keep up with the recording`).
-  If the app could not check the temporary audio file after an audio error,
+  If the app could not verify the temporary audio file,
   `Check for a WAV file: <path>` indicates where to look for recoverable audio.
   If the WAV header declares less audio than the file contains, the video
   may include only that portion. If the video already has a longer audio
@@ -763,6 +765,9 @@ With an older FFmpeg the unfinished file is unplayable.
 
 - **Yellow border**: while recording, by Windows design (Windows Graphics Capture),
   a yellow border is shown around the recording target. pxlspool cannot remove it.
+- **Small recording areas** may be rejected by H.264 or HEVC encoders.
+  The minimum width and height depend on the encoder. If it fails to start,
+  enlarge the window or recording region, or choose Lossless.
 - **MP4 file size and motion**: pxlspool requests variable bitrate for H.264 and HEVC
   so that simple scenes can take less space. It uses the selected target for both the
   average and requested peak. Actual rates depend on the encoder and can exceed

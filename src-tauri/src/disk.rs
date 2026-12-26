@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 pub(crate) const ALMOST_FULL: &str = "The drive for the recording is almost full";
 const INTERVAL: Duration = Duration::from_secs(1);
 // The encoder still writes its queued images and the index after the end.
-const RESERVE_BYTES: u64 = 64_000_000;
+pub(crate) const RESERVE_BYTES: u64 = 64_000_000;
 const RESERVE_SECONDS: u64 = 5;
 // Another program can take many gigabytes at once, for example to copy a file. That is no rate.
 const FASTEST_LOSS: u64 = 200_000_000;

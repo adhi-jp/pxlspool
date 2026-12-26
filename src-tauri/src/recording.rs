@@ -844,7 +844,7 @@ impl RecordingHandler {
                 output_exists_error(&output.path)
             }
             _ => format!(
-                "Failed to initialize the encoder. If this PC does not support the codec, choose another one: {error}"
+                "Failed to initialize the encoder. Try another codec. If the width or height is very small, try a larger area or Lossless: {width}x{height}: {error}"
             ),
         })?;
         let timeline = LossyTimeline::start(
@@ -1850,7 +1850,7 @@ where
         .then(|| InputLog::start(target, recording_settings.fps))
         .transpose()?;
     let clock = input_log.as_ref().map(|log| log.clock.clone());
-    let claim = claim_output(recording_settings, origin)?;
+    let claim = claim_windows_output(recording_settings, origin, disk::available)?;
     let first_frame = clock.as_ref().map(|c| c.origin.clone()).unwrap_or_default();
     let end_boundary = clock.as_ref().map(|c| c.end.clone()).unwrap_or_default();
     let mut dimensions: Box<dyn Fn() -> Option<(u32, u32)> + Send> = Box::new(|| None);
@@ -2742,6 +2742,26 @@ fn claim_output(settings: &AppSettings, origin: StartOrigin<'_>) -> Result<Outpu
     }
 }
 
+#[cfg(windows)]
+fn claim_windows_output(
+    settings: &AppSettings,
+    origin: StartOrigin<'_>,
+    available: impl FnOnce(&Path) -> std::io::Result<u64>,
+) -> Result<OutputClaim, String> {
+    let claim = claim_output(settings, origin)?;
+    if settings.codec == Codec::Lossless {
+        // The folder now exists and dropping the reservation releases the name.
+        // The running monitor adds the write rate once the first image arrives.
+        let folder = claim.path.parent().unwrap_or(Path::new(""));
+        if available(folder).is_ok_and(|free| free < disk::RESERVE_BYTES) {
+            return Err(
+                "Cannot start lossless recording because the destination drive has less than 64 MB free".to_string(),
+            );
+        }
+    }
+    Ok(claim)
+}
+
 #[derive(Debug)]
 pub(crate) struct OutputClaim {
     pub path: PathBuf,
@@ -3306,6 +3326,10 @@ fn lossless_output_result(
                     format!(" / Audio left as WAV: {wav_path}")
                 }
                 Some(UnmuxedAudio::Unverified { wav_path }) => {
+                    push_unique_error(
+                        &mut notes,
+                        "Could not verify the temporary WAV file. Some or all of the audio may be missing from the video".to_string(),
+                    );
                     format!(" / Check for a WAV file: {wav_path}")
                 }
                 None => String::new(),
@@ -4116,14 +4140,24 @@ pub(crate) mod tests {
         let path = r"C:\Recordings\demo.mkv";
         let saved = || Ok(SavedOutput { path: path.to_string(), unmuxed_audio: None });
         let wav_path = format!("{path}.audio.tmp.wav");
-        let unverified = Ok(SavedOutput {
+        let unverified = || Ok(SavedOutput {
             path: path.to_string(),
             unmuxed_audio: Some(UnmuxedAudio::Unverified { wav_path: wav_path.clone() }),
         });
-        assert_eq!(
-            lossless_output_result(vec!["I/O error".into()], unverified),
-            Err(format!("Recording failed: I/O error / Video saved: {path} / Check for a WAV file: {wav_path}"))
-        );
+        let warning = "Could not verify the temporary WAV file. Some or all of the audio may be missing from the video";
+        let details = format!("{warning} / Video saved: {path} / Check for a WAV file: {wav_path}");
+        for notes in [Vec::new(), vec![warning.to_string()]] {
+            assert_eq!(
+                lossless_output_result(notes, unverified()),
+                Err(format!("Recording failed: {details}"))
+            );
+        }
+        for cause in ["I/O error", disk::ALMOST_FULL] {
+            assert_eq!(
+                lossless_output_result(vec![cause.into()], unverified()),
+                Err(format!("Recording failed: {cause} / {details}"))
+            );
+        }
         let lag = "Lossless encoding could not keep up with the recording (2.5 seconds behind at stop). Video and audio may be out of sync";
         let wasapi_error = "Failed to capture system audio: The device was removed";
 
@@ -4242,6 +4276,47 @@ pub(crate) mod tests {
         assert_eq!(fs::metadata(&output).unwrap().modified().unwrap(), modified);
 
         fs::remove_dir_all(directory).expect("test directory should be removed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refusing_a_full_drive_releases_the_lossless_name_for_an_immediate_retry() {
+        let directory = temporary_directory("lossless-free-space");
+        let output = directory.join("retry.mkv");
+        let mut settings = AppSettings {
+            codec: Codec::Lossless,
+            save_dir: directory.to_string_lossy().into_owned(),
+            with_input_log: true,
+            ..AppSettings::default()
+        };
+        let explicit = StartOrigin::Cli {
+            max_duration_secs: 5,
+            output: Some(&output),
+            disconnected: &|| false,
+        };
+        for origin in [StartOrigin::Interactive, explicit] {
+            let refused = claim_windows_output(&settings, origin, |folder| {
+                assert_eq!(folder, directory.as_path());
+                assert_eq!(fs::read_dir(folder).unwrap().count(), 1, "only the reservation");
+                Ok(63_999_999)
+            });
+            assert_eq!(
+                refused.unwrap_err(),
+                "Cannot start lossless recording because the destination drive has less than 64 MB free"
+            );
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        }
+        for free in [Ok(64_000_000), Err(std::io::ErrorKind::PermissionDenied.into())] {
+            let claim = claim_windows_output(&settings, explicit, |_| free).unwrap();
+            assert_eq!(claim.path, output);
+        }
+        for codec in [Codec::H264, Codec::Hevc] {
+            settings.codec = codec;
+            drop(claim_windows_output(&settings, StartOrigin::Interactive, |_| {
+                panic!("MP4 should not query the drive at startup")
+            }).unwrap());
+        }
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[cfg(windows)]
@@ -4791,7 +4866,7 @@ pub(crate) mod tests {
             let control = CaptureControl::new(capture, halt, Arc::new(handler.into()));
             let expected = match name {
                 "saved" => format!(
-                    "Recording failed: {suspended} / no sound / Video saved: {0} / Check for a WAV file: {0}.audio.tmp.wav",
+                    "Recording failed: {suspended} / no sound / Could not verify the temporary WAV file. Some or all of the audio may be missing from the video / Video saved: {0} / Check for a WAV file: {0}.audio.tmp.wav",
                     output.display()
                 ),
                 "empty" => format!("Recording failed: {suspended}"),

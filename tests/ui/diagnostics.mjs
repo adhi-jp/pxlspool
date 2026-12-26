@@ -82,7 +82,10 @@ export function checkDiagnostics(assert) {
   const temporary = fromRust(lossless, "{} / {}", videoTemp, wav);
   const wavNote = fromRust(recording, " / Audio left as WAV: {wav_path}", wav);
   const unknownWav = fromRust(recording, " / Check for a WAV file: {wav_path}", wav);
-  const checkWav = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", errorDetail, video, unknownWav);
+  const unverified = fromRust(recording, "Could not verify the temporary WAV file. Some or all of the audio may be missing from the video");
+  const checkWav = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", `${errorDetail} / ${unverified}`, video, unknownWav);
+  const wavOnlyFailure = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", unverified, video, unknownWav);
+  assert(savedVideoPath(wavOnlyFailure) === video, "Unverified WAV obscured the saved video path");
   const temporaryFailure = fromRust(recording, "Recording failed: {} / Temporary files kept: {paths}", errorDetail, temporary);
   const possibleTemps = fromRust(recording, "Recording failed: {} / Check for temporary files: {}", errorDetail, temporary);
   const partialAudio = fromRust(lossless, "Only part of the WAV audio was muxed");
@@ -136,6 +139,11 @@ export function checkDiagnostics(assert) {
   ];
   const oldWindows = fromRust(recording, "H.264 and HEVC recording needs Windows 11 24H2 or later. Choose Lossless instead");
   const oldWindowsJa = "H.264 と HEVC の録画には Windows 11 24H2 以降が必要です。代わりにロスレスを選んでください。";
+  const encoder = fromRust(
+    recording,
+    "Failed to initialize the encoder. Try another codec. If the width or height is very small, try a larger area or Lossless: {width}x{height}: {error}",
+    "2", "16", errorDetail,
+  );
 
   for (const [message, expected] of [
     [fromRust(settings, "The save folder must be an absolute path"), "保存先フォルダーを絶対パスで指定してください。"],
@@ -175,6 +183,10 @@ export function checkDiagnostics(assert) {
     [fromRust(update, "Could not start the new version: {detail}", fromRust(update, "pxlspool is closing")), "pxlspool の終了処理中は再起動できません。"],
     [fromRust(update, "Could not open the release page: {error}", errorDetail), `ダウンロードページを開けませんでした: ${errorDetail}`],
     [oldWindows, oldWindowsJa],
+    [fromRust(recording, "Recording failed: {}", encoder),
+      `録画に失敗しました: エンコーダーを初期化できませんでした。別のコーデックをお試しください。幅や高さが極端に小さい場合は、録画範囲を広げるか、ロスレスを選んでください: 2x16: ${errorDetail}`],
+    [fromRust(recording, "Cannot start lossless recording because the destination drive has less than 64 MB free"),
+      "保存先ドライブの空き容量が 64 MB 未満のため、ロスレス録画を開始できません。"],
     [fromRust(recording, "The CLI disconnected before recording could start"), "録画の開始前に CLI の接続が切れました。"],
     [`Could not start recording: ${oldWindows}`, `録画を開始できませんでした: ${oldWindowsJa}`],
     [failedSave, `設定を保存できませんでした: ${errorDetail}`],
@@ -191,7 +203,8 @@ export function checkDiagnostics(assert) {
     [fromRust(lossless, "Could not finalize the audio WAV"), "音声の WAV ファイルを確定できませんでした。"],
     [recovered, `録画に失敗しました: PCM 音声ファイルを確定できませんでした: 残りの PCM 音声を WAV ファイルに書き込めませんでした: ${errorDetail} / WAV の長さが一致しなかったため、動画に記録済みの音声を残しました。 / 動画の保存先: ${video} / 音声の WAV ファイル: ${wav}`],
     [uncSaved, `録画に失敗しました: ${errorDetail} / 動画の保存先: ${unc} / 音声の WAV ファイル: ${unc}.audio.tmp.wav`],
-    [checkWav, `録画に失敗しました: ${errorDetail} / 動画の保存先: ${video} / WAV ファイルの有無を確認してください: ${wav}`],
+    [checkWav, `録画に失敗しました: ${errorDetail} / 一時 WAV ファイルを確認できませんでした。動画の音声が一部またはすべて欠けている可能性があります。 / 動画の保存先: ${video} / WAV ファイルの有無を確認してください: ${wav}`],
+    [wavOnlyFailure, `録画に失敗しました: 一時 WAV ファイルを確認できませんでした。動画の音声が一部またはすべて欠けている可能性があります。 / 動画の保存先: ${video} / WAV ファイルの有無を確認してください: ${wav}`],
     [`Recording failed: ${errorDetail} / Video saved: ${wavLikePath}`, `録画に失敗しました: ${errorDetail} / 動画の保存先: ${wavLikePath}`],
     [losslessFailure, `FLAC 音声の多重化に失敗しました (exit code: 1): ${ffmpegDetail}`],
     [fromRust(lossless, "The audio FLAC mux failed: {error}", fromRust(lossless, "FFmpeg left an empty file")),
