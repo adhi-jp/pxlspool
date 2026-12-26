@@ -803,8 +803,10 @@ With an older FFmpeg the unfinished file is unplayable.
   If it outgrows the 4 GiB limit of standard WAV (about 6 hours and 13 minutes),
   pxlspool finalizes it as RF64. If you need to recover audio from a file
   this large, open it in an application that supports RF64.
-- **Audio at recording boundaries**: about 0.4 seconds at the start and about 0.3 seconds at the end
-  of a recording may have silent audio (the sync between video and audio itself is preserved).
+- **Audio at recording boundaries** can start later than the video while the
+  audio device opens. Start recording before the sound you need and leave
+  a margin after it ends. Audio the device has yet to deliver when you stop
+  is lost. Late delivery can also cause gaps or delay the sound.
 - **Resizing the recording target**: if the target window is resized during a lossless recording,
   the recording ends normally at that point and what was recorded until then is saved. H.264 / HEVC
   keeps recording at the size of the first frame (any growth is cropped, anchored at the top left,

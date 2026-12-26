@@ -495,12 +495,21 @@ struct OpenStream<T> {
     stream: T,
 }
 
+#[derive(Default)]
+struct Received {
+    reopen: bool,
+    // Keep the last good read across a device error. A stop can cut a backlog short.
+    last_packet: Option<Instant>,
+}
+
 struct Capture<S: CaptureSource> {
     source: S,
     stream: Option<OpenStream<S::Stream>>,
     // When to compare the default device next or, without a stream, to open it.
     next_poll: Instant,
     queued_audio: VecDeque<u8>,
+    // Absolute sample positions so a stop can resume a partially sent gap.
+    gap: std::ops::Range<u64>,
     scratch: Vec<u8>,
     first_frame: FirstFrameSignal,
     stop: EndBoundary,
@@ -516,6 +525,7 @@ impl<S: CaptureSource> Capture<S> {
             source,
             stream: None,
             queued_audio: VecDeque::new(),
+            gap: 0..0,
             scratch: Vec::new(),
             first_frame,
             stop,
@@ -546,12 +556,12 @@ impl<S: CaptureSource> Capture<S> {
             if ended {
                 return None;
             }
-            if self.receive(Duration::from_millis(50)) {
+            if self.receive(Duration::from_millis(50)).reopen {
                 self.reopen();
             }
             self.queued_audio.clear();
         };
-        if self.drain_packets() {
+        if self.drain_packets().reopen {
             self.reopen();
         }
         self.queued_audio.clear();
@@ -576,49 +586,66 @@ impl<S: CaptureSource> Capture<S> {
         // An event timeout, slow capture teardown or a device failure must
         // not add extra samples to the recording after the video has stopped.
         let target_samples = elapsed_samples(t0, *self.stop.get().expect("latched video end"));
-        if push_real_audio(
-            sink,
-            &self.stop.at,
-            &mut self.queued_audio,
-            &mut pushed_samples,
-            target_samples,
-            false,
-        ) != PushResult::SinkGone
-        {
+        if self.push_due(sink, &mut pushed_samples, target_samples, false) != PushResult::SinkGone {
             let _ = push_silence(sink, &self.stop.at, &mut pushed_samples, target_samples, false);
         }
     }
 
+    fn push_due(
+        &mut self,
+        sink: &AudioSink,
+        pushed_samples: &mut u64,
+        target: u64,
+        observe_stop: bool,
+    ) -> PushResult {
+        if !self.gap.is_empty() {
+            let result = push_real_audio(
+                sink, &self.stop.at, &mut self.queued_audio, pushed_samples, self.gap.start.min(target), observe_stop,
+            );
+            if result != PushResult::Continue {
+                return result;
+            }
+            let result = push_silence(sink, &self.stop.at, pushed_samples, self.gap.end.min(target), observe_stop);
+            if result != PushResult::Continue {
+                return result;
+            }
+            self.gap = 0..0;
+        }
+        push_real_audio(sink, &self.stop.at, &mut self.queued_audio, pushed_samples, target, observe_stop)
+    }
+
     fn step(&mut self, sink: &AudioSink, t0: Instant, pushed_samples: &mut u64) -> PushResult {
-        let reopen = self.receive(Duration::from_millis(100));
+        let old = (self.queued_audio.len() / BLOCK_ALIGN) as u64;
+        let received = self.receive(Duration::from_millis(100));
         let now = self.source.now();
+        let target_samples = elapsed_samples(t0, now);
+        // Previously queued PCM is due first. Place new sound against its last
+        // read time, even if the next read failed or returned empty after stop.
+        // If stop interrupted the drain, the packets may all be old.
+        let new = (self.queued_audio.len() / BLOCK_ALIGN) as u64 - old;
+        let start = pushed_samples.saturating_add(old);
+        let end = match received.last_packet {
+            Some(at) => elapsed_samples(t0, at).saturating_sub(new),
+            None if new == 0 => target_samples,
+            None => 0,
+        };
+        // Even an interrupted backlog cannot predate the opening of the device.
+        let opened = match &self.stream {
+            Some(open) if new > 0 => elapsed_samples(t0, open.opened_at),
+            _ => 0,
+        };
+        let end = if start.saturating_add(HYSTERESIS_SAMPLES) < end { end } else { start };
+        self.gap = start..end.max(opened);
         if self.stop.observe(now).is_some() {
             return PushResult::StopRequested;
         }
-
-        let target_samples = elapsed_samples(t0, now);
-        let queued_frames = (self.queued_audio.len() / BLOCK_ALIGN) as u64;
-        let silence_target = target_samples.saturating_sub(queued_frames);
-        if pushed_samples.saturating_add(HYSTERESIS_SAMPLES) < silence_target {
-            match push_silence(sink, &self.stop.at, pushed_samples, silence_target, true) {
-                PushResult::Continue => {}
-                result => return result,
-            }
-        }
-        let result = push_real_audio(
-            sink,
-            &self.stop.at,
-            &mut self.queued_audio,
-            pushed_samples,
-            target_samples,
-            true,
-        );
+        let result = self.push_due(sink, pushed_samples, target_samples, true);
         if result != PushResult::Continue {
             return result;
         }
         // Not earlier: after a stall of this thread the queue is long, but all of it is due.
         trim_excess_audio(&mut self.queued_audio);
-        if !reopen {
+        if !received.reopen {
             return result;
         }
 
@@ -636,19 +663,18 @@ impl<S: CaptureSource> Capture<S> {
         push_silence(sink, &self.stop.at, pushed_samples, target_samples, true)
     }
 
-    // Queues the available packets. Returns true when the stream must be (re)opened.
-    fn receive(&mut self, timeout: Duration) -> bool {
+    fn receive(&mut self, timeout: Duration) -> Received {
         let Some(open) = &self.stream else {
             let until_retry = self.next_poll.saturating_duration_since(self.source.now());
             let _ = self.source.wait(None, timeout.min(until_retry));
-            return self.source.now() >= self.next_poll;
+            return Received { reopen: self.source.now() >= self.next_poll, last_packet: None };
         };
         let waited = self.source.wait(Some(&open.stream), timeout);
         // Sound from after a long gap must not fill the end before it.
         self.stop.observe(self.source.now());
         if let Err(error) = waited {
             self.lose_stream(error);
-            return true;
+            return Received { reopen: true, last_packet: None };
         }
         let mut changed = false;
         if self.stop.get().is_none() && self.source.now() >= self.next_poll {
@@ -656,25 +682,35 @@ impl<S: CaptureSource> Capture<S> {
             changed = self.source.default_id().is_ok_and(|id| id != open.id);
             self.next_poll = self.source.now() + DEVICE_POLL_INTERVAL;
         }
-        self.drain_packets() || changed
+        let mut received = self.drain_packets();
+        received.reopen |= changed;
+        received
     }
 
-    // Returns true when the stream failed.
-    fn drain_packets(&mut self) -> bool {
-        let Some(open) = &self.stream else { return false };
+    fn drain_packets(&mut self) -> Received {
+        let Some(open) = &self.stream else { return Received::default() };
+        let mut last_packet = None;
         while self.stop.get().is_none() {
             match self.source.read_packet(&open.stream, &mut self.scratch) {
-                Ok(None) => break,
+                Ok(None) => return Received { reopen: false, last_packet },
                 Ok(Some((length, silent))) => {
+                    // A suspend between reads ends the recording before the new PCM.
+                    let at = self.source.now();
+                    if self.stop.observe(at).is_some() {
+                        break;
+                    }
+                    if length > 0 {
+                        last_packet = Some(at);
+                    }
                     queue_packet(&mut self.queued_audio, &self.scratch[..length], silent, &self.stop.at);
                 }
                 Err(error) => {
                     self.lose_stream(error);
-                    return true;
+                    return Received { reopen: true, last_packet };
                 }
             }
         }
-        false
+        Received::default()
     }
 
     fn lose_stream(&mut self, error: String) {
@@ -1037,6 +1073,145 @@ mod tests {
         push_real_audio(&sink, &stop, &mut queue, &mut pushed, 2, false);
         push_silence(&sink, &stop, &mut pushed, 2, false);
         assert_eq!(*output.lock().unwrap(), [1, 1, 1, 1, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn silence_stays_between_early_and_fresh_pcm_even_when_stop_interrupts_delivery() {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum Case { Idle, Running, FinalRead, StopAfter(u64), PartialDrain, MixedError, LateError, LateStop, Suspend }
+        use Case::*;
+
+        struct Source {
+            case: Case,
+            start: Instant,
+            stop: EndBoundary,
+            ms: Cell<u64>,
+            packet: Cell<Option<(u8, u64)>>,
+        }
+
+        impl CaptureSource for Source {
+            type Stream = ();
+
+            fn now(&self) -> Instant { self.start + Duration::from_millis(self.ms.get()) }
+            fn default_id(&self) -> Result<String, String> { Ok("test".into()) }
+            fn open(&self) -> Result<(String, ()), String> {
+                if matches!(self.case, LateError | LateStop) {
+                    // Video began at 0, but the device has no PCM before 800 ms.
+                    self.ms.set(800);
+                }
+                Ok((self.default_id()?, ()))
+            }
+            fn close(&self, _: ()) {}
+
+            fn wait(&self, stream: Option<&()>, _: Duration) -> Result<(), String> {
+                let (at, packet) = match (self.ms.get(), self.case) {
+                    // Half the first packet will still be queued at the next wake.
+                    (0, _) => (10, Some((A, 20))),
+                    (10, Idle) => (100, None),
+                    (10, Running | FinalRead | MixedError) => (100, Some((B, 10))),
+                    (10, Suspend) => (100, Some((B, 70))),
+                    (10, StopAfter(_)) => (300, Some((B, 120))),
+                    (10, PartialDrain) => (500, Some((B, 100))),
+                    (800, LateError | LateStop) => (810, Some((B, 10))),
+                    (100, MixedError) | (810, LateError) => {
+                        // Stop before the failed device is due for a retry.
+                        assert!(stream.is_none());
+                        self.stop.end(self.now(), None);
+                        return Ok(());
+                    }
+                    (100, Running | Idle) => {
+                        self.stop.end(self.now(), None);
+                        return Ok(());
+                    }
+                    _ => panic!("unexpected wait after stop"),
+                };
+                self.ms.set(at);
+                self.packet.set(packet);
+                Ok(())
+            }
+
+            fn read_packet(&self, _: &(), scratch: &mut Vec<u8>) -> Result<Option<(usize, bool)>, String> {
+                assert!(self.stop.get().is_none());
+                if let Some((tag, ms)) = self.packet.take() {
+                    scratch.clear();
+                    scratch.resize(frames(ms) as usize * BLOCK_ALIGN, tag);
+                    return Ok(Some((scratch.len(), false)));
+                }
+                match (self.ms.get(), self.case) {
+                    (100, MixedError) | (810, LateError) => return Err("read failed".into()),
+                    (100, Suspend) => {
+                        // The first post-sleep packet must not fill the remaining 10 ms.
+                        self.ms.set(60_100);
+                        scratch.fill(A);
+                        return Ok(Some((scratch.len(), false)));
+                    }
+                    (810, LateStop) => {
+                        self.stop.end(self.now(), None);
+                        scratch.fill(A);
+                        return Ok(Some((scratch.len(), false)));
+                    }
+                    (100, FinalRead) => {
+                        // The empty read ends later than both the last PCM and the stop.
+                        self.stop.end(self.start + Duration::from_millis(125), None);
+                        self.ms.set(130);
+                    }
+                    (500, PartialDrain) => {
+                        // The first 100 ms came from a backlog. Stop rejects the next packet.
+                        self.stop.end(self.now(), None);
+                        return Ok(Some((scratch.len(), false)));
+                    }
+                    _ => {}
+                }
+                Ok(None)
+            }
+        }
+
+        // Interrupt the same delivery after the old packet, partway through
+        // the silence, or partway through the fresh PCM.
+        let interrupted = &[(A, 20), (0, 160), (B, 120), (0, 35)];
+        let cases: &[(Case, &[(u8, u64)])] = &[
+            (Idle, &[(A, 20), (0, 80)]),
+            (Running, &[(A, 20), (0, 70), (B, 10)]),
+            (FinalRead, &[(A, 20), (0, 70), (B, 10), (0, 25)]),
+            (StopAfter(20), interrupted),
+            (StopAfter(120), interrupted),
+            (StopAfter(280), interrupted),
+            (PartialDrain, &[(A, 20), (B, 100), (0, 380)]),
+            (MixedError, &[(A, 20), (0, 70), (B, 10)]),
+            (LateError, &[(0, 800), (B, 10)]),
+            (LateStop, &[(0, 800), (B, 10)]),
+            (Suspend, &[(A, 20), (B, 70), (0, 10)]),
+        ];
+        let mut mismatches = Vec::new();
+        for &(case, expected) in cases {
+            let start = Instant::now();
+            let stop = EndBoundary::default();
+            let source = Source { case, start, stop: stop.clone(), ms: Cell::new(0), packet: Cell::new(None) };
+            let mut capture = Capture::new(source, FirstFrameSignal::default(), stop.clone());
+            capture.open().unwrap();
+            let pcm = Arc::new(Mutex::new(Vec::new()));
+            let output = pcm.clone();
+            let sink: AudioSink = Arc::new(move |packet| {
+                let mut bytes = output.lock().unwrap();
+                bytes.extend_from_slice(packet);
+                if matches!(case, StopAfter(ms) if bytes.len() == frames(ms) as usize * BLOCK_ALIGN) {
+                    stop.end(start + Duration::from_millis(335), None);
+                }
+                AudioSinkResult::Sent
+            });
+            capture.record(&sink, start);
+            if case == Suspend {
+                assert_eq!(capture.stop.reason(), Some(SUSPENDED));
+            }
+            let error = matches!(case, MixedError | LateError).then_some("read failed");
+            assert_eq!(capture.first_error.as_deref(), error, "{case:?}");
+            let expected = expected.iter()
+                .flat_map(|&(tag, ms)| std::iter::repeat_n(tag, frames(ms) as usize * BLOCK_ALIGN));
+            if !pcm.lock().unwrap().iter().copied().eq(expected) {
+                mismatches.push(case);
+            }
+        }
+        assert!(mismatches.is_empty(), "unexpected PCM in {mismatches:?}");
     }
 
     #[test]
