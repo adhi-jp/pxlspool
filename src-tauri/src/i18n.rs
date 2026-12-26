@@ -90,6 +90,15 @@ impl Locale {
         format!("{message}\n{detail}")
     }
 
+    pub(crate) fn incomplete_update(self) -> &'static str {
+        match (self, cfg!(windows)) {
+            (Self::En, true) => "A pxlspool update did not finish. Try starting pxlspool again. If that fails, run the latest pxlspool Setup again. If the problem persists, uninstall and reinstall pxlspool.",
+            (Self::Ja, true) => "pxlspool の更新が完了していません。もう一度起動してください。起動できない場合は、最新版のセットアップを再実行してください。それでも直らない場合は、アンインストールしてからインストールし直してください。",
+            (Self::En, false) => "A pxlspool update did not finish. Try starting pxlspool again. If it still fails, extract a fresh archive into a new folder and start pxlspool from there.",
+            (Self::Ja, false) => "pxlspool の更新が完了していません。もう一度起動してください。それでも起動できない場合は、アーカイブを新しいフォルダーに展開し、そこから起動してください。",
+        }
+    }
+
     pub(crate) fn finalize_failed(self, detail: &str) -> String {
         let message = match self {
             Self::En => "Failed to finalize the recording.",

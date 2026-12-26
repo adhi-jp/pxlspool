@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{catch_unwind, panic_any, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -12,7 +12,7 @@ use serde_json::json;
 use tar::EntryType;
 
 use super::files::{Failure, Locked, Stage, CLI};
-use super::start::{begin_on, decide, handed_over, Decision, System};
+use super::start::{begin_on, decide, handed_over, new_arguments, Decision, StartError, System};
 use super::*;
 
 #[cfg(target_os = "linux")]
@@ -193,7 +193,7 @@ fn an_exchange_never_takes_a_name_away_and_changes_the_program_last() {
             });
             order.dedup();
             orders.push((result.is_ok(), order, snapshot(&folder) == files_of(&next)));
-            assert!(installation.area.is_exchanged() && lock.clear().is_ok());
+            assert!(installation.area.is_exchanged().unwrap() && lock.clear().is_ok());
         }
         done.store(true, Ordering::Relaxed);
         let (looks, missing) = reader.join().unwrap();
@@ -201,9 +201,10 @@ fn an_exchange_never_takes_a_name_away_and_changes_the_program_last() {
         assert!(looks > 0);
         for (installed, order, complete) in orders {
             assert!(installed && complete);
-            assert_eq!(order.len(), FILES.len());
+            assert_eq!(order.len(), FILES.len() + 1);
+            assert_eq!(order[0], Path::new(PROGRAM)); // Backup before the first replacement.
             let last = ["ffmpeg.exe", "uninstall.exe", CLI, PROGRAM].map(PathBuf::from);
-            assert_eq!(order[2..], last);
+            assert_eq!(order[3..], last);
         }
     });
     assert_eq!(update_folder(&folder), ["lock"]);
@@ -215,9 +216,22 @@ fn only_programs_are_executable() {
     use std::os::unix::fs::PermissionsExt;
 
     let (folder, installation) = installation();
-    store(&installation).install(&stage(&installation), &mut no_stop).unwrap();
+    let lock = store(&installation);
+    let update = folder.0.join(".update");
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&update) & 0o077, 0);
+    assert_eq!(mode(&update.join("lock")) & 0o077, 0);
+
+    lock.unpack(&version("2.0.0")).unwrap();
+    assert_eq!(mode(&update.join("new")) & 0o077, 0);
+    assert_eq!(mode(&update.join("new/licenses/deep")) & 0o077, 0);
+    assert_eq!(mode(&update.join("new").join(PROGRAM)), 0o755);
+
+    lock.install(&stage(&installation), &mut no_stop).unwrap();
+    assert_eq!(mode(&update.join("old/licenses")) & 0o077, 0);
+    assert_eq!(mode(&update.join("added/licenses/deep/b.txt")) & 0o077, 0);
     for file in FILES {
-        let mode = fs::metadata(folder.0.join(file)).unwrap().permissions().mode() & 0o777;
+        let mode = mode(&folder.0.join(file));
         assert_eq!(mode, if [PROGRAM, CLI].contains(&file) { 0o755 } else { 0o644 }, "{file}");
     }
 }
@@ -256,7 +270,7 @@ fn a_new_attempt_finishes_an_exchange_that_was_stopped_anywhere() {
         let stopped = snapshot(&folder);
         assert_eq!(stopped[PROGRAM], contents("1.0.0", PROGRAM), "step {stop}");
         assert!(stopped.contains_key(CLI));
-        assert!(!installation.area.is_exchanged());
+        assert!(!installation.area.is_exchanged().unwrap());
         lock.install(&stage(&installation), &mut no_stop)
             .unwrap_or_else(|error| panic!("step {stop}: {error}"));
         assert_eq!(snapshot(&folder), files_of("2.0.0"), "step {stop}");
@@ -311,9 +325,9 @@ fn only_a_start_restores_files_after_an_interrupted_exchange() {
         auto_update: &|| false,
         updates_itself: &|| true,
         held: &|| false,
-        run: &|| panic!("updates are off"),
+        run: &|_| panic!("updates are off"),
     };
-    drop(begin_on(&system, &installation, false, false, LOCK_WAIT).unwrap());
+    drop(begin_on(&system, &installation, false, false, false, LOCK_WAIT).unwrap());
     assert_eq!(snapshot(&folder), files_of("1.0.0"));
     updates.forget_if_off(&installation, &off).unwrap();
     assert_eq!(update_folder(&folder), ["lock"]);
@@ -359,6 +373,7 @@ fn an_archive_with_anything_unexpected_is_refused_as_a_whole() {
     ];
     if cfg!(windows) {
         cases.push(("no FFmpeg", without("ffmpeg.exe")));
+        cases.push(("no uninstaller", without("uninstall.exe")));
     } else {
         let mut entries = entries("2.0.0");
         entries[0].2 = b"#!/bin/sh\nexit 1\n".to_vec();
@@ -391,6 +406,34 @@ fn a_prepared_file_that_has_disappeared_stops_the_exchange() {
     assert_eq!(snapshot(&folder), files_of("2.0.0"));
 }
 
+#[test]
+fn a_missing_file_after_any_interruption_cannot_leave_a_mixed_installation() {
+    #[cfg(windows)]
+    let required = [PROGRAM, CLI, "ffmpeg.exe", "uninstall.exe"];
+    #[cfg(target_os = "linux")]
+    let required = [PROGRAM, CLI];
+    for name in required {
+        for stop in 0..2 * FILES.len() {
+            let (folder, installation) = installation();
+            let lock = store(&installation);
+            catch_unwind(AssertUnwindSafe(|| {
+                lock.install(&stage(&installation), &mut stop_at(stop))
+            }))
+            .unwrap_err();
+            drop(lock);
+            let staged = folder.0.join(".update/new").join(name);
+            if !staged.is_file() {
+                continue;
+            }
+            fs::remove_file(staged).unwrap();
+            assert!(starts(&folder, false, false), "missing {name} at step {stop}");
+            assert_eq!(snapshot(&folder), files_of("1.0.0"), "missing {name} at step {stop}");
+            assert!(!starts(&folder, false, false));
+            assert_eq!(snapshot(&folder), files_of("2.0.0"));
+        }
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn the_file_of_a_running_program_can_be_exchanged_and_is_removed_after_its_end() {
@@ -420,6 +463,35 @@ fn the_file_of_a_running_program_can_be_exchanged_and_is_removed_after_its_end()
     assert_eq!(running.wait().unwrap().code(), Some(7));
     lock.clear().unwrap();
     assert_eq!(update_folder(&folder), ["lock"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn rolling_back_an_interrupted_exchange_keeps_the_running_original_program() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let (folder, installation) = installation();
+    fs::copy(std::env::var_os("ComSpec").unwrap(), &installation.program).unwrap();
+    let mut running = Command::new(&installation.program)
+        .args(["/d", "/c", "set /p x=&exit 7"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let lock = store(&installation);
+    catch_unwind(AssertUnwindSafe(|| {
+        lock.install(&stage(&installation), &mut stop_at(FILES.len() * 2 - 1))
+    }))
+    .unwrap_err();
+    assert!(installation.area.program_was_not_replaced().unwrap());
+    let result = lock.put_back(&mut no_stop);
+    running.stdin.take().unwrap().write_all(b"\r\n").unwrap();
+    assert_eq!(running.wait().unwrap().code(), Some(7));
+    result.unwrap();
+    assert_eq!(snapshot(&folder)[CLI], contents("1.0.0", CLI));
+    assert!(!installation.area.has_backups());
 }
 
 #[cfg(windows)]
@@ -489,12 +561,22 @@ fn a_start_installs_only_a_newer_version_while_nobody_runs() {
         ("third attempt", Exchange, Case { stage: Some(("2.0.0", 2, 0)), ..second }),
         ("given up", PutBack, Case { stage: given_up, ..second }),
         ("put back after three starts", PutBack, Case { stage: Some(("2.0.0", 1, 3)), ..second }),
-        ("somebody runs", GoOn, Case { held: true, ..second }),
+        ("somebody runs", Busy, Case { held: true, ..second }),
         ("switched off during the wait", GoOn, Case { wanted: false, ..second }),
         ("another start has exchanged", Run, Case { exchanged: true, ..second }),
+        (
+            "already exchanged with updates off",
+            Run,
+            Case { exchanged: true, wanted: false, ..second },
+        ),
+        (
+            "updated starts never exchange or run again",
+            GoOn,
+            Case { exchanged: true, updated: true, ..second },
+        ),
         ("at its third attempt", Run, Case { stage: given_up, exchanged: true, ..second }),
         ("the new version has cleaned up", Run, Case { stage: None, ..second }),
-        ("and still runs", GoOn, Case { stage: None, held: true, ..second }),
+        ("and still runs", Busy, Case { stage: None, held: true, ..second }),
         ("new version, first look", Lock, Case { locked: false, ..new }),
         ("its first start", Lock, Case { locked: false, updated: true, ..new }),
         ("with updates switched off", Lock, Case { locked: false, wanted: false, ..new }),
@@ -503,7 +585,7 @@ fn a_start_installs_only_a_newer_version_while_nobody_runs() {
         ("first start under the lock", Count, Case { updated: true, ..new }),
         ("a second one beside it", GoOn, Case { held: true, ..new }),
         ("three starts have failed", TakeBack, Case { stage: never_starts, ..new }),
-        ("but it runs", GoOn, Case { stage: never_starts, held: true, ..new }),
+        ("but it runs", Busy, Case { stage: never_starts, held: true, ..new }),
         ("or has run", GoOn, Case { stage: never_starts, old_program: false, ..new }),
     ];
     for (name, expected, case) in cases {
@@ -635,9 +717,16 @@ fn switching_updates_off_ends_a_download_and_deletes_what_is_prepared() {
     assert_eq!(update_folder(&folder), ["lock"]);
 }
 
-// Runs the start of whatever program is in the folder. Returns whether that goes on as the version
-// it is. Otherwise it starts the other one, and a panic stands for its end.
-fn starts(folder: &Folder, updated: bool, held: bool) -> bool {
+// The run function never returns after a successful relaunch.
+#[derive(Debug, PartialEq, Eq)]
+struct Relaunched(bool);
+
+fn start_from_disk(
+    folder: &Folder,
+    updated: bool,
+    restored: bool,
+    held: bool,
+) -> Result<Option<Relaunched>, StartError> {
     let own = String::from_utf8(fs::read(folder.0.join(PROGRAM)).unwrap()).unwrap();
     let own = own.lines().last().unwrap().split(' ').next().unwrap();
     let installation = Installation::at(folder.0.join(PROGRAM), &version(own)).unwrap();
@@ -651,12 +740,21 @@ fn starts(folder: &Folder, updated: bool, held: bool) -> bool {
         auto_update: &|| true,
         updates_itself: &|| true,
         held: &|| held,
-        run: &|| panic!("stopped by the test"),
+        run: &|restored| panic_any(Relaunched(restored)),
     };
-    catch_unwind(AssertUnwindSafe(|| {
-        drop(begin_on(&system, &installation, updated, false, LOCK_WAIT).unwrap())
-    }))
-    .is_ok()
+    match catch_unwind(AssertUnwindSafe(|| {
+        begin_on(&system, &installation, updated, false, restored, LOCK_WAIT)
+    })) {
+        Ok(result) => result.map(|_| None),
+        Err(panic) => match panic.downcast::<Relaunched>() {
+            Ok(relaunch) => Ok(Some(*relaunch)),
+            Err(other) => resume_unwind(other),
+        },
+    }
+}
+
+fn starts(folder: &Folder, updated: bool, held: bool) -> bool {
+    start_from_disk(folder, updated, false, held).unwrap().is_none()
 }
 
 #[test]
@@ -667,7 +765,12 @@ fn a_new_version_whose_starts_all_fail_is_taken_back_and_given_up() {
     assert_eq!(snapshot(&folder), files_of("2.0.0"));
     for start in 1..=3 {
         assert!(starts(&folder, start == 1, false));
-        assert!(starts(&folder, false, true), "beside a running one");
+        let beside_running = start_from_disk(&folder, false, false, true);
+        if start == 3 {
+            assert!(matches!(beside_running, Err(StartError::Busy)));
+        } else {
+            assert!(beside_running.unwrap().is_none());
+        }
         assert_eq!(stage(&installation).starts, start);
     }
     assert_eq!(snapshot(&folder), files_of("2.0.0"));
@@ -680,6 +783,92 @@ fn a_new_version_whose_starts_all_fail_is_taken_back_and_given_up() {
     let updates = Updates::new(None);
     updates.prepare(&installation, &ON).unwrap();
     assert_eq!(*updates.status(), status(Progress::Available, "2.0.0"));
+}
+
+#[test]
+fn never_take_back_a_version_without_a_complete_exchange() {
+    let (folder, installation) = installation();
+    let lock = store(&installation);
+    // The new CLI is in place but the program is still the old one.
+    catch_unwind(AssertUnwindSafe(|| {
+        lock.install(&stage(&installation), &mut stop_at(2 * FILES.len() - 1))
+    }))
+    .unwrap_err();
+    assert!(installation.area.program_was_not_replaced().unwrap());
+    let new = Installation::at(installation.program.clone(), &version("2.0.0")).unwrap();
+    drop(lock);
+    // A stale process for the staged version must not count itself or claim the name.
+    let stale = begin_on(&IDLE_START, &new, true, false, false, LOCK_WAIT);
+    assert!(matches!(stale, Err(StartError::Incomplete(_))));
+    assert_eq!(stage(&installation).starts, 0);
+    assert!(installation.area.program_was_not_replaced().unwrap());
+    assert!(installation.area.is_prepared());
+    assert_eq!(snapshot(&folder)[CLI], contents("2.0.0", CLI));
+    assert!(!starts(&folder, false, false));
+    assert_eq!(snapshot(&folder), files_of("2.0.0"));
+}
+
+#[test]
+fn overwriting_an_unfinished_exchange_by_hand_does_not_enable_a_partial_rollback() {
+    for restoring in [false, true] {
+        let (folder, installation) = installation();
+        let lock = store(&installation);
+        catch_unwind(AssertUnwindSafe(|| {
+            lock.install(&stage(&installation), &mut stop_at(1))
+        }))
+        .unwrap_err();
+        if restoring {
+            catch_unwind(AssertUnwindSafe(|| lock.put_back(&mut stop_at(0)))).unwrap_err();
+        }
+        drop(lock);
+        for (name, bytes) in files_of("2.0.0") {
+            let path = folder.0.join(name);
+            if path.is_file() {
+                fs::remove_file(&path).unwrap();
+            }
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+
+        for _ in 0..4 {
+            assert!(matches!(
+                start_from_disk(&folder, false, false, false),
+                Err(StartError::Incomplete(_))
+            ));
+        }
+        assert_eq!(stage(&installation).starts, 0);
+        assert_eq!(snapshot(&folder), files_of("2.0.0"));
+    }
+}
+
+#[test]
+fn a_delayed_start_of_the_old_version_never_undoes_cleanup() {
+    for starts in [0, 3] {
+        for stop in 0..=6 {
+            let (folder, installation) = installation();
+            let lock = store(&installation);
+            lock.install(&stage(&installation), &mut no_stop).unwrap();
+            if starts > 0 {
+                lock.count_start(&Stage { starts: starts - 1, ..stage(&installation) }).unwrap();
+            }
+            let result = catch_unwind(AssertUnwindSafe(|| lock.clear_in_steps(&mut stop_at(stop))));
+            assert_eq!(result.is_ok(), stop == 6);
+            drop(lock);
+            for updated in [true, false] {
+                for auto in [false, true] {
+                    let system = System {
+                        auto_update: &|| auto,
+                        run: &|_| io::Error::other("cannot relaunch"),
+                        ..IDLE_START
+                    };
+                    let _ = begin_on(&system, &installation, updated, false, false, LOCK_WAIT);
+                    let case = format!("step {stop}, starts {starts}, updated {updated}, auto {auto}");
+                    assert_eq!(snapshot(&folder), files_of("2.0.0"), "{case}");
+                    assert!(!installation.area.has_old_program().unwrap(), "{case}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -696,7 +885,10 @@ fn a_new_version_that_was_set_up_is_never_taken_back() {
         assert_eq!(result.is_ok(), stop == 6);
         drop(lock);
         for _ in 0..4 {
-            assert!(starts(&folder, false, false), "step {stop}");
+            if let Some(relaunch) = start_from_disk(&folder, false, false, false).unwrap() {
+                assert_eq!(relaunch, Relaunched(true));
+                assert!(start_from_disk(&folder, true, true, false).unwrap().is_none());
+            }
         }
         assert_eq!(snapshot(&folder), files_of("2.0.0"), "step {stop}");
         let new = Installation::at(installation.program.clone(), &version("2.0.0")).unwrap();
@@ -709,7 +901,7 @@ fn a_new_version_that_was_set_up_is_never_taken_back() {
     let new = Installation::at(installation.program.clone(), &version("2.0.0")).unwrap();
     let only_told = Host { installs: false, ..ON };
     Updates::new(None).finish(&new, &only_told).unwrap();
-    assert!(!installation.area.has_old_program());
+    assert!(!installation.area.has_old_program().unwrap());
     assert!(folder.0.join(".update/old").join(CLI).exists());
 }
 
@@ -764,6 +956,51 @@ fn a_start_that_cannot_be_counted_goes_on() {
     fs::set_permissions(&update, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(goes_on);
     assert_eq!(stage(&installation).starts, 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_compatible_existing_update_directory_keeps_its_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (folder, installation) = installation();
+    let update = folder.0.join(".update");
+    for mode in [0o755, 0o775] {
+        fs::set_permissions(&folder.0, fs::Permissions::from_mode(mode)).unwrap();
+        if !update.exists() {
+            fs::create_dir(&update).unwrap();
+        }
+        fs::set_permissions(&update, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(installation.area.update_writable().unwrap());
+        drop(installation.area.lock(LOCK_WAIT).unwrap());
+        assert_eq!(fs::metadata(&update).unwrap().permissions().mode() & 0o777, mode);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn broader_update_permissions_prevent_locking_and_ignore_a_restore_marker() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (folder, installation) = installation();
+    let update = folder.0.join(".update");
+    fs::set_permissions(&folder.0, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(update.join("restoring")).unwrap();
+    fs::create_dir(update.join("new")).unwrap();
+    let program = update.join("new").join(PROGRAM);
+    fs::write(&program, "staged program").unwrap();
+    for path in [&update, &update.join("restoring"), &program] {
+        let previous = fs::metadata(path).unwrap().permissions();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(installation.area.update_writable().is_err());
+        assert!(begin_on(&IDLE_START, &installation, false, false, false, Duration::ZERO)
+            .unwrap()
+            .is_none());
+        assert!(installation.area.lock(Duration::ZERO).is_err());
+        assert!(!update.join("lock").exists());
+        assert!(update.join("restoring").is_dir());
+        fs::set_permissions(path, previous).unwrap();
+    }
 }
 
 // Leaves its process id in the folder when it starts.
@@ -917,12 +1154,331 @@ fn a_failed_rollback_preserves_the_remaining_backups_until_the_next_launch() {
         auto_update: &|| false,
         updates_itself: &|| true,
         held: &|| false,
-        run: &|| panic!("already running the old version"),
+        run: &|_| panic!("already running the old version"),
     };
-    drop(begin_on(&system, &installation, true, false, LOCK_WAIT).unwrap());
+    drop(begin_on(&system, &installation, true, false, false, LOCK_WAIT).unwrap());
     assert_eq!(snapshot(&folder), files_of("1.0.0"));
     updates.forget_if_off(&installation, &off).unwrap();
     assert_eq!(update_folder(&folder), ["lock"]);
+}
+
+const IDLE_START: System<'static> = System {
+    auto_update: &|| false,
+    updates_itself: &|| true,
+    held: &|| false,
+    run: &|_| panic!("unexpected relaunch"),
+};
+
+#[test]
+fn a_missing_or_invalid_journal_only_blocks_startup_with_recovery_evidence() {
+    let (folder, installation) = installation();
+    let update = folder.0.join(".update");
+    fs::create_dir_all(update.join("old/licenses")).unwrap();
+    let start = |system| begin_on(system, &installation, false, false, false, LOCK_WAIT);
+    assert!(start(&IDLE_START).unwrap().is_some());
+
+    fs::write(update.join("state.json"), "{").unwrap();
+    assert!(start(&IDLE_START).unwrap().is_some());
+    fs::write(update.join("old/licenses/notice.txt"), "backup").unwrap();
+    assert!(matches!(start(&IDLE_START), Err(StartError::Incomplete(_))));
+    assert!(matches!(
+        start(&System { held: &|| true, ..IDLE_START }),
+        Err(StartError::Busy)
+    ));
+    fs::remove_file(update.join("old/licenses/notice.txt")).unwrap();
+    fs::remove_file(update.join("state.json")).unwrap();
+    fs::create_dir(update.join("restoring")).unwrap();
+    assert!(matches!(start(&IDLE_START), Err(StartError::Incomplete(_))));
+}
+
+#[test]
+fn a_lock_error_blocks_startup_during_a_restore_unless_a_newer_version_was_installed() {
+    let (folder, installation) = installation();
+    let update = folder.0.join(".update");
+    fs::create_dir_all(update.join("lock")).unwrap();
+    let state = update.join("state.json");
+    let start = || begin_on(&IDLE_START, &installation, false, false, false, Duration::ZERO);
+    assert!(start().unwrap().is_none());
+    fs::create_dir(update.join("restoring")).unwrap();
+    fs::write(&state, json!({ "version": "1.0.0", "attempts": 1 }).to_string()).unwrap();
+    assert!(matches!(start(), Err(StartError::Incomplete(_))));
+    fs::write(&state, json!({ "version": "0.9.0", "attempts": 1 }).to_string()).unwrap();
+    assert!(start().unwrap().is_none());
+    assert!(update.join("restoring").is_dir());
+}
+
+#[test]
+fn a_lock_error_blocks_a_partial_exchange_only_when_the_files_show_it() {
+    let (folder, installation) = installation();
+    let update = folder.0.join(".update");
+    for path in ["lock", "new/licenses", "old/licenses", "added"] {
+        fs::create_dir_all(update.join(path)).unwrap();
+    }
+    let staged_file = update.join("new/licenses/notice.txt");
+    fs::write(&staged_file, "new").unwrap();
+    let start = |system| begin_on(system, &installation, false, false, false, Duration::ZERO);
+    assert!(start(&IDLE_START).unwrap().is_none());
+
+    fs::write(update.join("old/licenses/notice.txt"), "old").unwrap();
+    assert!(matches!(start(&IDLE_START), Err(StartError::Incomplete(_))));
+    let held = System { held: &|| true, ..IDLE_START };
+    assert!(matches!(start(&held), Err(StartError::Busy)));
+
+    let state = update.join("state.json");
+    fs::write(&state, "{").unwrap();
+    assert!(matches!(start(&IDLE_START), Err(StartError::Incomplete(_))));
+    fs::remove_dir_all(update.join("old")).unwrap();
+    fs::write(update.join("old"), "not a directory").unwrap();
+    assert!(start(&IDLE_START).unwrap().is_none());
+    fs::write(update.join("added/notice.txt"), "").unwrap();
+    assert!(matches!(start(&IDLE_START), Err(StartError::Incomplete(_))));
+
+    fs::write(&state, json!({ "version": "1.0.0", "attempts": 1 }).to_string()).unwrap();
+    assert!(start(&IDLE_START).unwrap().is_none());
+    fs::write(&state, json!({ "version": "2.0.0", "attempts": 1 }).to_string()).unwrap();
+    assert!(matches!(start(&IDLE_START), Err(StartError::Incomplete(_))));
+    fs::remove_file(staged_file).unwrap();
+    assert!(start(&IDLE_START).unwrap().is_none());
+    fs::remove_file(update.join("old")).unwrap();
+    fs::create_dir(update.join("old")).unwrap();
+    fs::hard_link(&installation.program, update.join("old").join(PROGRAM)).unwrap();
+    assert!(matches!(start(&IDLE_START), Err(StartError::Incomplete(_))));
+    assert!(matches!(start(&held), Err(StartError::Busy)));
+    fs::write(&state, json!({ "version": "1.0.0", "attempts": 1 }).to_string()).unwrap();
+    fs::write(update.join("new").join(PROGRAM), "new program").unwrap();
+    assert!(matches!(start(&IDLE_START), Err(StartError::Incomplete(_))));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_matching_manual_install_marker_allows_a_normal_start_without_the_lock() {
+    let (folder, installation) = installation();
+    let update = folder.0.join(".update");
+    for path in ["lock", "restoring", "new", "old"] {
+        fs::create_dir_all(update.join(path)).unwrap();
+    }
+    fs::write(update.join("new").join(CLI), "new CLI").unwrap();
+    let backup = update.join("old").join(CLI);
+    fs::write(&backup, "old CLI").unwrap();
+    let marker = update.join("installed");
+    let start = |updated| begin_on(&IDLE_START, &installation, updated, false, false, Duration::ZERO);
+    fs::write(&marker, "1.0.0extra").unwrap();
+    assert!(matches!(start(false), Err(StartError::Incomplete(_))));
+    fs::write(&marker, "1.0.0").unwrap();
+    assert!(start(false).unwrap().is_none());
+    assert!(matches!(start(true), Err(StartError::Incomplete(_))));
+    assert!(installation.resume_install_cleanup(true).is_err());
+    assert_eq!(fs::read(marker).unwrap(), b"1.0.0");
+    assert_eq!(fs::read(backup).unwrap(), b"old CLI");
+    assert!(update.join("restoring").is_dir());
+}
+
+#[test]
+fn interrupted_take_back_blocks_both_loaded_versions_until_files_can_be_restored() {
+    let (folder, installation) = installation();
+    let lock = store(&installation);
+    lock.install(&stage(&installation), &mut no_stop).unwrap();
+    lock.count_start(&Stage { starts: 2, ..stage(&installation) }).unwrap();
+    drop(lock);
+    let new = Installation::at(installation.program.clone(), &version("2.0.0")).unwrap();
+    let cli = folder.0.join(CLI);
+    let backup = folder.0.join(".update/old").join(CLI);
+    fs::remove_file(&cli).unwrap();
+    fs::create_dir(&cli).unwrap();
+
+    assert!(matches!(
+        begin_on(&IDLE_START, &new, true, false, false, LOCK_WAIT),
+        Err(StartError::Incomplete(_))
+    ));
+    assert_eq!(fs::read(&installation.program).unwrap(), contents("1.0.0", PROGRAM));
+    for loaded in [&installation, &new] {
+        assert!(matches!(
+            begin_on(&IDLE_START, loaded, true, false, false, LOCK_WAIT),
+            Err(StartError::Incomplete(_))
+        ));
+        assert_eq!(fs::read(&backup).unwrap(), contents("1.0.0", CLI));
+        assert!(installation.area.restoring());
+    }
+
+    fs::remove_dir(cli).unwrap();
+    drop(begin_on(&IDLE_START, &installation, true, false, false, LOCK_WAIT).unwrap());
+    assert_eq!(snapshot(&folder), files_of("1.0.0"));
+}
+
+#[test]
+fn a_delayed_new_process_must_relaunch_the_restored_program_before_claiming_ipc() {
+    let (folder, installation) = installation();
+    let lock = store(&installation);
+    lock.install(&stage(&installation), &mut no_stop).unwrap();
+    lock.count_start(&Stage { starts: 2, ..stage(&installation) }).unwrap();
+    lock.put_back(&mut no_stop).unwrap();
+    drop(lock);
+    let stale = Installation::at(installation.program.clone(), &version("2.0.0")).unwrap();
+    let calls = AtomicU32::new(0);
+    let run = |restored: bool| {
+        assert!(restored);
+        calls.fetch_add(1, Ordering::Relaxed);
+        io::Error::other("could not launch the public program")
+    };
+    let system = System { run: &run, ..IDLE_START };
+    assert!(matches!(
+        begin_on(&system, &stale, true, false, false, LOCK_WAIT),
+        Err(StartError::Incomplete(_))
+    ));
+    let held = System { held: &|| true, ..system };
+    assert!(matches!(
+        begin_on(&held, &stale, true, false, false, LOCK_WAIT),
+        Err(StartError::Busy)
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(snapshot(&folder), files_of("1.0.0"));
+    assert!(start_from_disk(&folder, true, true, false).unwrap().is_none());
+}
+
+#[test]
+fn a_failed_relaunch_only_restores_files_when_the_old_program_is_still_backed_up() {
+    for has_backup in [true, false] {
+        let (folder, installation) = installation();
+        let lock = store(&installation);
+        lock.install(&stage(&installation), &mut no_stop).unwrap();
+        if !has_backup {
+            lock.keep_new_version().unwrap();
+        }
+        drop(lock);
+
+        let system = System {
+            run: &|restored| {
+                assert!(!restored);
+                io::Error::other("could not launch the update")
+            },
+            ..IDLE_START
+        };
+        let result = begin_on(&system, &installation, false, false, false, LOCK_WAIT);
+        if has_backup {
+            assert!(result.unwrap().is_some());
+            assert_eq!(snapshot(&folder), files_of("1.0.0"));
+        } else {
+            assert!(matches!(result, Err(StartError::Incomplete(_))));
+            assert_eq!(snapshot(&folder), files_of("2.0.0"));
+        }
+    }
+}
+
+#[test]
+fn only_a_restore_relaunch_adds_the_restore_argument() {
+    use std::ffi::OsString;
+
+    let args = ["--background", "--restarted", "--updated", "--restored"].map(OsString::from);
+    assert_eq!(new_arguments(&args, false), ["--background", "--updated"].map(OsString::from));
+    assert_eq!(
+        new_arguments(&args, true),
+        ["--background", "--updated", "--restored"].map(OsString::from)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_manual_install_marker_clears_a_restore_even_with_a_newer_stage() {
+    let (folder, installation) = installation();
+    let lock = store(&installation);
+    fs::create_dir(folder.0.join(".update/restoring")).unwrap();
+    drop(lock);
+
+    let marker = folder.0.join(".update/installed");
+    fs::write(&marker, "1.0.0").unwrap();
+    let start = |system| begin_on(system, &installation, false, false, false, LOCK_WAIT);
+    assert!(matches!(
+        start(&System { held: &|| true, ..IDLE_START }),
+        Err(StartError::Busy)
+    ));
+    let invalid_backup = folder.0.join(".update/old").join(PROGRAM);
+    fs::create_dir_all(&invalid_backup).unwrap();
+    assert!(start(&IDLE_START).unwrap().is_some());
+    assert!(marker.exists());
+    assert_eq!(stage(&installation).version, version("2.0.0"));
+    fs::remove_dir(invalid_backup).unwrap();
+
+    drop(start(&IDLE_START).unwrap());
+    assert_eq!(snapshot(&folder), files_of("1.0.0"));
+    assert_eq!(update_folder(&folder), ["lock"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_manual_install_can_start_while_a_backup_or_marker_is_in_use() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    for block_marker in [false, true] {
+        let (folder, installation) = installation();
+        drop(store(&installation));
+        let update = folder.0.join(".update");
+        let backup = update.join("old").join(CLI);
+        fs::create_dir(backup.parent().unwrap()).unwrap();
+        fs::write(&backup, "older CLI").unwrap();
+        fs::create_dir(update.join("restoring")).unwrap();
+        let marker = update.join("installed");
+        fs::write(&marker, "1.0.0").unwrap();
+
+        let in_use = if block_marker { &marker } else { &backup };
+        let busy = File::options().read(true).share_mode(FILE_SHARE_READ).open(in_use).unwrap();
+        let startup =
+            begin_on(&IDLE_START, &installation, false, false, false, LOCK_WAIT).unwrap().unwrap();
+        assert!(matches!(
+            installation.area.lock(Duration::ZERO),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(startup);
+        assert_eq!(fs::read(&marker).unwrap(), b"1.0.0");
+        assert_eq!(backup.exists(), !block_marker);
+        assert_eq!(installation.area.stage().is_some(), !block_marker);
+
+        assert!(!installation.resume_install_cleanup(false).unwrap());
+        assert!(installation.resume_install_cleanup(true).is_err());
+        assert!(marker.exists());
+        drop(busy);
+
+        assert!(installation.resume_install_cleanup(true).unwrap());
+        assert_eq!(update_folder(&folder), ["lock"]);
+        assert_eq!(snapshot(&folder), files_of("1.0.0"));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn checking_for_manual_install_cleanup_does_not_create_an_update_folder() {
+    let (folder, installation) = installation();
+    for installs in [false, true] {
+        assert!(installation.resume_install_cleanup(installs).unwrap());
+        assert!(!folder.0.join(".update").exists());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn an_unrelated_install_marker_does_not_discard_the_stage() {
+    for (bytes, updated) in [(b"1.0.0extra".as_slice(), false), (b"2.0.0", false), (b"1.0.0", true)] {
+        let (folder, installation) = installation();
+        drop(store(&installation));
+        let marker = folder.0.join(".update/installed");
+        fs::write(&marker, bytes).unwrap();
+
+        let held = System { held: &|| true, ..IDLE_START };
+        assert!(matches!(
+            begin_on(&held, &installation, updated, false, false, LOCK_WAIT),
+            Err(StartError::Busy)
+        ));
+        assert_eq!(fs::read(&marker).unwrap(), bytes);
+        if !updated {
+            assert!(!installation.resume_install_cleanup(true).unwrap());
+            assert_eq!(fs::read(&marker).unwrap(), bytes);
+        }
+
+        drop(begin_on(&IDLE_START, &installation, updated, false, false, LOCK_WAIT).unwrap());
+        assert!(!marker.exists());
+        assert_eq!(stage(&installation).version, version("2.0.0"));
+        assert_eq!(snapshot(&folder), files_of("1.0.0"));
+    }
 }
 
 #[test]
@@ -967,14 +1523,14 @@ fn even_a_start_without_a_stage_holds_the_lock_until_the_claim() {
         updates_itself: &|| true,
         auto_update: &|| panic!("no state"),
         held: &|| panic!("probed the name"),
-        run: &|| panic!("ran the other version"),
+        run: &|_| panic!("ran the other version"),
     };
-    let start = |restarted| begin_on(&system, &installation, false, restarted, Duration::ZERO);
-    let guard = start(false).unwrap().unwrap();
-    assert!(matches!(start(false), Err(start::Busy)));
-    assert!(matches!(start(true), Err(start::Busy)));
+    let start = |restarted, wait| begin_on(&system, &installation, false, restarted, false, wait);
+    let guard = start(false, LOCK_WAIT).unwrap().unwrap();
+    assert!(matches!(start(false, Duration::ZERO), Err(StartError::Busy)));
+    assert!(matches!(start(true, Duration::ZERO), Err(StartError::Busy)));
     drop(guard);
-    assert!(start(false).unwrap().is_some());
+    assert!(start(false, LOCK_WAIT).unwrap().is_some());
 }
 
 #[test]

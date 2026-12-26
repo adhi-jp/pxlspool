@@ -5,6 +5,8 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -23,7 +25,7 @@ pub const CLI: &str = "pxlspool-cli.exe";
 #[cfg(target_os = "linux")]
 pub const CLI: &str = "pxlspool-cli";
 #[cfg(windows)]
-const REQUIRED: &[&str] = &[PROGRAM, CLI, "ffmpeg.exe"];
+const REQUIRED: &[&str] = &[PROGRAM, CLI, "ffmpeg.exe", "uninstall.exe"];
 #[cfg(target_os = "linux")]
 const REQUIRED: &[&str] = &[PROGRAM, CLI];
 #[cfg(windows)]
@@ -33,12 +35,14 @@ const SYSTEM: &str = "linux-x64";
 
 const FOLDER: &str = ".update";
 const STATE: &str = "state.json";
+#[cfg(windows)]
+const INSTALLED: &str = "installed";
 const ARCHIVE: &str = "archive.tar.gz";
 // Being written, or the old program that is no longer needed.
 const PART: &str = "part";
 // Being unpacked, or no longer needed.
 const UNPACK: &str = "unpack";
-// Complete when it appears. An exchange moves its files out, so without files it is done.
+// Complete when it appears. An exchange moves its files out, ending with the program.
 const NEW: &str = "new";
 // Renamed from NEW before restoring the first file. Its presence prevents cleanup.
 const RESTORING: &str = "restoring";
@@ -120,6 +124,47 @@ pub struct Area {
     pub skip_probe: bool,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct StoragePermissions {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl From<&fs::Metadata> for StoragePermissions {
+    fn from(metadata: &fs::Metadata) -> Self {
+        Self { uid: metadata.uid(), gid: metadata.gid(), mode: metadata.mode() }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl StoragePermissions {
+    fn allows(self, entry: Self) -> bool {
+        let writable = entry.mode & 0o022;
+        let allowed = if self.mode & 0o1000 != 0 { 0 } else { self.mode & 0o022 };
+        entry.uid == self.uid
+            && writable & !allowed == 0
+            && (writable & 0o020 == 0 || entry.gid == self.gid)
+    }
+
+    fn check(self, path: &Path, writable: bool) -> io::Result<Option<fs::Metadata>> {
+        match fs::symlink_metadata(path) {
+            Ok(entry) if !entry.file_type().is_symlink() && self.allows(Self::from(&entry)) => {
+                Ok(Some(entry))
+            }
+            Ok(_) => Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("Update storage has unexpected ownership, permissions or type: {}", path.display()),
+            )),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) if !writable && error.kind() == ErrorKind::PermissionDenied => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 impl Area {
     pub fn new(installation: PathBuf) -> Self {
         Self {
@@ -139,6 +184,33 @@ impl Area {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn update_writable(&self) -> io::Result<bool> {
+        let installation = fs::metadata(&self.installation)?;
+        if !installation.is_dir() {
+            return Err(io::Error::other("The installation is not a directory"));
+        }
+        let permissions = StoragePermissions::from(&installation);
+        let writable = permissions.uid == rustix::process::geteuid().as_raw();
+        let Some(update) = permissions.check(&self.at(""), writable)? else {
+            return Ok(writable);
+        };
+        if !update.is_dir() {
+            return Err(io::Error::other("The update storage is not a directory"));
+        }
+        for name in ["lock", STATE, ARCHIVE, PART, UNPACK, NEW, RESTORING, OLD, ADDED] {
+            let path = self.at(name);
+            let entry = permissions.check(&path, writable)?;
+            // Only these programs in the prepared and backup directories can become executable.
+            if matches!(name, NEW | OLD) && entry.is_some_and(|entry| entry.is_dir()) {
+                for program in [PROGRAM, CLI] {
+                    let _ = permissions.check(&path.join(program), writable)?;
+                }
+            }
+        }
+        Ok(writable)
+    }
+
     pub fn stage(&self) -> Option<Stage> {
         check_directory(&self.at("")).ok()?;
         check_file(&self.at(STATE)).ok()?;
@@ -146,7 +218,51 @@ impl Area {
     }
 
     pub fn restoring(&self) -> bool {
-        self.at(RESTORING).try_exists().unwrap_or(true)
+        self.restore_marker_exists().unwrap_or(true)
+    }
+
+    pub fn restore_marker_exists(&self) -> io::Result<bool> {
+        self.at(RESTORING).try_exists()
+    }
+
+    #[cfg(windows)]
+    pub fn has_installed_marker(&self) -> io::Result<bool> {
+        match metadata(&self.at(INSTALLED)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn installed_version_matches(&self, own: &Version) -> io::Result<Option<bool>> {
+        let path = self.at(INSTALLED);
+        check_file(&path)?;
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let version = own.to_string();
+        let mut marker = Vec::new();
+        file.take(version.len() as u64 + 1).read_to_end(&mut marker)?;
+        Ok(Some(marker == version.as_bytes()))
+    }
+
+    pub fn has_backup_files(&self) -> io::Result<bool> {
+        let old = files_below(&self.at(OLD));
+        if old.as_ref().is_ok_and(|files| !files.is_empty()) {
+            return Ok(true);
+        }
+        let added = files_below(&self.at(ADDED));
+        if added.as_ref().is_ok_and(|files| !files.is_empty()) {
+            return Ok(true);
+        }
+        old.and(added).map(|_| false)
+    }
+
+    pub fn new_exists(&self) -> io::Result<bool> {
+        self.at(NEW).try_exists()
     }
 
     pub fn has_backups(&self) -> bool {
@@ -158,21 +274,57 @@ impl Area {
         files_below(&self.at(NEW)).is_ok_and(|files| !files.is_empty())
     }
 
-    pub fn is_exchanged(&self) -> bool {
-        self.at(NEW).is_dir() && files_below(&self.at(NEW)).is_ok_and(|files| files.is_empty())
+    // A rollback renames the directory but leaves the uninstalled files in it.
+    // A complete exchange leaves that directory empty.
+    pub fn is_exchanged(&self) -> io::Result<bool> {
+        let remaining = if self.restore_marker_exists()? { self.at(RESTORING) } else { self.at(NEW) };
+        Ok(remaining.try_exists()? && files_below(&remaining)?.is_empty())
     }
 
     // Whether the version before this one can be put back.
-    pub fn has_old_program(&self) -> bool {
-        self.at(OLD).join(PROGRAM).exists()
+    pub fn has_old_program(&self) -> io::Result<bool> {
+        let path = self.at(OLD).join(PROGRAM);
+        match metadata(&path) {
+            Ok(entry) if entry.is_file() => Ok(true),
+            Ok(_) => Err(io::Error::other(format!("{} is not a regular file", path.display()))),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    // The last staged file can disappear without ever having replaced the program.
+    pub fn program_was_not_replaced(&self) -> io::Result<bool> {
+        if !self.has_old_program()? {
+            return Ok(false);
+        }
+        check_directory(&self.at(OLD))?;
+        same_file(&self.at(OLD).join(PROGRAM), &self.installation.join(PROGRAM))
     }
 
     pub fn lock(&self, wait: Duration) -> io::Result<Locked> {
+        #[cfg(target_os = "linux")]
+        {
+            let read_only = || {
+                io::Error::new(ErrorKind::PermissionDenied, "The installation belongs to another user")
+            };
+            if !self.update_writable()? {
+                return Err(read_only());
+            }
+            if !self.at("").try_exists()? {
+                match create_private_dir(&self.at(""), false) {
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                    result => result?,
+                }
+                if !self.update_writable()? {
+                    return Err(read_only());
+                }
+            }
+        }
+        #[cfg(windows)]
         fs::create_dir_all(self.at(""))?;
         check_directory(&self.at(""))?;
         check_file(&self.at("lock"))?;
-        let file =
-            OpenOptions::new().create(true).truncate(false).write(true).open(self.at("lock"))?;
+        let file = private_file_options().create(true).truncate(false).open(self.at("lock"))?;
         let end = Instant::now() + wait;
         loop {
             match file.try_lock() {
@@ -228,7 +380,19 @@ impl Locked {
         self.save(&Stage { starts: stage.starts + 1, ..stage.clone() })
     }
 
-    // Only after a later version was installed by hand.
+    #[cfg(windows)]
+    pub fn remove_installed_marker(&self) -> io::Result<()> {
+        remove(&self.area.at(INSTALLED))
+    }
+
+    #[cfg(windows)]
+    pub fn finish_manual_install(&self) -> io::Result<()> {
+        self.discard_restore()?;
+        self.clear()?;
+        self.remove_installed_marker()
+    }
+
+    // Only when the public files are known to be from the manual installation.
     pub fn discard_restore(&self) -> io::Result<()> {
         remove(&self.area.at(RESTORING))
     }
@@ -239,7 +403,7 @@ impl Locked {
         if self.area.restoring() {
             return Err(io::Error::other("The previous version is still being restored"));
         }
-        if self.area.has_old_program() {
+        if self.area.has_old_program()? {
             check_directory(&self.area.at(OLD))?;
             let program = Path::new(OLD).join(PROGRAM);
             replace(&self.area.at("").join(&program), &self.area.at(PART))?;
@@ -278,13 +442,24 @@ impl Locked {
 
     pub fn clear_in_steps(&self, step: Step) -> io::Result<()> {
         self.keep_new_version()?;
-        step(Path::new(NEW))?;
-        self.discard_new()?;
-        for name in [OLD, ADDED, ARCHIVE, PART, STATE] {
+        // Leave the empty directory as proof of a completed exchange while backups
+        // or the archive remain. A delayed start of the previous version still reads it.
+        // A partial or unused preparation must disappear before its backups.
+        let exchanged = self.area.is_exchanged()?;
+        if !exchanged {
+            step(Path::new(NEW))?;
+            self.discard_new()?;
+        }
+        for name in [OLD, ADDED, ARCHIVE, PART] {
             step(Path::new(name))?;
             remove(&self.area.at(name))?;
         }
-        Ok(())
+        if exchanged {
+            step(Path::new(NEW))?;
+            self.discard_new()?;
+        }
+        step(Path::new(STATE))?;
+        remove(&self.area.at(STATE))
     }
 
     // Takes the name away first, because a folder that is only partly deleted looks like an exchange
@@ -316,7 +491,7 @@ impl Locked {
         check_file(&self.area.at(ARCHIVE))?;
         let archive = io::BufReader::new(File::open(self.area.at(ARCHIVE))?);
         let folder = self.area.at(UNPACK);
-        fs::create_dir(&folder)?;
+        create_private_dir(&folder, false)?;
         let check = || if idle() { Ok(()) } else { Err(Failure::Interrupted) };
         self.extract(archive, &format!("pxlspool-{version}-{SYSTEM}"), &folder, &check)?;
         check()?;
@@ -352,17 +527,21 @@ impl Locked {
         })
     }
 
-    // Goes on where a stopped exchange ended: a file that no longer waits is done, and a link that
-    // exists already holds the old file.
+    // A backup can be a second name for the public file until the replacement succeeds.
     fn exchange(&self, step: Step) -> io::Result<()> {
         let [new, old, added] = [NEW, OLD, ADDED].map(|name| self.area.at(name));
+        // Check exactly the files we will rename. If one disappears after this
+        // listing, its rename must fail instead of silently skipping it.
+        let mut files = files_below(&new)?;
         for name in REQUIRED {
-            // A virus scanner can take a file away.
-            if !new.join(name).exists() && !old.join(name).exists() {
+            // A virus scanner can take a file away, even after its backup was made.
+            if !files.iter().any(|file| file == Path::new(name))
+                && (!old.join(name).try_exists()?
+                    || same_file(&old.join(name), &self.area.installation.join(name))?)
+            {
                 return Err(io::Error::other(format!("{name} is missing in the prepared update")));
             }
         }
-        let mut files = files_below(&new)?;
         // Refuse redirected or non-file destinations before replacing anything. A backup
         // of a link would prevent the rollback from reading the rest of the backups.
         for file in &files {
@@ -370,19 +549,27 @@ impl Locked {
             check_target(&self.area.at(""), &Path::new(OLD).join(file))?;
             check_target(&self.area.at(""), &Path::new(ADDED).join(file))?;
         }
+        // Make the program's backup before the first change. It tells a later start
+        // whether the exchange finished even if the last staged file disappears.
+        step(Path::new(PROGRAM))?;
+        link(&self.area.installation.join(PROGRAM), &old.join(PROGRAM))?;
+        sync_folders(&self.area.at(""), &[Path::new(OLD).join(PROGRAM)])?;
         files.sort_by_key(|file| order(file));
         for file in &files {
             let public = self.area.installation.join(file);
-            step(file)?;
-            let backup = if public.try_exists()? {
-                link(&public, &old.join(file))?;
-                OLD
-            } else {
-                create_parent(&added.join(file))?;
-                File::create(added.join(file))?;
-                ADDED
-            };
-            sync_folders(&self.area.at(""), &[Path::new(backup).join(file)])?;
+            if file != Path::new(PROGRAM) {
+                step(file)?;
+                let backup = if public.try_exists()? {
+                    link(&public, &old.join(file))?;
+                    OLD
+                } else {
+                    let marker = added.join(file);
+                    create_private_parent(&marker)?;
+                    private_file_options().create(true).truncate(true).open(marker)?;
+                    ADDED
+                };
+                sync_folders(&self.area.at(""), &[Path::new(backup).join(file)])?;
+            }
             step(file)?;
             create_parent(&public)?;
             replace(&new.join(file), &public)?;
@@ -457,13 +644,15 @@ impl Locked {
             }
             let target = folder.join(path);
             match entry.header().entry_type() {
-                EntryType::Directory => fs::create_dir_all(target)?,
+                EntryType::Directory => create_private_dir(&target, true)?,
                 EntryType::Regular => {
                     self.check_space(entry.size(), false)?;
-                    create_parent(&target)?;
+                    create_private_parent(&target)?;
                     let program = [PROGRAM, CLI].iter().any(|name| path == Path::new(name));
-                    let mut file =
-                        File::create_new(&target).map_err(|error| match error.kind() {
+                    let mut file = private_file_options()
+                        .create_new(true)
+                        .open(&target)
+                        .map_err(|error| match error.kind() {
                             ErrorKind::AlreadyExists => {
                                 refused(format!("{} occurs twice", name.display()))
                             }
@@ -657,8 +846,50 @@ fn create_parent(path: &Path) -> io::Result<()> {
     path.parent().map_or(Ok(()), fs::create_dir_all)
 }
 
+fn create_private_dir(path: &Path, recursive: bool) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(target_os = "linux")]
+    builder.mode(0o700);
+    builder.recursive(recursive).create(path)
+}
+
+fn create_private_parent(path: &Path) -> io::Result<()> {
+    path.parent().map_or(Ok(()), |parent| create_private_dir(parent, true))
+}
+
+fn private_file_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(target_os = "linux")]
+    options.mode(0o600);
+    options
+}
+
+#[cfg(target_os = "linux")]
+fn same_file(first: &Path, second: &Path) -> io::Result<bool> {
+    let first = metadata(first)?;
+    let second = metadata(second)?;
+    Ok((first.dev(), first.ino()) == (second.dev(), second.ino()))
+}
+
+#[cfg(windows)]
+fn same_file(first: &Path, second: &Path) -> io::Result<bool> {
+    use crate::recording::FileIdentity;
+
+    let identify = |path: &Path| {
+        FileIdentity::read(&File::open(path)?)
+            .ok_or_else(|| io::Error::other(format!("Could not identify {}", path.display())))
+    };
+    let first = identify(first)?;
+    let second = identify(second)?;
+    if std::mem::discriminant(&first) != std::mem::discriminant(&second) {
+        return Err(io::Error::other("Could not compare the file identifiers"));
+    }
+    Ok(first == second)
+}
+
 fn link(file: &Path, link: &Path) -> io::Result<()> {
-    create_parent(link)?;
+    create_private_parent(link)?;
     match fs::hard_link(file, link) {
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
         result => result,
@@ -692,7 +923,7 @@ fn remove(path: &Path) -> io::Result<()> {
 }
 
 fn write_synced(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let mut file = File::create_new(path)?;
+    let mut file = private_file_options().create_new(true).open(path)?;
     file.write_all(contents)?;
     sync_file(file, false)
 }
@@ -723,4 +954,25 @@ fn sync_folders(root: &Path, files: &[PathBuf]) -> io::Result<()> {
 #[cfg(windows)]
 fn sync_folders(_root: &Path, _files: &[PathBuf]) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod storage_tests {
+    use super::StoragePermissions;
+
+    #[test]
+    fn storage_permissions_follow_the_installation_owner_and_writers() {
+        let parent = StoragePermissions { uid: 1000, gid: 100, mode: 0o775 };
+        assert!(parent.allows(StoragePermissions { mode: 0o755, ..parent }));
+        assert!(parent.allows(StoragePermissions { mode: 0o775, ..parent }));
+        assert!(!parent.allows(StoragePermissions { mode: 0o777, ..parent }));
+        assert!(!parent.allows(StoragePermissions { uid: 1001, ..parent }));
+        assert!(!parent.allows(StoragePermissions { gid: 101, ..parent }));
+        assert!(parent.allows(StoragePermissions { gid: 101, mode: 0o755, ..parent }));
+
+        let sticky = StoragePermissions { mode: 0o1777, ..parent };
+        assert!(sticky.allows(StoragePermissions { mode: 0o755, ..parent }));
+        assert!(!sticky.allows(StoragePermissions { mode: 0o775, ..parent }));
+        assert!(!sticky.allows(StoragePermissions { mode: 0o757, ..parent }));
+    }
 }

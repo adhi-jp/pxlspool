@@ -407,14 +407,24 @@ pub fn run() {
     let identifier = &context.config().identifier;
     let installation =
         update::Installation::find(context.config(), &context.package_info().version);
-    let Ok(update_lock) = installation.as_ref().map_or(Ok(None), |installation| {
+    let update_lock = match installation.as_ref().map_or(Ok(None), |installation| {
         update::start::begin(installation, &arguments, || settings::auto_update_at_launch(identifier))
-    }) else {
-        // A concurrent exchange still owns the installation. Never claim its name.
-        if !background {
-            handle_handoff(identifier, ipc::show_current_instance());
+    }) {
+        Ok(lock) => lock,
+        Err(update::start::StartError::Busy) => {
+            if !background {
+                handle_handoff(identifier, ipc::show_current_instance());
+            }
+            return;
         }
-        return;
+        Err(update::start::StartError::Incomplete(detail)) => {
+            let message = i18n::launch_locale(identifier).incomplete_update();
+            log_error!("{message}\n{detail}");
+            if !background {
+                show_error_message(message);
+            }
+            std::process::exit(1);
+        }
     };
     let claim = ipc::listen();
     drop(update_lock);

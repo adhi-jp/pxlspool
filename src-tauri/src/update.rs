@@ -64,6 +64,22 @@ impl Installation {
     fn updates_itself(&self) -> bool {
         is_unpacked_archive(&self.program)
     }
+
+    #[cfg(windows)]
+    fn resume_install_cleanup(&self, installs: bool) -> std::io::Result<bool> {
+        if !self.area.has_installed_marker()? {
+            return Ok(true);
+        }
+        if !installs {
+            return Ok(false);
+        }
+        let lock = self.area.lock(LOCK_WAIT)?;
+        if self.area.installed_version_matches(&self.version)? != Some(true) {
+            return Ok(false);
+        }
+        lock.finish_manual_install()?;
+        Ok(true)
+    }
 }
 
 fn has_public_key(config: &tauri::Config) -> bool {
@@ -151,6 +167,20 @@ impl Updates {
 
     // Returns how long to wait until the next round.
     fn round(&self, installation: &Installation, host: &Host, updater: &Updater) -> Duration {
+        #[cfg(windows)]
+        if !installation.resume_install_cleanup(host.installs).unwrap_or_else(|error| {
+            log_error!("Could not clean up after the manual installation: {error}");
+            false
+        }) {
+            return self.manual_round(installation, host, updater, RETRY_INTERVAL);
+        }
+        #[cfg(target_os = "linux")]
+        if !host.installs || !installation.area.update_writable().unwrap_or_else(|error| {
+            log_error!("Ignoring the update storage: {error}");
+            false
+        }) {
+            return self.manual_round(installation, host, updater, CHECK_INTERVAL);
+        }
         let result = self.finish(installation, host).and_then(|()| {
             if (host.auto_update)() { self.check(installation, host, updater) } else { Ok(()) }
         });
@@ -162,6 +192,33 @@ impl Updates {
                 RETRY_INTERVAL
             }
         }
+    }
+
+    // A manual check bypasses every operation that uses the local update transaction.
+    fn manual_round(
+        &self,
+        installation: &Installation,
+        host: &Host,
+        updater: &Updater,
+        interval: Duration,
+    ) -> Duration {
+        let mut status = self.status();
+        if status.as_ref().is_some_and(|status| status.state == Progress::Ready) {
+            *status = None;
+        }
+        drop(status);
+        let mut wait = interval;
+        if (host.auto_update)() {
+            let manual = Host { installs: false, ..*host };
+            if let Err(error) = self.check(installation, &manual, updater) {
+                log_error!("Could not check for updates: {error}");
+                wait = RETRY_INTERVAL;
+            }
+        }
+        if !(host.auto_update)() {
+            *self.status() = None;
+        }
+        wait
     }
 
     // Removes what an installed update has left. The program that installed it, and the CLI that
@@ -223,7 +280,7 @@ impl Updates {
         }
         // Prepare an earlier download offline. A retryable failure must not prevent
         // discovery of a newer release that could replace it.
-        let prepared = self.prepare(installation, host);
+        let prepared = if host.installs { self.prepare(installation, host) } else { Ok(()) };
         let Some(found) = self.unless_switched_off(host, updater.check()) else { return Ok(()) };
         let Some(update) = found.map_err(text)? else {
             if !host.installs || area.stage().is_none() {
