@@ -2844,7 +2844,6 @@
     border-radius: 50%;
     flex: none;
     background: var(--danger);
-    animation: recording-pulse 1.2s ease-in-out infinite;
   }
 
   .saved-row {
@@ -2911,17 +2910,6 @@
     line-height: 20px;
     overflow-wrap: anywhere;
     animation: state-enter 160ms ease-out;
-  }
-
-  @keyframes recording-pulse {
-    0%,
-    100% {
-      opacity: 1;
-    }
-
-    50% {
-      opacity: 0.55;
-    }
   }
 
   @keyframes state-enter {
@@ -3094,11 +3082,6 @@
     button,
     .segment-face {
       transition-duration: 0.01ms;
-    }
-
-    .dot {
-      animation: none;
-      opacity: 1;
     }
 
     .saved-row,
