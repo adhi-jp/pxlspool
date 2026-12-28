@@ -283,15 +283,25 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
         fs::create_dir_all(parent)
             .map_err(|error| format!("Could not create the settings folder: {error}"))?;
     }
-    let contents = serde_json::to_vec_pretty(settings)
-        .map_err(|error| format!("Could not convert the settings to JSON: {error}"))?;
+    let convert_error = |error| format!("Could not convert the settings to JSON: {error}");
+    let old = read_object(path);
+    let unreadable = old.is_none() && path.exists();
+    // A newer version may have written fields that this one does not know. Keep them for it.
+    let mut fields = old.unwrap_or_default();
+    // This field is left out when it is unset.
+    fields.remove("video_bitrate_kbps");
+    let known: Map<String, Value> = serde_json::to_value(settings)
+        .and_then(serde_json::from_value)
+        .map_err(convert_error)?;
+    fields.extend(known);
+    let contents = serde_json::to_vec_pretty(&fields).map_err(convert_error)?;
     let mut temporary_path = path.as_os_str().to_os_string();
     temporary_path.push(".tmp");
     let temporary_path = PathBuf::from(temporary_path);
     fs::write(&temporary_path, contents)
         .map_err(|error| format!("Could not save the settings: {error}"))?;
     // The unreadable settings may have been written by hand, so do not overwrite them.
-    if path.exists() && read_object(path).is_none() {
+    if unreadable {
         fs::rename(path, broken_path(path))
             .map_err(|error| format!("Could not save the settings: {error}"))?;
     }
@@ -616,6 +626,25 @@ mod tests {
             }
         }
         fs::remove_file(broken_path(&path)).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn save_keeps_the_fields_of_a_newer_version() {
+        let path = temporary_settings_path("newer-version");
+        let newer = serde_json::json!({
+            "fps": 30, "video_bitrate_kbps": 12_000, "added_later": { "mode": "new" },
+        });
+        fs::write(&path, serde_json::to_vec(&newer).unwrap()).unwrap();
+        let settings = Settings { fps: 60, video_bitrate_kbps: None, ..load(&path) };
+        save(&path, &settings).unwrap();
+
+        let mut expected = serde_json::to_value(&settings).unwrap();
+        expected["added_later"] = newer["added_later"].clone();
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, expected);
+        assert_eq!(load(&path), settings);
+        assert!(!broken_path(&path).exists());
         fs::remove_file(path).unwrap();
     }
 
