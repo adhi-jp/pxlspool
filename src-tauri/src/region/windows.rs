@@ -11,6 +11,7 @@ use windows_capture::monitor::Monitor;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WAIT_OBJECT_0, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmFlush, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
+    DWMWA_TRANSITIONS_FORCEDISABLED,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC,
@@ -282,9 +283,27 @@ unsafe extern "system" fn display_subclass(
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
+// Windows reports a window as minimized before its minimize animation ends.
+pub(super) fn set_transitions(hwnd: HWND, enabled: bool) -> Result<(), String> {
+    let disabled = i32::from(!enabled);
+    // SAFETY: the value is a BOOL of the given size, and a stale handle only makes the call fail.
+    let status = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            std::ptr::addr_of!(disabled).cast(),
+            size_of::<i32>() as u32,
+        )
+    };
+    if status < 0 {
+        return Err(format!("DwmSetWindowAttribute failed (HRESULT 0x{:08X})", status as u32));
+    }
+    Ok(())
+}
+
 pub(super) fn snapshot(x: i32, y: i32, width: u32, height: u32) -> Result<Snapshot, String> {
     let _dpi = PhysicalDpi::enter()?;
-    // The caller has already confirmed minimization and has yet to open the selection overlay.
+    // The caller has waited for the main window to minimize and has yet to show the selection overlay.
     flush_compositor()?;
     let dc = unsafe { GetDC(null_mut()) };
     if dc.is_null() {

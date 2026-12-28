@@ -6,7 +6,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{
@@ -423,8 +423,11 @@ pub async fn select_region(
     let restore = monitor.is_ok();
     let result = match monitor {
         Ok((position, size)) => {
+            #[cfg(windows)]
+            set_main_window_transitions(&app, false);
             minimize_main_window(&app);
-            let result = open_and_wait(&app, &label, position, size, initial_region, receiver).await;
+            let requested = Instant::now();
+            let result = open_and_wait(&app, &label, position, size, initial_region, receiver, requested).await;
             // Close the overlay and restore the main window, including when it failed.
             if let Some(overlay) = app.get_webview_window(&label) {
                 if let Err(error) = overlay.destroy() {
@@ -450,6 +453,8 @@ pub async fn select_region(
     }
     state.end();
     if restore {
+        #[cfg(windows)]
+        set_main_window_transitions(&app, true);
         crate::restore_main_window(&app);
     }
     recording.refresh_region_guide(&state);
@@ -519,6 +524,7 @@ async fn open_and_wait(
     size: PhysicalSize<u32>,
     initial: Option<CaptureRegion>,
     receiver: oneshot::Receiver<Option<CaptureRegion>>,
+    minimize_requested: Instant,
 ) -> Result<Option<CaptureRegion>, String> {
     let open_error = |error: tauri::Error| format!("Could not open the region selection: {error}");
     let language = app.state::<SettingsState>().lock().language;
@@ -541,17 +547,14 @@ async fn open_and_wait(
     overlay.set_size(size).map_err(open_error)?;
     // Finish positioning the hidden picker first. This also lets the main
     // window process its minimize request before we sample the desktop.
-    let minimized = main_window_minimized(app).await;
-    #[cfg(target_os = "linux")]
-    if minimized {
-        // X11 sync confirms destruction, not the compositor's next paint.
-        // Allow two 60 Hz frames without holding the recording lock.
-        tokio::time::sleep(Duration::from_millis(34)).await;
-    }
+    let main_window = app.get_webview_window(crate::MAIN_WINDOW_LABEL);
+    wait_for_minimize(minimize_requested, || {
+        // Without a window, or if its state is unknown, there is nothing to wait for.
+        main_window.as_ref().is_none_or(|window| window.is_minimized().unwrap_or(true))
+    })
+    .await;
+    // The see-through picker shows a window that did not minimize as well, so the snapshot may too.
     app.state::<RecordingState>().prepare_region_snapshot(|| {
-        if !minimized {
-            return;
-        }
         match platform::snapshot(position.x, position.y, size.width, size.height) {
             Ok(image) => {
                 if let Some(session) = app
@@ -586,20 +589,33 @@ fn region_url(size: PhysicalSize<u32>, locale: Locale, initial: Option<CaptureRe
     url
 }
 
-async fn main_window_minimized(app: &AppHandle) -> bool {
-    let Some(window) = app.get_webview_window(crate::MAIN_WINDOW_LABEL) else {
-        return false;
-    };
-    // GTK receives the window manager's acknowledgement asynchronously.
-    // If minimization fails, keep selection usable without a snapshot.
+// On X11 nothing reports the end of the window manager's animation or the compositor's next paint.
+// This also covers the paint after the removal of the old outline.
+const MINIMIZE_SETTLE: Duration = Duration::from_millis(if cfg!(target_os = "linux") { 300 } else { 0 });
+
+async fn wait_for_minimize(requested: Instant, is_minimized: impl Fn() -> bool) {
+    // GTK receives the window manager's acknowledgement asynchronously, and some never send it.
     for _ in 0..10 {
-        match window.is_minimized() {
-            Ok(true) => return true,
-            Ok(false) => tokio::time::sleep(Duration::from_millis(10)).await,
-            Err(_) => return false,
+        if is_minimized() {
+            break;
         }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    false
+    tokio::time::sleep(MINIMIZE_SETTLE.saturating_sub(requested.elapsed())).await;
+}
+
+#[cfg(windows)]
+fn set_main_window_transitions(app: &AppHandle, enabled: bool) {
+    let Some(window) = app.get_webview_window(crate::MAIN_WINDOW_LABEL) else {
+        return;
+    };
+    let result = window
+        .hwnd()
+        .map_err(|error| error.to_string())
+        .and_then(|hwnd| platform::set_transitions(hwnd.0, enabled));
+    if let Err(error) = result {
+        log_error!("Could not switch the animations of the main window: {error}");
+    }
 }
 
 fn minimize_main_window(app: &AppHandle) {
@@ -671,6 +687,19 @@ pub(crate) mod tests {
         };
         assert_eq!(outline(position, size, full, false).len(), 8);
         assert!(outline(position, size, full, true).is_empty());
+    }
+
+    #[test]
+    fn the_snapshot_waits_from_the_minimize_request_and_not_for_a_report_that_never_comes() {
+        for minimized in [true, false] {
+            let requested = Instant::now();
+            tauri::async_runtime::block_on(wait_for_minimize(requested, || minimized));
+            assert!(requested.elapsed() >= MINIMIZE_SETTLE, "minimized: {minimized}");
+        }
+        // The time before the call counts.
+        let called = Instant::now();
+        tauri::async_runtime::block_on(wait_for_minimize(called - Duration::from_secs(10), || true));
+        assert!(called.elapsed() < Duration::from_millis(250));
     }
 
     #[test]

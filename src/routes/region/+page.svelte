@@ -326,8 +326,14 @@
     return canConfirm ? "surface" : null;
   }
 
+  // A layout without Latin letters has no Z, so use the key in its place. On a Latin layout
+  // that key can be another letter.
+  function isLoupeKey({ key, code }: KeyboardEvent) {
+    return key.toLowerCase() === "z" || (code === "KeyZ" && !/^[a-z]$/i.test(key));
+  }
+
   function handleKeyup(event: KeyboardEvent) {
-    if (event.key.toLowerCase() === "z" && loupeHeld) {
+    if (isLoupeKey(event) && loupeHeld) {
       event.preventDefault();
       hideLoupe();
       return;
@@ -361,7 +367,7 @@
 
   function handleKeydown(event: KeyboardEvent) {
     if (isReloadKey(event)) event.preventDefault();
-    if (event.key.toLowerCase() === "z" && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    if (isLoupeKey(event) && !event.ctrlKey && !event.altKey && !event.metaKey) {
       event.preventDefault();
       if (!event.repeat && !finished && loupeStatus !== "ended" && !loupeHeld) {
         loupeHeld = true;

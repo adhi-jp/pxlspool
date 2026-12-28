@@ -3623,6 +3623,21 @@ await overlayTest("holding Z magnifies the restored corner and follows keyboard 
   assert(same(await confirmed(), { ...initial, x: 182, y: 151 }), "Magnification changed the confirmed region");
 }, 1.5, () => "width=900&height=640&x=151&y=121&w=400&h=200");
 
+await overlayTest("the key in the place of Z magnifies on a layout without Latin letters", async () => {
+  mock.handlers.set("region_loupe", () => loupeFrame(7));
+  // On a German layout the same key types Y.
+  await hold("y", { code: "KeyZ" });
+  assert(!find(".loupe"), "Another Latin letter opened the magnifier");
+  keyEvent(document.activeElement, "keyup", "y", { code: "KeyZ" });
+  await settle();
+  await hold("\u044f", { code: "KeyZ" });
+  assert(same(loupeCenterPixel(), [7, 40, 60, 255]), "The Cyrillic key did not open the magnifier");
+  keyEvent(document.activeElement, "keyup", "\u044f", { code: "KeyZ" });
+  await settle();
+  assert(!find(".loupe"), "Releasing the Cyrillic key kept the magnifier visible");
+  assert(same(await confirmed(), { x: 101, y: 120, width: 240, height: 200 }), "Magnification changed the confirmed region");
+}, 1, () => "width=900&height=640&x=101&y=120&w=240&h=200");
+
 await overlayTest("the magnifier discards stale samples and stays usable after a failed sample", async () => {
   const old = deferred();
   mock.handlers.set("region_loupe", () => old.promise);
