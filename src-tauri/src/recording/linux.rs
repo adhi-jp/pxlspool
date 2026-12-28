@@ -28,7 +28,7 @@ const STALL: Duration = Duration::from_secs(30);
 // threshold in ffmpeg_command(), where FFmpeg starts to invent timestamps.
 const JUMP: Duration = Duration::from_secs(30);
 const CLOCK_JUMPED: &str = "The system or the app was suspended, or the clock was changed";
-const WINDOW_MOVED: &str = "The window was moved off the screen or made smaller";
+const WINDOW_MOVED: &str = "The window was moved off the screen, minimized, hidden or made smaller";
 const ERROR_LIMIT: usize = 4096;
 
 pub(super) struct ActiveCapture {
@@ -660,7 +660,8 @@ fn supervise(
         progress.drain(stderr).map_err(|error| error.to_string())?;
         // Check before acknowledging startup or even a clean encoder exit.
         // The XID or root coordinates may already belong to a different target.
-        if let Some(watch) = watch {
+        // After a stop request the footage is complete, so a lost target no longer matters.
+        if let Some(watch) = watch.filter(|_| child.stdin.is_some()) {
             watch.check()?;
         }
         if let Some(status) = exited {
@@ -1196,6 +1197,20 @@ mod tests {
         test "$action" = q && printf trailer
     "#;
 
+    // Takes the stop request but exits only once the file in $1 exists.
+    const WAIT_FOR_RELEASE: &str = r#"
+        printf video
+        printf 'frame=1\n' >&2
+        read -r action || :
+        retries=200
+        while ! test -f "$1"; do
+            retries=$((retries - 1))
+            test "$retries" -gt 0 || exit 1
+            sleep 0.01
+        done
+        test "$action" = q && printf trailer
+    "#;
+
     #[test]
     fn expired_cli_deadline_prevents_spawning_the_encoder() {
         let fixture = Fixture::new();
@@ -1591,18 +1606,7 @@ mod tests {
         let end = Arc::clone(&clock.end);
         let release = fixture.0.path.with_extension("release");
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", r#"
-            printf video
-            printf 'frame=1\n' >&2
-            read -r action || :
-            retries=200
-            while ! test -f "$1"; do
-                retries=$((retries - 1))
-                test "$retries" -gt 0 || exit 1
-                sleep 0.01
-            done
-            test "$action" = q && printf trailer
-        "#, "sh"]).arg(&release);
+        command.args(["-c", WAIT_FOR_RELEASE, "sh"]).arg(&release);
         let mut jumped = false;
         let capture = start(command, &fixture.0, (320, 240), None, Codec::H264, false, Timing {
             start_deadline: None, timeout: Duration::from_secs(1), stall: STALL, clock: Some(clock),
@@ -1622,6 +1626,47 @@ mod tests {
         }, || Ok(())).unwrap();
         capture.finish().unwrap();
         assert_eq!(fs::read(&fixture.0.path).unwrap(), b"videotrailer");
+    }
+
+    #[test]
+    fn a_target_lost_while_waiting_for_the_trailer_does_not_fail_the_recording() {
+        let fixture = Fixture::new();
+        let clock = Clock::default();
+        let end = Arc::clone(&clock.end);
+        let release = fixture.0.path.with_extension("release");
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", WAIT_FOR_RELEASE, "sh"]).arg(&release);
+        let (watch, peer) = x11::tests::window_watch();
+        let mut peer = Some(peer);
+        let capture = start(command, &fixture.0, (320, 240), Some(watch), Codec::H264, false, Timing {
+            start_deadline: None, timeout: Duration::from_secs(1), stall: STALL, clock: Some(clock),
+            low_space: Arc::default(),
+            wall_time: move || {
+                // Lose the target after the stop request. Let the encoder exit
+                // only on the next poll, so one poll sees the loss before the exit.
+                if end.get().is_some() && peer.take().is_none() {
+                    fs::write(&release, []).unwrap();
+                }
+                UNIX_EPOCH
+            },
+        }, || Ok(())).unwrap();
+        capture.finish().unwrap();
+        assert_eq!(fs::read(&fixture.0.path).unwrap(), b"videotrailer");
+    }
+
+    #[test]
+    fn a_target_lost_before_a_stop_request_fails_the_recording() {
+        let fixture = Fixture::new();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", UNTIL_STOP]);
+        let (watch, peer) = x11::tests::window_watch();
+        let capture = start(command, &fixture.0, (320, 240), Some(watch), Codec::H264, false, Timing {
+            start_deadline: None, timeout: Duration::from_millis(500), stall: STALL, clock: None,
+            low_space: Arc::default(), wall_time: SystemTime::now,
+        }, || Ok(())).unwrap();
+        drop(peer);
+        let error = failure(&fixture, capture);
+        assert!(error.contains(x11::WINDOW_UNAVAILABLE), "{error}");
     }
 
     #[test]
@@ -1697,7 +1742,7 @@ mod tests {
             let error = failure(&fixture, capture);
             let reserved = format!(" / Output reserved. Check the file and retry with another name: {}", fixture.0.path.display());
             if named {
-                assert_eq!(error, format!("Recording failed: The window was moved off the screen or made smaller{reserved}"));
+                assert_eq!(error, format!("Recording failed: The window was moved off the screen, minimized, hidden or made smaller{reserved}"));
             } else {
                 assert!(error.contains(&format!("{REPLY}{code}")) && error.ends_with(&reserved), "{error}");
             }

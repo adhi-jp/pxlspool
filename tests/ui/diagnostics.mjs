@@ -153,7 +153,7 @@ export function checkDiagnostics(assert) {
   const earlyEnds = [
     [fromRust(audio, "The system or the app was suspended"), "システムかアプリが一時停止したため、録画を終了しました。"],
     [fromRust(disk, "The drive for the recording is almost full"), "録画を保存するドライブの空き容量が残りわずかになったため、録画を終了しました。"],
-    [fromRust(linux, "The window was moved off the screen or made smaller"), "ウィンドウが画面の外に移動したか、小さくなったため、録画を終了しました。"],
+    [fromRust(linux, "The window was moved off the screen, minimized, hidden or made smaller"), "ウィンドウが画面の外に移動したか、最小化、非表示または縮小されたため、録画を終了しました。"],
   ];
   const oldWindows = fromRust(recording, "H.264 and HEVC recording needs Windows 11 24H2 or later. Choose Lossless instead");
   const oldWindowsJa = "H.264 と HEVC の録画には Windows 11 24H2 以降が必要です。代わりにロスレスを選んでください。";

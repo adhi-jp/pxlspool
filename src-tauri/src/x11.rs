@@ -641,7 +641,7 @@ pub(crate) fn resolve(target: Option<&CaptureTarget>) -> Result<Source, String> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{ErrorKind, IoSlice, Write};
     use std::os::unix::net::UnixStream;
@@ -673,6 +673,12 @@ mod tests {
             xwayland: false,
         };
         (x11, peer)
+    }
+
+    // Dropping the peer loses the target.
+    pub(crate) fn window_watch() -> (TargetWatch, UnixStream) {
+        let (x11, peer) = silent_x11();
+        (TargetWatch { connection: x11.connection, output: None }, peer)
     }
 
     #[test]
