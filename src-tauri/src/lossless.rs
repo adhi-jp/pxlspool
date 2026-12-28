@@ -87,6 +87,8 @@ struct LosslessSharedInner {
     // the mailbox. The writer takes it alone, so it can never block a callback.
     publishing: Mutex<()>,
     pipeline_error: Mutex<Option<String>>,
+    // pipeline_error keeps only the first error, which can come from capture.
+    writer_failed: AtomicBool,
     audio_error: Mutex<Option<String>>,
     // A writer problem that does not stop the recording. Unlike pipeline_error, the video is saved.
     writer_note: Mutex<Option<String>>,
@@ -250,8 +252,9 @@ fn stream_audio(
     wav: AudioSink,
 ) -> io::Result<(AudioSink, AudioPipe)> {
     let (reader, pipe) = io::pipe()?;
-    // At most 128 packets of up to 100 ms (about 2.4 MiB total).
-    let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(128);
+    // While sound plays, packets hold 10 ms: 12.8 seconds in 2.4 MiB. Silence and
+    // backlogs can come in packets of up to 100 ms, for at most 24 MiB.
+    let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(1_280);
     let writer = thread::Builder::new()
         .name("lossless-ffmpeg-audio".to_string())
         .spawn(move || write_live_audio(pipe, receiver))?;
@@ -520,6 +523,7 @@ impl LosslessShared {
                 mailbox: Mutex::new(FrameMailbox::default()),
                 publishing: Mutex::new(()),
                 pipeline_error: Mutex::new(None),
+                writer_failed: AtomicBool::new(false),
                 audio_error: Mutex::new(None),
                 writer_note: Mutex::new(None),
             }),
@@ -931,6 +935,11 @@ impl LosslessTail {
         self.shared.take_audio_error()
     }
 
+    // Whether FFmpeg finished the video without an error. Read it after stop_writer.
+    pub fn video_finished(&self) -> bool {
+        self.video.is_some() && !self.shared.inner.writer_failed.load(Ordering::Acquire)
+    }
+
     // The note for when writing did not keep up with the recording. Read it after stop_writer.
     pub fn take_writer_note(&self) -> Option<String> {
         self.shared.take_writer_note()
@@ -958,7 +967,7 @@ impl LosslessTail {
     pub fn finalize_output(&mut self) -> Result<SavedOutput, KeptTemps> {
         // Capture may have started before a WAV could be created. Only use our own WAV.
         if self.wav.is_some() {
-            return self.publish_with_audio(WavPayload::Complete);
+            return self.publish_with_audio(WavPayload::Complete, crate::disk::available);
         }
         self.publish(None)?;
         Ok(self.saved(None))
@@ -966,7 +975,7 @@ impl LosslessTail {
 
     pub fn finalize_after_audio_error(&mut self) -> Result<SavedOutput, KeptTemps> {
         if let Some(payload) = self.muxable_audio() {
-            return self.publish_with_audio(payload);
+            return self.publish_with_audio(payload, crate::disk::available);
         }
 
         self.publish(None)?;
@@ -980,7 +989,11 @@ impl LosslessTail {
         Ok(self.saved(recovery))
     }
 
-    fn publish_with_audio(&mut self, payload: WavPayload) -> Result<SavedOutput, KeptTemps> {
+    fn publish_with_audio(
+        &mut self,
+        payload: WavPayload,
+        available: impl FnOnce(&Path) -> io::Result<u64>,
+    ) -> Result<SavedOutput, KeptTemps> {
         let Some((_, size)) = self.wav.as_ref().and_then(|claim| claim.open().ok()) else {
             self.publish(None)?;
             return Ok(self.saved(Some(UnmuxedAudio::Unverified {
@@ -1014,6 +1027,17 @@ impl LosslessTail {
             // Equality with an upper bound still needs a mux: the pipe
             // may have stopped before the end of its last packet.
             _ => {}
+        }
+        // The mux copies the whole video before the original can go.
+        if let Some((_, video)) = self.video.as_ref().and_then(|video| video.open().ok()) {
+            let needed = video + size + crate::disk::RESERVE_BYTES;
+            let folder = self.paths.final_path.parent().unwrap_or(Path::new(""));
+            if available(folder).is_ok_and(|free| free < needed) {
+                return self.save_video_keeping_wav(format!(
+                    "Not enough free space to combine the video with the WAV (estimated need: {:.1} GB)",
+                    needed as f64 / 1e9
+                ));
+            }
         }
         let mux = match self.prepare_mux() {
             Ok(mux) => mux,
@@ -1482,6 +1506,7 @@ fn report_writer_error(
     halt_handle: &Arc<AtomicBool>,
     error: String,
 ) {
+    shared.inner.writer_failed.store(true, Ordering::Release);
     shared.record_error(error);
     halt_handle.store(true, Ordering::Release);
 }
@@ -1839,6 +1864,10 @@ pub(crate) mod tests {
         let mut video = TempFile::create(&tail.paths.video_path).unwrap();
         video.file.write_all(bytes).unwrap();
         tail.video = Some(video);
+    }
+
+    pub(crate) fn fail_writer(shared: &LosslessShared, error: &str) {
+        report_writer_error(shared, &Arc::new(AtomicBool::new(false)), error.to_string());
     }
 
     #[test]
@@ -2285,6 +2314,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_mux_starts_only_with_room_for_a_second_copy() {
+        const NEEDED: u64 = 14 + WAV_HEADER_BYTES as u64 + 4 + crate::disk::RESERVE_BYTES;
+        let short = "Not enough free space to combine the video with the WAV (estimated need: 0.1 GB)";
+        for (free, starts) in [
+            (Ok(NEEDED - 1), false), (Ok(NEEDED), true), (Err(io::ErrorKind::PermissionDenied.into()), true),
+        ] {
+            let directory = TestDirectory::new();
+            let mut tail = LosslessTail::start(
+                LosslessShared::new(Arc::new(OnceLock::new())), Arc::new(AtomicBool::new(false)),
+                directory.output(), true, 30,
+            ).unwrap();
+            tail.stop_writer();
+            write_test_video(&mut tail, b"original video");
+            let (wav, sink) = tail.create_wav(Arc::new(|e| panic!("{e}"))).unwrap();
+            assert!(sink(&[1; 4]) == AudioSinkResult::Sent);
+            wav.finalize().unwrap();
+            let original = fs::read(&tail.paths.audio_path).unwrap();
+            let result = tail.publish_with_audio(WavPayload::Complete, |folder| {
+                assert_eq!(folder, directory.0.as_path());
+                free
+            });
+            let Ok(saved) = result else { panic!("video was not saved") };
+            let Some(UnmuxedAudio::Kept { error, wav_path }) = saved.unmuxed_audio else { panic!("WAV not reported") };
+            // FFmpeg cannot read this video, so a mux that starts fails.
+            if starts {
+                assert!(error.contains("The audio FLAC mux failed"), "{error}");
+            } else {
+                assert_eq!(error, short);
+            }
+            assert_eq!(Path::new(&wav_path), tail.paths.audio_path);
+            assert!(!tail.paths.finalizing_path.exists());
+            assert_eq!(fs::read(&tail.paths.final_path).unwrap(), b"original video");
+            assert_eq!(fs::read(&tail.paths.audio_path).unwrap(), original);
+        }
+    }
+
+    #[test]
     fn a_failed_mux_saves_the_video_and_preserves_the_wav() {
         let missing = "Could not start the audio FLAC mux: missing";
         for (report, contents, expected) in [
@@ -2641,6 +2707,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn three_seconds_of_audio_wait_for_a_late_encoder() {
+        let directory = TestDirectory::new();
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let mut tail = LosslessTail::start(
+            shared.clone(), Arc::new(AtomicBool::new(false)), directory.output(), true, 30,
+        ).unwrap();
+        let (wav, sink) = tail.create_wav(Arc::new(|e| panic!("{e}"))).unwrap();
+        let sink = tail.audio_sink(sink);
+        // Without a first frame there is no FFmpeg that reads the pipe.
+        let pcm: Vec<_> = (0..300_u16).flat_map(|value| [value as u8; 1_920]).collect();
+        for packet in pcm.chunks(1_920) {
+            assert!(sink(packet) == AudioSinkResult::Sent);
+        }
+        publish_test_frame(&shared, Instant::now() - Duration::from_millis(100));
+        drop(sink);
+        wav.finalize().unwrap();
+        tail.stop_writer();
+        assert_eq!(tail.take_error(), None);
+        assert_eq!(tail.streamed_bytes, StreamedBytes::Exact(pcm.len() as u64));
+        assert_eq!(decode_pcm(&tail.paths.video_path), pcm);
+    }
+
+    #[test]
     fn a_backed_up_audio_pipe_recovers_the_whole_wav_at_stop() {
         let directory = TestDirectory::new();
         let shared = LosslessShared::new(Arc::new(OnceLock::new()));
@@ -2650,7 +2739,7 @@ pub(crate) mod tests {
         let (wav, sink) = tail.create_wav(Arc::new(|e| panic!("{e}"))).unwrap();
         let sink = tail.audio_sink(sink);
         // Hold back the first frame so FFmpeg cannot drain the pipe.
-        let pcm: Vec<_> = (0..150_u8).flat_map(|value| [value; 19_200]).collect();
+        let pcm: Vec<_> = (0..1_300_u16).flat_map(|value| [value as u8; 19_200]).collect();
         for packet in pcm.chunks(19_200) {
             assert!(sink(packet) == AudioSinkResult::Sent);
         }

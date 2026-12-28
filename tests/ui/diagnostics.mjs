@@ -100,6 +100,8 @@ export function checkDiagnostics(assert) {
   const keptBoth = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", uncertain, video, wavNote);
   const recovered = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", `${finalize} / ${keptAudio}`, video, wavNote);
   const saved = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", lag("", lagTail), video, wavNote);
+  const muxSpace = fromRust(lossless, "Not enough free space to combine the video with the WAV (estimated need: {:.1} GB)", "7.5");
+  const savedWithoutMux = fromRust(recording, "Recording failed: {} / Video saved: {path}{wav_note}", muxSpace, video, wavNote);
   const ffmpegDetail = `${errorDetail}\n[flac] unsupported / additional information`;
   const losslessFailure = fromRust(lossless, "The audio FLAC mux failed ({}): {}", "exit code: 1", ffmpegDetail);
   const incompleteMux = fromRust(lossless, "The audio FLAC mux failed: {detail}", ffmpegDetail);
@@ -224,6 +226,7 @@ export function checkDiagnostics(assert) {
     [checkWav, `録画に失敗しました: ${errorDetail} / 一時 WAV ファイルを確認できませんでした。動画の音声が一部またはすべて欠けている可能性があります。 / 動画の保存先: ${video} / WAV ファイルの有無を確認してください: ${wav}`],
     [wavOnlyFailure, `録画に失敗しました: 一時 WAV ファイルを確認できませんでした。動画の音声が一部またはすべて欠けている可能性があります。 / 動画の保存先: ${video} / WAV ファイルの有無を確認してください: ${wav}`],
     [`Recording failed: ${errorDetail} / Video saved: ${wavLikePath}`, `録画に失敗しました: ${errorDetail} / 動画の保存先: ${wavLikePath}`],
+    [savedWithoutMux, `録画に失敗しました: 空き容量が足りないため、動画に WAV の音声を結合できませんでした（必要な容量の目安: 7.5 GB）。 / 動画の保存先: ${video} / 音声の WAV ファイル: ${wav}`],
     [losslessFailure, `FLAC 音声の多重化に失敗しました (exit code: 1): ${ffmpegDetail}`],
     [savedAfterMuxError, `録画に失敗しました: FLAC 音声の多重化に失敗しました: ${ffmpegDetail} / 動画の保存先: ${video} / 音声の WAV ファイル: ${wav}`],
     [fromRust(lossless, "The audio FLAC mux failed: {detail}", stderrReadError),

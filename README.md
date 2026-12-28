@@ -211,8 +211,8 @@ On Windows, a lossless recording cannot start if the drive reports less than
 Audio is 48 kHz stereo, recorded as AAC in MP4 and as FLAC (lossless) in MKV.
 On Windows, lossless recording normally writes both tracks into the MKV as
 it records. It also keeps a temporary WAV for recovery. If the live audio
-pipe falls behind, "Processing…" can take longer while the app combines
-the saved video with the WAV.
+pipe falls more than about 12 seconds behind, "Processing…" can take longer
+while the app combines the saved video with the WAV.
 
 Settings changes are saved immediately, except for the video bitrate and the
 save folder, which are saved with "Apply" or Enter. The Linux edition keeps its own settings in
@@ -709,7 +709,7 @@ $r.saved_path
   If the message ends with `Output reserved` and a path, the MP4 may be
   incomplete. Check the file and retry with another name.
   You can also get `Video saved` if the audio device is removed during
-  recording, if an MP4 ends early but the encoder closes the file, or
+  recording, if the video ends early but the encoder finishes the file, or
   if lossless encoding falls behind (`Lossless encoding could not keep up
   with the recording`). If the app saves the video but cannot add the
   lossless audio track, look for `Audio left as WAV: <path>`.
@@ -720,7 +720,7 @@ $r.saved_path
   it is longer or if a pipe error prevents the app from ruling that out.
   In either case it keeps the original WAV and reports its path. Keep it for
   recovery even if the video plays with sound.
-  If capture fails before muxing, `Check for temporary files` lists possible
+  If lossless encoding fails, `Check for temporary files` lists possible
   recovery paths. The app tries to remove an empty video or a WAV with only
   a header. A failure on the first frame can leave just the recorded audio.
 - **On Linux**, `error` can end with `Video saved: <path>` even when FFmpeg
@@ -883,8 +883,8 @@ With an older FFmpeg the unfinished file is unplayable.
   Allow space for the video and, with audio on, the temporary WAV. If the
   app needs to rebuild the audio track from that WAV, it also needs room
   for a second copy of the video.
-  If recovery fails, the app tries to save the video at the output path and
-  leaves the WAV alongside it. The video may already contain part of the audio.
+  If space is short or recovery fails, the app tries to save the video at the
+  output path and leaves the WAV alongside it. The video may already contain part of the audio.
   If encoding cannot keep up, the app saves what it can. It reports an error
   if it is at least 2 seconds behind at stop, if a screen change appears
   at least 2 seconds early, or if any frames are missing from the end.

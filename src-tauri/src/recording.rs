@@ -3544,7 +3544,7 @@ fn stop_lossless_session(
     let wav_errors = wav.and_then(|wav| wav.finalize().err());
     tail.stop_writer();
 
-    // An early end is no failure of the pipeline, which would keep the video from its output path.
+    // An early end is no failure of the pipeline, which can keep the video from its output path.
     let early_end = tail.end_boundary().reason().map(str::to_string);
     let never_received = tail.never_received();
     let mut pipeline_errors = Vec::new();
@@ -3566,7 +3566,8 @@ fn stop_lossless_session(
         append_wav_errors(&mut audio_errors, errors);
     }
 
-    if never_received || !pipeline_errors.is_empty() {
+    // After a capture error alone, FFmpeg has still finished a playable file. Publish it.
+    if never_received || (!pipeline_errors.is_empty() && !tail.video_finished()) {
         let remaining = tail.cleanup_empty_temps();
         let mut errors: Vec<_> = early_end.into_iter().chain(pipeline_errors).collect();
         if !never_received {
@@ -3589,11 +3590,16 @@ fn stop_lossless_session(
     } else {
         tail.finalize_after_audio_error()
     };
-    let notes = early_end.into_iter().chain(tail.take_writer_note()).chain(audio_errors).collect();
+    let notes = early_end
+        .into_iter()
+        .chain(pipeline_errors)
+        .chain(tail.take_writer_note())
+        .chain(audio_errors)
+        .collect();
     lossless_output_result(notes, finalized)
 }
 
-// notes are problems that did not stop the recording. A recording placed at its output path has that path reported even with problems.
+// notes are problems that did not cost the finished video. A recording placed at its output path has that path reported even with problems.
 #[cfg(windows)]
 fn lossless_output_result(
     mut notes: Vec<String>,
@@ -5319,7 +5325,7 @@ pub(crate) mod tests {
             let halt = Arc::new(AtomicBool::new(false));
             let tail = LosslessTail::start(shared.clone(), halt.clone(), claim, false, 30).unwrap();
             if let Some(error) = encoder_error {
-                shared.record_error(error.to_string());
+                crate::lossless::tests::fail_writer(&shared, error);
             }
             shared.record_audio_error("no sound".to_string());
             let capture = std::thread::spawn(|| Ok(()));
@@ -5377,7 +5383,7 @@ pub(crate) mod tests {
             if pcm {
                 assert!(sink(&[7; 4]) == AudioSinkResult::Sent);
             }
-            shared.record_error("lost".to_string());
+            lossless::tests::fail_writer(&shared, "lost");
             let capture = std::thread::spawn(|| Ok(()));
             let handler = lossless::tests::handler(shared);
             let control = CaptureControl::new(capture, halt, Arc::new(handler.into()));
@@ -5407,6 +5413,54 @@ pub(crate) mod tests {
                 let LaunchError::Stopped(error) = failed_setup(cause.into(), result) else { unreachable!() };
                 assert_eq!(error, format!("Recording failed: {cause} / {detail}"));
             }
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_capture_error_saves_the_lossless_video_only_if_the_writer_finished_cleanly() {
+        use windows_capture::capture::GraphicsCaptureApiError;
+        for writer_failed in [false, true] {
+            let directory = temporary_directory("lossless-capture-error");
+            let output = directory.join("demo.mkv");
+            let [video, audio, mux] = lossless::temp_paths_for(&output).unwrap();
+            let claim = claim_output_file(Codec::Lossless, &output).unwrap();
+            let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+            let halt = Arc::new(AtomicBool::new(false));
+            let mut tail = LosslessTail::start(shared.clone(), halt.clone(), claim, true, 30).unwrap();
+            let (wav, sink) = tail.create_wav(Arc::new(|e| panic!("{e}"))).unwrap();
+            let sink = tail.audio_sink(sink);
+            assert!(sink(&[7; 1_920]) == AudioSinkResult::Sent);
+            drop(sink);
+            let rgb = lossless::tests::publish_test_frame(&shared, Instant::now() - Duration::from_millis(400));
+            shared.record_error("lost".to_string());
+            if writer_failed {
+                lossless::tests::fail_writer(&shared, "encoder");
+            }
+            let handler = lossless::tests::handler(shared);
+            let capture = std::thread::spawn(|| Err(GraphicsCaptureApiError::FailedToRunMessageLoop));
+            let control = CaptureControl::new(capture, halt, Arc::new(handler.into()));
+            while !control.is_finished() {
+                std::thread::yield_now();
+            }
+            let saved = if writer_failed {
+                format!("Check for temporary files: {} / {}", video.display(), audio.display())
+            } else {
+                format!("Video saved: {}", output.display())
+            };
+            assert_eq!(
+                stop_lossless_session(control, None, Some(wav), tail),
+                Err(format!(
+                    "Recording failed: lost / The capture thread exited with an error: Windows capture error: Failed to run the capture thread message loop / {saved}"
+                ))
+            );
+            assert_eq!([output.exists(), video.exists(), audio.exists(), mux.exists()], [
+                !writer_failed, writer_failed, writer_failed, false,
+            ]);
+            let (frames, timestamps) =
+                lossless::tests::decode_rgb_and_timestamps(if writer_failed { &video } else { &output });
+            assert!(frames.starts_with(&rgb) && timestamps.len() >= 10);
             fs::remove_dir_all(directory).unwrap();
         }
     }

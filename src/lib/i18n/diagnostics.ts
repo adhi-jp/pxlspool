@@ -201,6 +201,11 @@ function localizeMessage(message: string, unwrap = true): string {
     return `ロスレスエンコードが録画に追いつきませんでした（停止時点で ${behind} 秒の遅れ）。${early}${pause}${missed}${tail}映像と音声がずれている可能性があります。`;
   }
 
+  const muxSpace = /^Not enough free space to combine the video with the WAV \(estimated need: (\d+\.\d) GB\)$/.exec(message);
+  if (muxSpace) {
+    return `空き容量が足りないため、動画に WAV の音声を結合できませんでした（必要な容量の目安: ${muxSpace[1]} GB）。`;
+  }
+
   const network = /^The current H\.264\/HEVC encoder cannot save directly to a network save location \((.+)\)\. Specify a path on a local drive or choose Lossless \(--codec lossless\)$/.exec(message);
   if (network) {
     return `現在の H.264/HEVC エンコーダーではネットワーク上の保存先（${network[1]}）に直接保存できません。ローカルドライブ上のパスを指定するか、ロスレス（--codec lossless）を選んでください。`;
