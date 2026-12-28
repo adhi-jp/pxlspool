@@ -45,6 +45,7 @@ const exactMessages = new Map([
   ["The region selection overlay is already open", "範囲選択ウィンドウはすでに開いています。"],
   ["Could not get the position of the selected monitor", "選択したモニターの位置を取得できませんでした。"],
   [en.hotkeyModifierRule, ja.hotkeyModifierRule],
+  ["Could not register the hotkey: Another app already uses this key combination. Choose another one", "ホットキーを登録できませんでした: このキーの組み合わせは別のアプリが使用しています。別の組み合わせを選んでください。"],
   ["No hotkey is currently registered", "現在ホットキーは登録されていません。"],
   ["The system may keep this shortcut reserved until pxlspool restarts", "pxlspool を再起動するまで、このショートカットはシステムに予約されたままになる場合があります。"],
   ["The save folder must be an absolute path", "保存先フォルダーを絶対パスで指定してください。"],
@@ -56,12 +57,17 @@ const exactMessages = new Map([
   ["Invalid output file name", "出力ファイル名が無効です。"],
   [String.raw`H.264/HEVC cannot save directly to the WSL side (\\wsl.localhost). Specify a path on a Windows drive or choose Lossless (--codec lossless)`, String.raw`H.264/HEVC では WSL 側（\\wsl.localhost）に直接保存できません。Windows ドライブ上のパスを指定するか、ロスレス（--codec lossless）を選んでください。`],
   ["The current H.264/HEVC encoder cannot save directly to a UNC path. Specify a path on a Windows drive or choose Lossless (--codec lossless)", "現在の H.264/HEVC エンコーダーでは UNC パスに直接保存できません。Windows ドライブ上のパスを指定するか、ロスレス（--codec lossless）を選んでください。"],
+  ["The frame width and height must each be at least 2 pixels", "録画対象の幅と高さは、それぞれ 2 ピクセル以上必要です。"],
   ["Invalid BGRA frame dimensions", "BGRA フレームの寸法が無効です。"],
   ["The frame size is too large", "フレームのサイズが大きすぎます。"],
   ["Invalid BGRA frame row pitch or buffer length", "BGRA フレームの行ピッチまたはバッファー長が無効です。"],
   ["The encoder dimensions are not set", "エンコーダーに寸法が設定されていません。"],
   ["Failed to encode the frame: The encoder is not running", "エンコーダーが動作していないため、フレームをエンコードできませんでした。"],
   ["Failed to record: Could not receive any frames", "フレームを受信できなかったため、録画できませんでした。"],
+  ["The input log requires XInput 2.1 or later", "入力ログには XInput 2.1 以降が必要です。"],
+  ["Timed out starting input capture", "入力の取得を時間内に開始できませんでした。"],
+  ["Timed out stopping the input log", "入力ログの記録が時間内に終了しませんでした。"],
+  ["FFmpeg did not report the X11 start time", "FFmpeg から録画の開始時刻を取得できませんでした。"],
   ["The video keep-alive thread terminated abnormally", "映像の維持処理スレッドが異常終了しました。"],
   ["The audio capture thread terminated abnormally", "音声キャプチャースレッドが異常終了しました。"],
   ["System audio was interrupted while the output device changed", "出力デバイスの切り替え中にシステム音声が途切れました。"],
@@ -82,8 +88,6 @@ const exactMessages = new Map([
 
 // These prefixes introduce opaque OS, library, or path details.
 const detailLabels = new Map([
-  ["Could not start the input log", "入力ログの記録を開始できませんでした"],
-  ["Could not save the input log", "入力ログを保存できませんでした"],
   ["Could not create the settings folder", "設定フォルダーを作成できませんでした"],
   ["Could not convert the settings to JSON", "設定を JSON に変換できませんでした"],
   ["Could not save the settings", "設定を保存できませんでした"],
@@ -109,6 +113,8 @@ const detailLabels = new Map([
   ["Could not create the output file", "出力ファイルを作成できませんでした"],
   ["The output file already exists", "出力ファイルはすでに存在します"],
   ["Could not run FFmpeg. Install ffmpeg on PATH", "FFmpeg を実行できませんでした。ffmpeg をインストールして PATH に追加してください"],
+  ["Timed out waiting for video", "時間内に映像を取得できませんでした"],
+  ["Timed out stopping FFmpeg", "FFmpeg が時間内に終了しませんでした"],
   ["FFmpeg stopped adding video frames. The system clock may have been set back or the audio source may have stalled", "FFmpeg による映像の記録が止まりました。システムの時計が戻されたか、音声の入力元が停止した可能性があります"],
   ["The recording output is empty or has been replaced", "録画の出力ファイルが空か、置き換えられています"],
   ["Output reserved. Check the file and retry with another name", "出力ファイルを確保しました。ファイルを確認し、別のファイル名でやり直してください"],
@@ -149,6 +155,8 @@ const detailLabels = new Map([
 
 // These prefixes wrap another diagnostic from the app.
 const wrapperLabels = new Map([
+  ["Could not start the input log", "入力ログの記録を開始できませんでした"],
+  ["Could not save the input log", "入力ログを保存できませんでした"],
   ["Could not move the finished recording to the output path", "録画ファイルを出力先に移動できませんでした"],
   ["The lossless video encode failed", "ロスレス映像のエンコードに失敗しました"],
   ["The audio FLAC mux failed", "FLAC 音声の多重化に失敗しました"],

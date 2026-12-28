@@ -1,6 +1,8 @@
 import audio from "../../src-tauri/src/audio.rs?raw";
 import disk from "../../src-tauri/src/disk.rs?raw";
 import hotkey from "../../src-tauri/src/hotkey.rs?raw";
+import inputLog from "../../src-tauri/src/input_log.rs?raw";
+import inputLogLinux from "../../src-tauri/src/input_log/linux.rs?raw";
 import lossless from "../../src-tauri/src/lossless.rs?raw";
 import recording from "../../src-tauri/src/recording.rs?raw";
 import linux from "../../src-tauri/src/recording/linux.rs?raw";
@@ -28,6 +30,7 @@ export function checkDiagnostics(assert) {
   const x11Timeout = fromRust(x11Stream, "The X11 server did not respond in time");
   const x11TimeoutJa = "X11 サーバーが時間内に応答しませんでした。";
   const failedSave = fromRust(settings, "Could not save the settings: {error}", errorDetail);
+  const hotkeyInUse = fromRust(hotkey, "Could not register the hotkey: Another app already uses this key combination. Choose another one");
   const register = fromRust(hotkey, "Could not register the hotkey: {error}", "Ctrl+Shift+F9");
   const unregister = fromRust(hotkey, "Could not unregister the hotkey: {error}", "Ctrl+Alt+R");
   const hotkeyRecovery = fromRust(
@@ -155,6 +158,9 @@ export function checkDiagnostics(assert) {
     [fromRust(disk, "The drive for the recording is almost full"), "録画を保存するドライブの空き容量が残りわずかになったため、録画を終了しました。"],
     [fromRust(linux, "The window was moved off the screen, minimized, hidden or made smaller"), "ウィンドウが画面の外に移動したか、最小化、非表示または縮小されたため、録画を終了しました。"],
   ];
+  const startLog = (cause) => fromRust(inputLog, "Could not start the input log: {error}", cause);
+  const saveLog = (cause) => fromRust(recording, "Could not save the input log: {detail}", cause);
+  const videoTimeout = fromRust(linux, "Timed out waiting for video");
   const oldWindows = fromRust(recording, "H.264 and HEVC recording needs Windows 11 24H2 or later. Choose Lossless instead");
   const oldWindowsJa = "H.264 と HEVC の録画には Windows 11 24H2 以降が必要です。代わりにロスレスを選んでください。";
   const encoder = fromRust(
@@ -166,6 +172,7 @@ export function checkDiagnostics(assert) {
   for (const [message, expected] of [
     [fromRust(settings, "The save folder must be an absolute path"), "保存先フォルダーを絶対パスで指定してください。"],
     [fromRust(settings, "The video bitrate must be from 500 to 200000 kbps"), "映像ビットレートは 500～200000 kbps にしてください。"],
+    [fromRust(recording, "The frame width and height must each be at least 2 pixels"), "録画対象の幅と高さは、それぞれ 2 ピクセル以上必要です。"],
     [fromRust(recording, "Already recording"), "すでに録画中です。"],
     [fromRust(recording, "The selected window has already been closed. Refresh the window list and select again"), "選択したウィンドウはすでに閉じられています。一覧を更新して選び直してください。"],
     [fromRust(recording, "Could not get the selected monitor: Monitor not found. It may have been disconnected. Refresh the monitor list and select the monitor again"), "選択したモニターが見つかりません。接続が解除された可能性があります。モニター一覧を更新して選び直してください。"],
@@ -187,6 +194,15 @@ export function checkDiagnostics(assert) {
     [fromRust(linux, "Recording failed: {detail} / Video saved: {path}", clockJump, linuxPath), `録画に失敗しました: システムかアプリが一時停止したか、時計が変更されたため、録画を終了しました。 / 動画の保存先: ${linuxPath}`],
     [linuxFailure(stall), "FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください: FFmpeg による映像の記録が止まりました。システムの時計が戻されたか、音声の入力元が停止した可能性があります"],
     [linuxFailure(`${stall}: ${ffmpegDetail}`), `FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください: FFmpeg による映像の記録が止まりました。システムの時計が戻されたか、音声の入力元が停止した可能性があります: ${ffmpegDetail}`],
+    [linuxFailure(videoTimeout), "FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください: 時間内に映像を取得できませんでした"],
+    [linuxFailure(`${videoTimeout}: ${ffmpegDetail}`), `FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください: 時間内に映像を取得できませんでした: ${ffmpegDetail}`],
+    [linuxFailure(fromRust(linux, "Timed out stopping FFmpeg")), "FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください: FFmpeg が時間内に終了しませんでした"],
+    [startLog(fromRust(inputLogLinux, "The input log requires XInput 2.1 or later")), "入力ログの記録を開始できませんでした: 入力ログには XInput 2.1 以降が必要です。"],
+    [startLog(fromRust(inputLog, "Timed out starting input capture")), "入力ログの記録を開始できませんでした: 入力の取得を時間内に開始できませんでした。"],
+    [startLog(errorDetail), `入力ログの記録を開始できませんでした: ${errorDetail}`],
+    [`Recording failed: ${saveLog(fromRust(inputLog, "Timed out stopping the input log"))} / Video saved: ${video}`,
+      `録画に失敗しました: 入力ログを保存できませんでした: 入力ログの記録が時間内に終了しませんでした。 / 動画の保存先: ${video}`],
+    [saveLog(fromRust(linux, "FFmpeg did not report the X11 start time")), "入力ログを保存できませんでした: FFmpeg から録画の開始時刻を取得できませんでした。"],
     [linuxAudioError, `FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください。音声については PulseAudio の再生モニターを確認してください。音声が不要な場合は「システム音声を録音」をオフにしてください（--audio off）: ${ffmpegDetail}`],
     [wslError, String.raw`H.264/HEVC では WSL 側（\\wsl.localhost）に直接保存できません。Windows ドライブ上のパスを指定するか、ロスレス（--codec lossless）を選んでください。`],
     [uncError, "現在の H.264/HEVC エンコーダーでは UNC パスに直接保存できません。Windows ドライブ上のパスを指定するか、ロスレス（--codec lossless）を選んでください。"],
@@ -209,6 +225,8 @@ export function checkDiagnostics(assert) {
     [`Could not start recording: ${oldWindows}`, `録画を開始できませんでした: ${oldWindowsJa}`],
     [failedSave, `設定を保存できませんでした: ${errorDetail}`],
     [fromRust(hotkey, "A hotkey must include Ctrl, Alt, Shift, or Win (F13 to F24 can be used alone)"), "Ctrl、Alt、Shift、Win のいずれかが必要です（F13～F24 は単独で使用できます）"],
+    [hotkeyInUse, "ホットキーを登録できませんでした: このキーの組み合わせは別のアプリが使用しています。別の組み合わせを選んでください。"],
+    [`${hotkeyInUse} / ${register} / No hotkey is currently registered`, "ホットキーを登録できませんでした: このキーの組み合わせは別のアプリが使用しています。別の組み合わせを選んでください。 / ホットキーを登録できませんでした: Ctrl+Shift+F9 / 現在ホットキーは登録されていません。"],
     [hotkeyRecovery, "ホットキーの登録を解除できませんでした: Ctrl+Alt+R / ホットキーを登録できませんでした: Ctrl+Shift+F9 / 現在ホットキーは登録されていません。"],
     [failedEnableRollback, `設定を保存できませんでした: ${errorDetail} / ホットキーの登録を解除できませんでした: Ctrl+Alt+R / pxlspool を再起動するまで、このショートカットはシステムに予約されたままになる場合があります。`],
     [warning, "録画ファイルが 4 GiB を超える見込みです（上限の 3600 秒で約 5.2 GiB）。--max-duration を見直してください。"],

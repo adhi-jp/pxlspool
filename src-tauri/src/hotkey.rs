@@ -2,7 +2,7 @@ use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use serde::Serialize;
 use tauri::{AppHandle, State};
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut};
+use tauri_plugin_global_shortcut::{Code, Error, GlobalShortcutExt, Shortcut};
 
 use crate::settings::{Settings, SettingsState};
 
@@ -231,7 +231,7 @@ impl Registrar for PluginRegistrar<'_> {
         self.0
             .global_shortcut()
             .register(shortcut)
-            .map_err(|error| format!("Could not register the hotkey: {error}"))
+            .map_err(registration_error)
     }
 
     fn unregister(&mut self, shortcut: Shortcut) -> Result<(), String> {
@@ -240,6 +240,15 @@ impl Registrar for PluginRegistrar<'_> {
             .unregister(shortcut)
             .map_err(|error| format!("Could not unregister the hotkey: {error}"))
     }
+}
+
+fn registration_error(error: Error) -> String {
+    // The plugin keeps only the text of the library error, not its variant.
+    if error.to_string().starts_with("HotKey already registered") {
+        log_error!("Could not register the hotkey: {error}");
+        return "Could not register the hotkey: Another app already uses this key combination. Choose another one".to_string();
+    }
+    format!("Could not register the hotkey: {error}")
 }
 
 #[derive(Default)]
@@ -488,6 +497,19 @@ pub fn hotkey_key_label(state: State<'_, SettingsState>) -> Option<char> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn a_key_in_use_by_another_app_is_reported_without_library_details() {
+        let message = |text: &str| registration_error(Error::GlobalHotkey(text.to_string()));
+        assert_eq!(
+            message("HotKey already registered: HotKey { mods: Modifiers(ALT | CONTROL), key: KeyK, id: 851979 }"),
+            "Could not register the hotkey: Another app already uses this key combination. Choose another one"
+        );
+        assert_eq!(
+            message("Unable to register hotkey: denied"),
+            "Could not register the hotkey: Unable to register hotkey: denied"
+        );
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     enum Operation {
