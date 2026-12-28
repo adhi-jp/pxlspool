@@ -418,6 +418,13 @@ fn start(
                     detail.as_str(),
                     x11::WINDOW_UNAVAILABLE | x11::MONITOR_UNAVAILABLE | CLOCK_JUMPED | disk::ALMOST_FULL
                 );
+                // The window can close after the stop request but before FFmpeg reads it. FFmpeg then
+                // ends the file as usual, but reports the image that it could not take. Look before
+                // the cleanup, which closes stdin as well.
+                let only_lost_image = child.stdin.is_none()
+                    && matches!(child.try_wait(), Ok(Some(_)))
+                    && progress.lost_image()
+                    && (progress.lost_area() || watch.as_ref().is_some_and(|watch| watch.check().is_err()));
                 if progress.active {
                     conclude(&mut child, &mut progress, timeout);
                 }
@@ -428,6 +435,9 @@ fn start(
                 } else {
                     has_index_and_media(&claim.file).unwrap_or(false)
                 };
+                if saved && only_lost_image {
+                    return Ok(());
+                }
                 let detail = if external {
                     detail
                 } else if window && progress.lost_area() {
@@ -824,6 +834,18 @@ impl Progress {
             }
             self.pending.clear();
         }
+    }
+
+    fn lost_image(&self) -> bool {
+        let errors = String::from_utf8_lossy(&self.errors);
+        [
+            "Cannot get the image data",
+            "Failed to query xcb pointer",
+            "Failed to get xcb geometry",
+            "Failed to translate xcb geometry",
+        ]
+        .iter()
+        .any(|error| errors.contains(error))
     }
 
     // X11 refuses an image (BadMatch) unless the whole area lies in the window and on the screen.
@@ -1652,6 +1674,63 @@ mod tests {
         }, || Ok(())).unwrap();
         capture.finish().unwrap();
         assert_eq!(fs::read(&fixture.0.path).unwrap(), b"videotrailer");
+    }
+
+    #[test]
+    fn a_window_that_closes_before_ffmpeg_reads_the_stop_request_does_not_fail_the_recording() {
+        const LOST: &str = "Failed to query xcb pointer";
+        const TRAILER: &str = r"printf '\000\000\000\011moovX'";
+        for (name, after_stop, window_closed, message, trailer, fails) in [
+            ("pointer", true, true, LOST, TRAILER, false),
+            ("geometry", true, true, "Failed to get xcb geometry", TRAILER, false),
+            ("without a cursor", true, true, "Failed to translate xcb geometry", TRAILER, false),
+            ("image", true, true, "Cannot get the image data event_error: response_type:0 error_code:9 ", TRAILER, false),
+            ("minimized", true, false, "Cannot get the image data event_error: response_type:0 error_code:8 ", TRAILER, false),
+            ("no stop request", false, true, LOST, TRAILER, true),
+            ("window still there", true, false, LOST, TRAILER, true),
+            ("other error", true, true, "malloc failed", TRAILER, true),
+            ("no trailer", true, true, LOST, ":", true),
+        ] {
+            let fixture = Fixture::new();
+            let clock = Clock::default();
+            let end = Arc::clone(&clock.end);
+            let release = fixture.0.path.with_extension("release");
+            let mut command = Command::new("/bin/sh");
+            // Never reads the stop request.
+            command.args(["-c", &format!(
+                r"printf '\000\000\000\010ftyp\000\000\000\011mdatX'; printf 'frame=1\n' >&2
+                while ! test -f $1; do sleep 0.01; done
+                printf '[in#0 @ 0x5f] [error] {message}\n' >&2; {trailer}; exit 187"
+            ), "sh"]).arg(&release);
+            let (watch, peer) = x11::tests::window_watch();
+            // Not dropped with the clock, because the supervisor looks at the window after that.
+            let window = peer.try_clone().unwrap();
+            let ready = Arc::new(AtomicBool::new(false));
+            let started = Arc::clone(&ready);
+            let capture = start(command, &fixture.0, (320, 240), Some(watch), Codec::H264, false, Timing {
+                start_deadline: None, timeout: Duration::from_secs(1), stall: STALL, clock: Some(clock),
+                low_space: Arc::default(),
+                wall_time: move || {
+                    if end.get().is_some() || !after_stop && started.load(Ordering::Acquire) {
+                        // One poll finds both the end of FFmpeg and the closed window.
+                        fs::write(&release, []).unwrap();
+                        thread::sleep(Duration::from_millis(100));
+                        if window_closed {
+                            // A drop has no effect while another test forks a process.
+                            window.shutdown(std::net::Shutdown::Both).unwrap();
+                        }
+                    }
+                    UNIX_EPOCH
+                },
+            }, || Ok(())).unwrap();
+            ready.store(true, Ordering::Release);
+            while !after_stop && !capture.supervision_ended.load(Ordering::Acquire) {
+                thread::sleep(POLL);
+            }
+            let result = capture.finish().map_err(|failure| failure.detail);
+            assert_eq!(result.is_err(), fails, "{name}: {result:?}");
+            drop(peer);
+        }
     }
 
     #[test]
