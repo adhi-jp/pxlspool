@@ -26,7 +26,7 @@ export const en = {
   windowToRecord: "Window to record",
   noMonitors: "No monitors found",
   monitorOption: ({ index, name, width, height, primary }: MonitorDetails) =>
-    `${index}${primary ? " (primary)" : ""}:${name && ` ${name}`} (${width} × ${height})`,
+    `${index}${primary ? " (primary)" : ""}${name && `: ${name}`} (${width} × ${height})`,
   noWindows: "No windows found",
   x11WindowsOnly: "This session can record X11 windows.",
   noX11WindowsHint: "Open an X11 app, then refresh the window list.",

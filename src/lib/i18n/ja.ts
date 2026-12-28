@@ -19,7 +19,7 @@ export const ja: Messages = {
   windowToRecord: "録画するウィンドウ",
   noMonitors: "モニターが見つかりません",
   monitorOption: ({ index, name, width, height, primary }) =>
-    `${index}${primary ? "（メイン）" : ""}:${name && ` ${name}`} (${width} × ${height})`,
+    `${index}${primary ? "（メイン）" : ""}${name && `: ${name}`} (${width} × ${height})`,
   noWindows: "ウィンドウが見つかりません",
   x11WindowsOnly: "このセッションでは X11 ウィンドウを録画できます。",
   noX11WindowsHint: "X11 アプリを開いてから、ウィンドウ一覧を更新してください。",
