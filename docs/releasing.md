@@ -99,10 +99,9 @@ installed version.
 
 ## Linux x64
 
-Use Ubuntu 24.04 with the Rust `rust-docs` component. After
-[installing dependencies](development.md#linux-and-wslg), build from the
-checkout root in Bash. Use an absolute Cargo target path and an empty output
-directory for the archive.
+Use Ubuntu 24.04. After [installing dependencies](development.md#linux-and-wslg),
+build from the checkout root in Bash. Use an absolute Cargo target path and an
+empty output directory for the archive.
 
 ```sh
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/src-tauri/target}"
@@ -119,9 +118,8 @@ other pxlspool instance.
 ## Windows x64
 
 [Sync the mirror, install dependencies](development.md#windows-run-from-wsl)
-and place the [FFmpeg sidecar](development.md#ffmpeg-sidecar-for-windows) first. Install the
-`rust-docs` component for the active Windows Rust toolchain so its standard
-library notices are available. Then run this from WSL.
+and place the [FFmpeg sidecar](development.md#ffmpeg-sidecar-for-windows) first.
+Then run this from WSL.
 
 ```
 cmd.exe /d /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& set CARGO_ENCODED_RUSTFLAGS=--remap-path-prefix=%USERPROFILE%=.&& pnpm tauri build --target x86_64-pc-windows-msvc'

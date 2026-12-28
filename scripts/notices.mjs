@@ -159,7 +159,7 @@ if (!linux) {
 
 const rust = run("rustc", "--version");
 const library = read(join(run("rustc", "--print", "sysroot"), "share/doc/rust/COPYRIGHT-library.html"));
-check(library.includes("Rust Standard Library"), "rust-docs component");
+check(library.includes("Rust Standard Library"), "Rust standard library notice (share/doc/rust/COPYRIGHT-library.html)");
 const notices = [
   "pxlspool application dependencies for " + target,
   "See SOURCES.txt for scope and separate notices. Rust.html accompanies " + rust + ".",
