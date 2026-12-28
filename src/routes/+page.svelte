@@ -1862,13 +1862,16 @@
                 <input
                   type="checkbox"
                   checked={settings.with_input_log}
-                  aria-describedby="input-log-hint"
+                  aria-describedby="input-log-hint input-log-caution"
                   onchange={(event) =>
                     void changeSetting("with_input_log", event.currentTarget.checked)}
                 />
                 {messages.logInput}
               </label>
               <p id="input-log-hint">{messages.inputLogHint}</p>
+              <p id="input-log-caution">
+                <strong>{messages.inputLogCautionLabel}</strong>{messages.inputLogCaution}
+              </p>
             </div>
 
             <label class="checkbox">
@@ -2388,11 +2391,22 @@
   }
 
   #input-log-hint,
+  #input-log-caution,
   #auto-update-hint {
     margin: 0 0 6px 24px;
     color: var(--text-muted);
     font-size: 12px;
     line-height: 1.5;
+  }
+
+  #input-log-hint {
+    margin-bottom: 2px;
+  }
+
+  /* Only the label takes the warning color, so the caution does not outweigh the description. */
+  #input-log-caution strong {
+    color: var(--warning);
+    font-weight: 600;
   }
 
   .checkbox-grid {

@@ -971,16 +971,13 @@ await test("unmount restores hotkey after pending capture", async () => {
   assert(mock.calls.slice(before).includes("end_hotkey_capture"), "Disposal did not restore hotkey");
 });
 
-await test("the input log is opt-in and describes what is saved", async () => {
+await test("the input log is opt-in and listed in the summary", async () => {
   const summary = () => find(".summary").textContent.includes("Input log");
   assert(!summary(), "Input log shown by default");
   await click(gear());
   const checkbox = find('.input-log input[type="checkbox"]');
   assert(checkbox && !checkbox.checked, "Input log enabled by default");
   assert(checkbox.labels[0].textContent.trim() === "Log keyboard and mouse input", "Wrong input log label");
-  const hint = document.getElementById(checkbox.getAttribute("aria-describedby"));
-  assert(hint?.getClientRects().length && hint.textContent.trim() ===
-    "Saves everything typed, including passwords, to a file next to the video.", "Input log warning missing");
   await click(checkbox);
   assert(mock.settings.with_input_log === true, "Input log choice was not saved");
   await click(gear());
@@ -991,6 +988,30 @@ await test("the input log is opt-in and describes what is saved", async () => {
   await click(gear());
   assert(!summary(), "Disabled log left in summary");
 }, { setup: () => { mock.settings.with_input_log = false; } });
+
+for (const [language, description, label, warning] of [
+  ["en", "Saves keystrokes, mouse clicks, wheel steps and cursor positions during recording to a separate file next to the video.",
+    "Caution:", "The keys you press to enter passwords and other sensitive information are saved too, exactly as pressed. " +
+    "Do not type sensitive information while recording."],
+  ["ja", "録画中のキー操作とマウス操作（カーソルの位置、クリック、ホイール）を、動画と同じフォルダーに別のファイルとして保存します。",
+    "【注意】", "パスワードなどの機密情報を入力したときのキー操作も、そのまま保存されます。録画中は機密情報を入力しないでください。"],
+]) {
+  await test(`the input log describes what is saved apart from its caution in ${language}`, async () => {
+    await click(gear(language));
+    const [hint, caution] = find('.input-log input[type="checkbox"]').getAttribute("aria-describedby").split(" ")
+      .map((id) => document.getElementById(id));
+    assert(hint.textContent.trim() === description, "Wrong input log description");
+    const marker = caution.querySelector("strong").textContent;
+    assert(marker.trim() === label && caution.textContent.trim() === marker + warning, "Wrong or unlabeled input log caution");
+    await atAppSize(320, 200, async () => {
+      const bounds = find(".input-log").getBoundingClientRect();
+      for (const note of [hint, caution]) {
+        visibleBox(note, bounds, "Input log note");
+        assert(note.scrollWidth <= note.clientWidth, "Input log note overflows sideways");
+      }
+    });
+  }, { setup: () => { mock.settings.language = language; } });
+}
 
 const trayCheckbox = () => [...document.querySelectorAll('.checkbox input[type="checkbox"]')]
   .find((input) => input.labels[0].textContent.trim() === "Minimize to the system tray");
