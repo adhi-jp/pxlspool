@@ -1,6 +1,8 @@
 //! Captures real audio with WASAPI loopback.
 //! The audio clock of the encoder advances by the cumulative sample count, so
 //! the shortfall against the wall clock is filled with silence to keep in sync with the video.
+//! That is for breaks in the sound. A device whose clock differs is followed by repeating or
+//! dropping single frames.
 //! The constants are a 0.2 s capture buffer, a 0.1 s push chunk, a 0.1 s queue limit, and a 10 ms hysteresis.
 //! Capture follows the default output device. While no device can be captured,
 //! silence is supplied and the recording itself continues.
@@ -24,9 +26,20 @@ const SAMPLE_RATE: u64 = SAMPLE_RATE_HZ as u64;
 const BLOCK_ALIGN: usize = CHANNELS * BITS / 8;
 const PUSH_CHUNK_SAMPLES: u64 = 4_800;
 const PUSH_CHUNK_BYTES: usize = PUSH_CHUNK_SAMPLES as usize * BLOCK_ALIGN;
-// Of sound that is not due yet. A device that runs faster than the clock keeps adding to it.
+// Of sound that is not due yet, for example after a device delivered too much at once.
 const MAX_QUEUED_SAMPLES: usize = 4_800;
 const HYSTERESIS_SAMPLES: u64 = 480;
+// How long to measure the clock of the device, and how much drift to leave alone.
+const DRIFT_WINDOW: i64 = SAMPLE_RATE_HZ as i64;
+const DRIFT_TOLERANCE: i64 = 48;
+// How far a device can drift until its next measurement is done.
+const DRIFT_MARGIN: i64 = 12;
+// A larger change is no drift but a pause. Edits must not make up for it.
+const DRIFT_LIMIT: i64 = 240;
+// A change that so many wakes in a row find is a pause and not a late wake.
+const PAUSE_WAKES: u32 = 3;
+// Each 10 ms of sound get at most one edit.
+const EDIT_SECTION: usize = 480;
 const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MIN_REPORTED_OUTAGE: Duration = Duration::from_secs(2);
 
@@ -539,6 +552,98 @@ struct Received {
     interrupted: bool,
 }
 
+// Follows the clock of a device while its sound has no break. An offset is the number of frames
+// that the sound lies behind the PC clock. A late wake can only make it look larger, so the
+// lowest one in a window is the true one if any wake was on time. If none was, the sound moves
+// by a part of the lateness, which does no harm.
+#[derive(Default)]
+struct Drift {
+    // Frames received in this window, and the lowest offset seen with them.
+    received: i64,
+    lowest: i64,
+    // Where the sound began, up to 10 ms off. Edits keep it there.
+    origin: Option<i64>,
+    // How far the last window was from the origin. None until one is complete.
+    distance: Option<i64>,
+    // Wakes with sound in a row that found it too late for drift. An empty wake between them does
+    // not reset it.
+    late: u32,
+}
+
+impl Drift {
+    fn is_new(&self) -> bool {
+        self.received == 0 && self.origin.is_none()
+    }
+
+    // The frames to add in this window, or to drop if negative. A steady device drifts as many.
+    fn excess(&self) -> i64 {
+        self.distance.map_or(0, |distance| distance - distance.clamp(-DRIFT_TOLERANCE, DRIFT_TOLERANCE))
+    }
+
+    // How far the sound is from the origin by now, as far as that is known.
+    fn drift(&self) -> i64 {
+        self.distance.map_or(0, |distance| distance + self.excess())
+    }
+
+    // Where the sound stands by now, if that is behind the clock.
+    fn standing(&self) -> i64 {
+        let origin = self.origin.filter(|_| self.distance.is_some());
+        origin.map_or(self.lowest, |origin| origin + self.drift()).max(0)
+    }
+
+    // Whether a pause before this offset must be filled.
+    fn is_pause(&mut self, offset: i64, received: bool) -> bool {
+        let change = offset - self.standing();
+        if change > HYSTERESIS_SAMPLES as i64 + DRIFT_MARGIN {
+            return true;
+        }
+        if !received {
+            return false;
+        }
+        // One wake can be late by almost 10 ms. If the next ones find the same, it was a pause.
+        self.late = if change > DRIFT_LIMIT { self.late + 1 } else { 0 };
+        if self.late < PAUSE_WAKES {
+            return false;
+        }
+        // Fill it if the sound is early by more than 10 ms, and not only because of drift.
+        let fill = offset.min(offset - self.drift() + DRIFT_MARGIN) > HYSTERESIS_SAMPLES as i64;
+        // Otherwise the sound may be early from now on. The next window tells. Only it can move
+        // the origin, because three late wakes can also meet by chance.
+        (self.received, self.distance, self.late) = (0, None, 0);
+        fill
+    }
+
+    // `queue` holds the new sound from the frame `new` on.
+    fn follow(&mut self, offset: i64, queue: &mut VecDeque<u8>, new: usize) {
+        if self.received == 0 || offset < self.lowest {
+            self.lowest = offset;
+        }
+        let excess = self.excess();
+        let end = queue.len() / BLOCK_ALIGN;
+        // Spread the edits over the window. Go backward because an edit moves what follows it.
+        for from in (new..end).step_by(EDIT_SECTION).rev() {
+            let to = end.min(from + EDIT_SECTION);
+            let due = |frame| (self.received + (frame - new) as i64) * excess.abs() / DRIFT_WINDOW;
+            if due(from) < due(to) && edit_frame(queue, from..to, excess > 0) {
+                self.lowest -= excess.signum();
+            }
+        }
+        self.received += (end - new) as i64;
+        if self.received < DRIFT_WINDOW {
+            return;
+        }
+        self.received = 0;
+        let origin = self.origin.get_or_insert(self.lowest);
+        let mut distance = self.lowest - *origin;
+        if distance.abs() > DRIFT_LIMIT {
+            // Being early by more than 10 ms must stay a reason to fill.
+            *origin = self.lowest.min(HYSTERESIS_SAMPLES as i64);
+            distance = 0;
+        }
+        self.distance = Some(distance);
+    }
+}
+
 struct Capture<S: CaptureSource> {
     source: S,
     stream: Option<OpenStream<S::Stream>>,
@@ -549,6 +654,7 @@ struct Capture<S: CaptureSource> {
     queued_audio: VecDeque<u8>,
     // Absolute sample positions so a stop can resume a partially sent gap.
     gap: std::ops::Range<u64>,
+    drift: Drift,
     scratch: Vec<u8>,
     first_frame: FirstFrameSignal,
     stop: EndBoundary,
@@ -566,6 +672,7 @@ impl<S: CaptureSource> Capture<S> {
             stream: None,
             queued_audio: VecDeque::new(),
             gap: 0..0,
+            drift: Drift::default(),
             scratch: Vec::new(),
             first_frame,
             stop,
@@ -680,6 +787,11 @@ impl<S: CaptureSource> Capture<S> {
                 empty_at.map_or(target_samples, |at| elapsed_samples(t0, at))
             }
         };
+        let offset = end as i64 - start as i64;
+        // Drift is no gap, not even with a late wake on top of it.
+        let first = self.drift.is_new();
+        let pause = first || self.drift.is_pause(offset, new > 0);
+        let end = if pause { end } else { end.min(start + HYSTERESIS_SAMPLES) };
         let opened = match &self.stream {
             Some(open) if new > 0 || restart.is_some() => elapsed_samples(t0, open.opened_at),
             _ => 0,
@@ -687,6 +799,12 @@ impl<S: CaptureSource> Capture<S> {
         let restart = restart.map(|at| elapsed_samples(t0, at));
         let interrupted = new > 0 && received.interrupted;
         self.gap = start..gap_end(start, end, opened, restart, interrupted);
+        if new > 0 && !interrupted && first {
+            // Silence comes before this sound, so fill it up to here. If this wake is late, the
+            // sound begins up to 10 ms late. That leaves room for later wakes that are late too,
+            // while a rest of the silence would become a hole at the first of them.
+            self.gap.end = self.gap.end.max(end);
+        }
         // Reopening counted the whole call as an outage. Give back only
         // the part covered by accepted PCM, including a drain cut by stop.
         if restart.is_some() && new > 0 && self.gap.end < opened {
@@ -695,6 +813,13 @@ impl<S: CaptureSource> Capture<S> {
         }
         if self.stop.observe(now).is_some() {
             return PushResult::StopRequested;
+        }
+        if !self.gap.is_empty() {
+            self.drift = Drift::default();
+        }
+        if new > 0 {
+            let filled = self.gap.end.saturating_sub(start) as i64;
+            self.drift.follow(offset - filled, &mut self.queued_audio, old as usize);
         }
         let result = self.push_due(sink, pushed_samples, target_samples, true);
         if result != PushResult::Continue {
@@ -788,6 +913,7 @@ impl<S: CaptureSource> Capture<S> {
         }
         // Sound of the old device that is not due yet would play over the new one.
         self.queued_audio.clear();
+        self.drift = Drift::default();
         if let Some(old) = self.stream.take() {
             self.lost_since.get_or_insert(self.source.now());
             self.source.close(old.stream);
@@ -859,6 +985,30 @@ fn queue_packet(queue: &mut VecDeque<u8>, bytes: &[u8], silent: bool, stop: &Onc
         queue.resize(queue.len().saturating_add(bytes.len()), 0);
     } else {
         queue.extend(bytes);
+    }
+    true
+}
+
+// Repeats or drops the frame in this range where that changes the sound least.
+fn edit_frame(queue: &mut VecDeque<u8>, range: std::ops::Range<usize>, repeat: bool) -> bool {
+    let pcm = &queue.make_contiguous()[range.start * BLOCK_ALIGN..range.end * BLOCK_ALIGN];
+    // A repeated frame stands before the next one. A dropped one makes its neighbors meet.
+    let reach = if repeat { 1 } else { 2 };
+    let sample = |at| i32::from(i16::from_le_bytes([pcm[at], pcm[at + 1]]));
+    let change = |frame: &usize| -> u32 {
+        let left = frame * BLOCK_ALIGN;
+        [left, left + 2].map(|at| sample(at).abs_diff(sample(at + reach * BLOCK_ALIGN))).iter().sum()
+    };
+    let Some(best) = (0..range.len().saturating_sub(reach)).min_by_key(change) else {
+        return false;
+    };
+    let at = (range.start + best + 1) * BLOCK_ALIGN;
+    if repeat {
+        for byte in at..at + BLOCK_ALIGN {
+            queue.insert(byte, queue[byte - BLOCK_ALIGN]);
+        }
+    } else {
+        drop(queue.drain(at..at + BLOCK_ALIGN));
     }
     true
 }
@@ -1468,8 +1618,6 @@ mod tests {
         sleep_at: Option<u64>,
         // The audio thread does not run for 500 ms in the wait that begins at this time.
         stall_at: Option<u64>,
-        // How much faster than the clock the devices run, in millionths.
-        drift_ppm: i64,
     }
 
     impl Default for Script {
@@ -1487,7 +1635,6 @@ mod tests {
                 stop_at_frame: None,
                 sleep_at: None,
                 stall_at: None,
-                drift_ppm: 0,
             }
         }
     }
@@ -1627,8 +1774,7 @@ mod tests {
             if stream.device == IDLE || previous == self.0.now.get() {
                 return Ok(None);
             }
-            let rate = i128::from(SAMPLE_RATE) * i128::from(1_000_000 + self.0.script.drift_ppm);
-            let played = |until: Duration| (until.as_nanos() as i128 * rate / 1_000_000_000_000_000) as u64;
+            let played = |until: Duration| elapsed_samples(self.0.start, self.0.start + until);
             let mut frames = played(self.0.now.get()) - played(previous);
             if stream.device == A && previous.as_millis() < 200 && now >= 200 {
                 frames += self.0.script.burst_frames;
@@ -1676,29 +1822,158 @@ mod tests {
         })
     }
 
-    // Records for an hour. Returns the added silence and the longest delay of the sound, in frames.
-    fn record_an_hour(drift_ppm: i64) -> (u64, u64) {
-        const HOUR: u64 = 3_600_000;
-        let state = fake_state(Script { drift_ppm, stop: 2 * HOUR, ..Script::default() });
-        let mut capture =
-            Capture::new(FakeSource(state.clone()), state.first_frame.clone(), state.stop.clone());
-        capture.open().unwrap();
-        let t0 = capture.wait_for_first_frame().unwrap();
-        let silence = Arc::new(Mutex::new(0));
-        let added = silence.clone();
-        let sink: AudioSink = Arc::new(move |packet| {
-            if packet[0] == 0 {
-                *added.lock().unwrap() += (packet.len() / BLOCK_ALIGN) as u64;
+    const PACKET: u64 = 480;
+
+    // A device that plays by its own clock and hands over packets of 10 ms.
+    struct Clocked {
+        start: Instant,
+        now: Cell<Duration>,
+        // How much faster than the PC its clock runs, in millionths.
+        ppm: i64,
+        // How many packets come together, and the time between two of them.
+        burst: u64,
+        spacing: Duration,
+        // The audio thread wakes up to 4 ms late, and 10 to 20 ms late once in 50 times.
+        late: bool,
+        // How late three wakes in a row are, every 20 seconds.
+        three_late: Duration,
+        // When its sound begins, and when it stands still for how long.
+        begins: Duration,
+        pause: (Duration, Duration),
+        sound: Option<fn(u64) -> [u8; BLOCK_ALIGN]>,
+        packets: Cell<u64>,
+        random: Cell<u64>,
+    }
+
+    impl Clocked {
+        fn new(ppm: i64) -> Self {
+            Self {
+                start: Instant::now(),
+                now: Cell::default(),
+                ppm,
+                burst: 1,
+                spacing: Duration::ZERO,
+                late: false,
+                three_late: Duration::ZERO,
+                begins: Duration::ZERO,
+                pause: (Duration::MAX, Duration::ZERO),
+                sound: None,
+                packets: Cell::default(),
+                random: Cell::new(1),
             }
+        }
+
+        fn played_at(&self, frame: u64) -> Duration {
+            let rate = u128::from(SAMPLE_RATE * 1_000_000_u64.checked_add_signed(self.ppm).unwrap());
+            let played = Duration::from_nanos((u128::from(frame) * 1_000_000_000_000_000).div_ceil(rate) as u64);
+            let at = self.begins + played;
+            let (from, length) = self.pause;
+            if at > from { at + length } else { at }
+        }
+
+        fn next_packet_at(&self) -> Duration {
+            let packet = self.packets.get();
+            let end = (packet / self.burst + 1) * self.burst * PACKET;
+            self.played_at(end) + self.spacing * (packet % self.burst) as u32
+        }
+
+        fn random_below(&self, limit: u64) -> u64 {
+            self.random.set(self.random.get().wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
+            (self.random.get() >> 33) % limit
+        }
+    }
+
+    impl CaptureSource for Clocked {
+        type Stream = ();
+
+        fn now(&self) -> Instant { self.start + self.now.get() }
+        fn default_id(&self) -> Result<String, String> { Ok("test".into()) }
+        fn open(&self) -> Result<(String, (), Instant), String> { Ok((self.default_id()?, (), self.now())) }
+        fn close(&self, _: ()) {}
+
+        fn wait(&self, _: Option<&()>, timeout: Duration) -> Result<(), String> {
+            let late = match self.late.then(|| self.random_below(50)) {
+                None => 0,
+                Some(0) => 10_000 + self.random_below(10_000),
+                Some(_) => self.random_below(4_000),
+            };
+            let three_late = if self.packets.get() % 2_000 < 1_997 { Duration::ZERO } else { self.three_late };
+            let now = self.now.get();
+            self.now.set(self.next_packet_at().clamp(now, now + timeout) + Duration::from_micros(late) + three_late);
+            Ok(())
+        }
+
+        fn read_packet(&self, _: &(), scratch: &mut Vec<u8>) -> Result<Option<(usize, bool)>, String> {
+            if self.now.get() < self.next_packet_at() {
+                return Ok(None);
+            }
+            let first = self.packets.replace(self.packets.get() + 1) * PACKET;
+            scratch.resize(PACKET as usize * BLOCK_ALIGN, A);
+            if let Some(sound) = self.sound {
+                for (frame, at) in scratch.chunks_exact_mut(BLOCK_ALIGN).zip(first..) {
+                    frame.copy_from_slice(&sound(at));
+                }
+            }
+            Ok(Some((scratch.len(), false)))
+        }
+    }
+
+    #[derive(Default)]
+    struct Heard {
+        // Position and length of each run of added silence.
+        gaps: Vec<(u64, u64)>,
+        // When a wake added (1) or dropped (-1) frames.
+        edits: Vec<(Duration, i64)>,
+        // How late the sound is after the first five seconds, at least and at most, in frames.
+        delays: Option<(i64, i64)>,
+        pcm: Vec<u8>,
+    }
+
+    fn listen(source: Clocked, seconds: u64) -> Heard {
+        let start = source.start;
+        let mut capture = Capture::new(source, FirstFrameSignal::default(), EndBoundary::default());
+        capture.open().unwrap();
+        let output = Arc::new(Mutex::new((0, Heard::default())));
+        let written = output.clone();
+        let keep = capture.source.sound.is_some();
+        let sink: AudioSink = Arc::new(move |packet| {
+            let (position, heard) = &mut *written.lock().unwrap();
+            let length = (packet.len() / BLOCK_ALIGN) as u64;
+            if packet[..BLOCK_ALIGN] == [0; BLOCK_ALIGN] {
+                match heard.gaps.last_mut() {
+                    Some((from, silent)) if *from + *silent == *position => *silent += length,
+                    _ => heard.gaps.push((*position, length)),
+                }
+            }
+            if keep {
+                heard.pcm.extend_from_slice(packet);
+            }
+            *position += length;
             AudioSinkResult::Sent
         });
-        let (mut pushed, mut delay) = (0, 0);
-        while state.ms() < HOUR {
-            assert!(capture.step(&sink, t0, &mut pushed) == PushResult::Continue);
-            delay = delay.max((capture.queued_audio.len() / BLOCK_ALIGN) as u64);
+        let mut pushed = 0;
+        let mut edited = 0;
+        while capture.source.now.get() < Duration::from_secs(seconds) {
+            let before = capture.source.packets.get();
+            assert!(capture.step(&sink, start, &mut pushed) == PushResult::Continue);
+            let heard = &mut output.lock().unwrap().1;
+            let silence: u64 = heard.gaps.iter().map(|(_, length)| length).sum();
+            let received = capture.source.packets.get() * PACKET;
+            let end = pushed + (capture.queued_audio.len() / BLOCK_ALIGN) as u64;
+            let change = (end - silence) as i64 - received as i64 - edited;
+            if change != 0 {
+                edited += change;
+                heard.edits.push((capture.source.now.get(), change));
+            }
+            if capture.source.now.get() > Duration::from_secs(5) && capture.source.packets.get() > before {
+                let due = elapsed_samples(start, start + capture.source.played_at(received));
+                let delay = end as i64 - due as i64;
+                let (least, most) = heard.delays.unwrap_or((delay, delay));
+                heard.delays = Some((least.min(delay), most.max(delay)));
+            }
         }
-        let silence = *silence.lock().unwrap();
-        (silence, delay)
+        drop(sink);
+        Arc::into_inner(output).unwrap().into_inner().unwrap().1
     }
 
     fn record(script: Script) -> Recorded {
@@ -1997,11 +2272,214 @@ mod tests {
 
     #[test]
     fn a_device_with_a_wrong_clock_stays_close_to_the_video() {
-        // 100 ppm are 360 ms in an hour. Only a slow device leaves gaps, of 10 ms each.
-        assert_eq!(record_an_hour(100), (0, frames(100)));
-        let (silence, delay) = record_an_hour(-100);
-        assert!((frames(350)..=frames(360)).contains(&silence), "{silence}");
-        assert_eq!(delay, 0);
+        let hear = |ppm: i64, seconds: u64| {
+            let heard = listen(Clocked { late: true, begins: Duration::from_millis(7), ..Clocked::new(ppm) }, seconds);
+            // Silence only before the sound. The first wake is late too.
+            assert!(matches!(heard.gaps[..], [(0, 336..=528)]), "{ppm} ppm: {:?}", heard.gaps);
+            let (least, most) = heard.delays.unwrap();
+            // 5 ms, and the drift of the two seconds until the edits answer it.
+            let limit = 240 + 96 * ppm.abs() / 1_000;
+            assert!(least >= -limit && most <= limit, "{ppm} ppm: {least} to {most} frames late");
+            // One edit for each frame of drift, except for the last 3 ms.
+            assert!(heard.edits.iter().all(|(_, frames)| frames.signum() == -ppm.signum()), "{ppm} ppm");
+            let edits: u64 = heard.edits.iter().map(|(_, frames)| frames.unsigned_abs()).sum();
+            let drift = ppm.unsigned_abs() * seconds * SAMPLE_RATE / 1_000_000;
+            assert!((drift.saturating_sub(150)..=drift).contains(&edits), "{ppm} ppm: {edits} edits");
+        };
+        thread::scope(|scope| {
+            for ppm in [-100, -22, 0, 22, 100] {
+                scope.spawn(move || hear(ppm, 3_600));
+            }
+            for ppm in [-1_000, 1_000] {
+                scope.spawn(move || hear(ppm, 120));
+            }
+        });
+    }
+
+    #[test]
+    fn late_wakes_in_a_row_do_not_move_the_sound() {
+        for ppm in [-100, -22, 22, 100] {
+            for three_late in [5_500, 7_000, 9_000].map(Duration::from_micros) {
+                let heard = listen(Clocked { three_late, ..Clocked::new(ppm) }, 600);
+                assert!(heard.gaps.is_empty(), "{ppm} ppm, {three_late:?}: {:?}", heard.gaps);
+                let (least, most) = heard.delays.unwrap();
+                let limit = 240 + 96 * ppm.abs() / 1_000;
+                assert!(least >= -limit && most <= limit, "{ppm} ppm, {three_late:?}: {least} to {most} frames late");
+            }
+        }
+    }
+
+    #[test]
+    fn drift_since_the_last_measurement_makes_no_hole_at_a_late_wake() {
+        for random in 0..40 {
+            let heard = listen(Clocked { late: true, random: Cell::new(random), ..Clocked::new(-100) }, 30);
+            assert!(heard.gaps.iter().all(|(from, _)| *from == 0), "{random}: {:?}", heard.gaps);
+        }
+    }
+
+    #[test]
+    fn a_clock_too_wrong_for_edits_cannot_shift_the_sound_far() {
+        for ppm in [-10_000, -5_000, -2_500, 2_500, 5_000, 10_000] {
+            let (least, most) = listen(Clocked::new(ppm), 120).delays.unwrap();
+            // Early by the usual 10 ms, 5 ms of pause that count as drift, and one second of it.
+            assert!(least >= -768 && most <= frames(100) as i64, "{ppm} ppm: {least} to {most} frames late");
+        }
+    }
+
+    #[test]
+    fn edits_are_spread_over_the_sound() {
+        for ppm in [-22, 22] {
+            let heard = listen(Clocked::new(ppm), 600);
+            let times = heard.edits.iter().map(|(at, _)| at.as_millis());
+            let closest = times.clone().zip(times.skip(1)).map(|(at, next)| next - at).min();
+            assert!(closest.is_some_and(|time| time >= 400), "{ppm} ppm: {closest:?} ms");
+        }
+    }
+
+    #[test]
+    fn a_device_that_delivers_in_bursts_gets_no_holes_either() {
+        for (ppm, seconds) in [(-1_000, 40), (-100, 150), (100, 150), (1_000, 40)] {
+            for (late, spacing) in [(false, 0), (false, 100), (true, 0), (true, 100)] {
+                let spacing = Duration::from_micros(spacing);
+                let heard = listen(Clocked { late, burst: 5, spacing, ..Clocked::new(ppm) }, seconds);
+                // A wake that is late or meets half a burst can take the wait for a pause. From
+                // then on the queue holds enough sound for it.
+                assert!(heard.gaps.iter().all(|(from, _)| *from < 5 * SAMPLE_RATE), "{ppm} ppm: {:?}", heard.gaps);
+                let (least, most) = heard.delays.unwrap();
+                let queued = if spacing.is_zero() { 0 } else { 40 }.max(if late { 20 } else { 0 });
+                let limit = frames(queued) as i64 + 240;
+                assert!(least >= -240 && most <= limit, "{ppm} ppm: {least} to {most} frames late");
+                assert!(heard.edits.iter().all(|(_, frames)| frames.signum() == -ppm.signum()), "{ppm} ppm");
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_wake_makes_no_hole_in_sound_that_begins_at_any_time() {
+        for begins in 0..10 {
+            // The sound also stops for a while, so it begins twice.
+            let begins = Duration::from_millis(begins);
+            let pause = (Duration::from_secs(20), Duration::from_millis(300) + begins);
+            let heard = listen(Clocked { late: true, begins, pause, ..Clocked::new(0) }, 60);
+            let expected = |from: u64| from == 0 || (959_000..=961_000).contains(&from);
+            assert!(heard.gaps.iter().all(|(from, _)| expected(*from)), "{begins:?}: {:?}", heard.gaps);
+            // Late by no more than the first wake after the silence.
+            let (least, most) = heard.delays.unwrap();
+            assert!(least >= 0 && most <= 480, "{begins:?}: {least} to {most} frames late");
+            assert!(heard.edits.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_reopened_device_is_measured_anew() {
+        let source = Clocked { late: true, ..Clocked::new(-1_000) };
+        let start = source.start;
+        let mut capture = Capture::new(source, FirstFrameSignal::default(), EndBoundary::default());
+        capture.open().unwrap();
+        let silence = Arc::new(Mutex::new(0));
+        let added = silence.clone();
+        let sink: AudioSink = Arc::new(move |packet| {
+            *added.lock().unwrap() += if packet[0] == 0 { packet.len() / BLOCK_ALIGN } else { 0 };
+            AudioSinkResult::Sent
+        });
+        let mut pushed = 0;
+        let mut listen = |capture: &mut Capture<Clocked>, wakes| {
+            for _ in 0..wakes {
+                assert!(capture.step(&sink, start, &mut pushed) == PushResult::Continue);
+            }
+            std::mem::take(&mut *silence.lock().unwrap())
+        };
+        listen(&mut capture, 350);
+        assert!(capture.drift.distance > Some(DRIFT_TOLERANCE));
+        assert!(capture.reopen().is_some());
+        assert!(capture.drift.is_new());
+        assert_eq!(capture.drift.distance, None);
+        // Silence only until the new sound begins.
+        assert!(listen(&mut capture, 1) <= 480);
+        assert_eq!(listen(&mut capture, 1_000), 0);
+    }
+
+    #[test]
+    fn a_pause_of_the_device_is_not_spread_over_the_sound_after_it() {
+        for ppm in [-22, 0, 22] {
+            let pause = |length| {
+                let pause = (Duration::from_secs(20), Duration::from_millis(length));
+                listen(Clocked { pause, ..Clocked::new(ppm) }, 40)
+            };
+            // Without a drift of 1 ms there is nothing to edit yet.
+            let long = pause(15);
+            assert!(matches!(long.gaps[..], [(959_520..=960_000, 690..=750)]), "{ppm} ppm: {:?}", long.gaps);
+            assert!(long.edits.is_empty(), "{ppm} ppm: {} edits", long.edits.len());
+            let short = pause(8);
+            assert_eq!(short.gaps, []);
+            assert!(short.edits.is_empty(), "{ppm} ppm: {} edits", short.edits.len());
+        }
+    }
+
+    #[test]
+    fn a_pause_is_filled_where_it_is_or_not_at_all() {
+        for (late, ppm) in [false, true].into_iter().flat_map(|late| [-100, -22, 0, 22].map(|ppm| (late, ppm))) {
+            for length in [7_000, 9_000, 10_000, 10_800, 12_000].map(Duration::from_micros) {
+                // At several points of the measurement that is going on.
+                for from in (12_000..14_000).step_by(170).map(Duration::from_millis) {
+                    let random = Cell::new(from.as_millis() as u64);
+                    let heard = listen(Clocked { late, random, pause: (from, length), ..Clocked::new(ppm) }, 20);
+                    let case = format!("{ppm} ppm, late {late}, {length:?} at {from:?}: {:?}", heard.gaps);
+                    // The first late wake also leaves a gap before the sound.
+                    let gaps: Vec<_> = heard.gaps.iter().filter(|(at, _)| *at > 0).collect();
+                    let paused = frames(from.as_millis() as u64);
+                    let place = paused - frames(20)..=paused + frames(50);
+                    assert!(gaps.iter().all(|(at, _)| place.contains(at)), "{case}");
+                    if !late {
+                        // The sound may stay early by up to 10 ms and the drift, because three
+                        // late wakes look like a shorter pause. So one lost packet of exactly
+                        // that length is filled only if the device is already behind.
+                        let drift = -ppm * from.as_millis() as i64 * 48 / 1_000_000;
+                        let missing = (length.as_micros() * 48 / 1_000) as i64 + drift;
+                        let filled: u64 = gaps.iter().map(|(_, length)| length).sum();
+                        let expected = if length >= Duration::from_millis(10) && missing > 480 { missing } else { 0 };
+                        assert!((filled as i64 - expected).abs() <= 10, "{case}");
+                        assert!(gaps.len() <= 1, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_edit_changes_one_frame_where_the_sound_hardly_moves() {
+        // Neighbors are far apart, except from 100 to 101 and, across one frame, from 200 to 202.
+        // Around 300 only the left channel stands still.
+        fn sound(frame: u64) -> [u8; BLOCK_ALIGN] {
+            let noise = |at: u64| (at as u16 + 1).wrapping_mul(40_503) as i16;
+            let at = frame % PACKET;
+            let [left, right] = match at {
+                101 => [noise(100) + 1, noise(100)],
+                202 => [noise(200), noise(200) - 1],
+                300..=302 => [noise(300), noise(at)],
+                _ => [noise(at); 2],
+            };
+            let ([a, b], [c, d]) = (left.to_le_bytes(), right.to_le_bytes());
+            [a, b, c, d]
+        }
+
+        for (ppm, place) in [(-1_000, 100), (1_000, 201)] {
+            let heard = listen(Clocked { sound: Some(sound), ..Clocked::new(ppm) }, 20);
+            let mut next = 0;
+            let mut edits = Vec::new();
+            for frame in heard.pcm.chunks_exact(BLOCK_ALIGN) {
+                if frame != sound(next) {
+                    let edited = if ppm < 0 { next - 1 } else { next };
+                    edits.push(edited);
+                    next = if ppm < 0 { edited } else { edited + 1 };
+                    assert_eq!(frame, sound(next), "{ppm} ppm at {next}");
+                }
+                next += 1;
+            }
+            assert!(edits.iter().all(|frame| frame % PACKET == place), "{ppm} ppm: {edits:?}");
+            // Twenty seconds of drift, except for the last 3 ms.
+            assert!((810..=960).contains(&edits.len()), "{ppm} ppm: {}", edits.len());
+        }
     }
 
     #[test]
