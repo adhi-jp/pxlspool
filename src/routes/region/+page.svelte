@@ -387,7 +387,8 @@
     if (isReloadKey(event)) event.preventDefault();
     if (isLoupeKey(event) && !event.ctrlKey && !event.altKey && !event.metaKey) {
       event.preventDefault();
-      if (!event.repeat && !finished && loupeStatus !== "ended" && !loupeHeld) {
+      // Take a repeat as well, because the key can go down before this window has the focus.
+      if (!finished && loupeStatus !== "ended" && !loupeHeld) {
         loupeHeld = true;
         void sampleLoupe();
       }

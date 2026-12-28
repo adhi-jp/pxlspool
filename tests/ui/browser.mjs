@@ -3796,6 +3796,14 @@ await overlayTest("the key in the place of Z magnifies on a layout without Latin
   assert(same(await confirmed(), { x: 101, y: 120, width: 240, height: 200 }), "Magnification changed the confirmed region");
 }, 1, () => "width=900&height=640&x=101&y=120&w=240&h=200");
 
+await overlayTest("Z that was pressed before the selector opened shows the magnifier", async () => {
+  mock.handlers.set("region_loupe", () => loupeFrame(7));
+  await hold("z", { repeat: true });
+  assert(find(".loupe"), "The held key did not open the magnifier");
+  await hold("z", { repeat: true });
+  assert(argsOf("region_loupe").length === 1, "A repeat took another sample");
+}, 1, () => "x=100&y=100&w=240&h=200");
+
 await overlayTest("the toolbar does not cover the magnifier", async () => {
   mock.handlers.set("region_loupe", () => loupeFrame(7));
   await hold("z");
