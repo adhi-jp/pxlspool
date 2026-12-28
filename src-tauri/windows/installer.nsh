@@ -1,5 +1,7 @@
 AllowSkipFiles off
 
+!define PXL_RUNNING "pxlspool is still running and may be recording. Stop the recording and close pxlspool, then retry."
+
 Var PxlUpdateLock
 Var PxlRetries
 
@@ -36,12 +38,35 @@ pxl_close_try:
     nsis_tauri_utils::FindProcessCurrentUser "${MAINBINARYNAME}.exe"
     Pop $0
     ${If} $0 = 0
-      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "pxlspool is still running and may be recording. Stop the recording and close pxlspool, then retry." /SD IDCANCEL IDRETRY pxl_close_try
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${PXL_RUNNING}" /SD IDCANCEL IDRETRY pxl_close_try
       SetErrorLevel 2
       Abort "pxlspool is still running."
     ${EndIf}
   ${EndIf}
 !macroend
+
+; The next page can run the uninstaller of 0.4.1 or earlier, which would end a recording.
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE PxlLeaveWelcome
+Function PxlLeaveWelcome
+  StrCpy $PxlRetries 1
+pxl_welcome_try:
+  ; Windows allows no write access to a running program. The plugin that finds processes is not
+  ; available this early in the script.
+  System::Call 'kernel32::CreateFileW(w "$INSTDIR\pxlspool.exe", i 0x40000000, i 7, p 0, i 3, i 0, p 0) p.r0 ?e'
+  Pop $1
+  ${If} $0 P<> -1
+    System::Call 'kernel32::CloseHandle(p r0)'
+  ${ElseIf} $1 = 32
+    ${If} $PxlRetries > 0
+      StrCpy $PxlRetries 0
+      nsExec::Exec /TIMEOUT=30000 '"$INSTDIR\pxlspool-cli.exe" quit'
+      Pop $0
+      Goto pxl_welcome_try
+    ${EndIf}
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${PXL_RUNNING}" /SD IDCANCEL IDRETRY pxl_welcome_try
+    Abort
+  ${EndIf}
+FunctionEnd
 
 !macro NSIS_HOOK_PREINSTALL
   StrCpy $PxlUpdateLock ""
