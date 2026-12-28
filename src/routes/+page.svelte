@@ -1375,7 +1375,10 @@
     if (event.shiftKey) modifiers.push("Shift");
     if (event.metaKey) modifiers.push("Super");
     let code = event.code;
-    if (!linux) {
+    if (linux) {
+      // X11 registers the key that types this letter. With several layouts it can be another key.
+      if (/^[a-z]$/i.test(event.key)) code = `Key${event.key.toUpperCase()}`;
+    } else {
       // Windows registers a virtual key, and the layout decides which position sends it.
       const attempt = hotkeyAttempt;
       code = (await invoke<string | null>("hotkey_key_name", { virtualKey: event.keyCode })) ?? "";

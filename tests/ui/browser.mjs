@@ -942,7 +942,14 @@ await test("canceling capture drops a key whose name is still being requested", 
   assert(!mock.calls.includes("apply_hotkey") && button.classList.contains("capturing"), "A late name was applied");
 });
 
-await test("Linux stores the position of the pressed key", async () => {
+await test("Linux stores the letter that the layout types", async () => {
+  await click(gear());
+  await click(find(".hotkey-capture"));
+  await press("A", { code: "KeyQ", ctrlKey: true, shiftKey: true });
+  assert(mock.settings.hotkey === "Ctrl+Shift+KeyA", `Stored ${mock.settings.hotkey}`);
+}, { setup: () => { mock.platform = "Linux x86_64"; } });
+
+await test("Linux stores the position of a key that types no letter", async () => {
   await click(gear());
   await click(find(".hotkey-capture"));
   await pressSemicolon(187);
