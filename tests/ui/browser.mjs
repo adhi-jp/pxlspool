@@ -3554,6 +3554,34 @@ await overlayTest("Japanese region keyboard feedback matches the confirmed physi
   assert(same(await confirmed(), { x: 120, y: 80, width: 240, height: 160 }), "Wrong region payload");
 }, 1, () => "width=480&height=320&lang=ja");
 
+await overlayTest("the shortcut hint moves to the bottom only while the selection needs its place", async () => {
+  const hint = () => visibleBox(find(".hint"), surface().getBoundingClientRect(), "Shortcut hint");
+  const { left, right, bottom, height } = hint();
+  const center = (left + right) / 2;
+  for (const [label, top, end, place] of [
+    ["a region under the hint", 40, 160, "bottom"],
+    ["dimensions under the hint", bottom + 14, bottom + 60, "bottom"],
+    ["a region clear of the hint", bottom + 60, bottom + 120, "top"],
+    ["a toolbar at the bottom", 40, innerHeight - 24 - height - 12, "top"],
+    ["a full-height region", 0, innerHeight, "top"],
+  ]) {
+    await press("Delete");
+    await drag([center - 100, top], [center + 100, end]);
+    await frame(); // Let the measured sizes update the positions.
+    const box = hint();
+    assert((box.top > innerHeight / 2 ? "bottom" : "top") === place, `The hint is not at the ${place} for ${label}`);
+    if (place === "bottom") {
+      for (const part of [".selection", ".badge", ".toolbar"]) {
+        assert(!overlap(box, find(part).getBoundingClientRect()), `The hint covers ${part} for ${label}`);
+      }
+    }
+  }
+  const covered = hint();
+  const handle = find('[data-handle="n"]');
+  handle.style.top = `${covered.top + covered.height / 2}px`;
+  assert(document.elementFromPoint(center, covered.top + covered.height / 2) === handle, "The hint blocks a handle");
+});
+
 await overlayTest("a full-screen confirmed region can be cleared and redrawn", async () => {
   const width = innerWidth - innerWidth % 2;
   const height = innerHeight - innerHeight % 2;
@@ -3637,6 +3665,17 @@ await overlayTest("the key in the place of Z magnifies on a layout without Latin
   assert(!find(".loupe"), "Releasing the Cyrillic key kept the magnifier visible");
   assert(same(await confirmed(), { x: 101, y: 120, width: 240, height: 200 }), "Magnification changed the confirmed region");
 }, 1, () => "width=900&height=640&x=101&y=120&w=240&h=200");
+
+await overlayTest("the toolbar does not cover the magnifier", async () => {
+  mock.handlers.set("region_loupe", () => loupeFrame(7));
+  await hold("z");
+  const loupe = find(".loupe");
+  const { left, top, width, height } = loupe.getBoundingClientRect();
+  const center = [left + width / 2, top + height / 2];
+  assert(document.elementFromPoint(...center).closest(".toolbar"), "The toolbar is not at the magnifier");
+  loupe.style.pointerEvents = "auto";
+  assert(loupe.contains(document.elementFromPoint(...center)), "The toolbar covers the magnifier");
+}, 1, () => `x=100&y=100&w=${Math.floor((innerWidth - 108) / 2) * 2}&h=${Math.floor(innerHeight / 4) * 2 - 128}`);
 
 await overlayTest("the magnifier discards stale samples and stays usable after a failed sample", async () => {
   const old = deferred();

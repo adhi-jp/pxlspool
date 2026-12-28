@@ -7,6 +7,8 @@
   // The selection is in physical pixels from this screen (= monitor) top-left. Width and height are even.
   type Rect = { x: number; y: number; width: number; height: number };
   type Point = { x: number; y: number };
+  // CSS px, unlike Rect.
+  type Box = { left: number; top: number; width: number; height: number };
   type Drag = { pointerId: number; mode: string; start: Point; origin: Rect | null };
   type EnterTarget = HTMLButtonElement | "surface";
 
@@ -30,6 +32,7 @@
   // Gap to the badge and toolbar placed beside the selection, and margin from the screen edges (CSS px).
   const gap = 8;
   const margin = 8;
+  const hintMargin = 24;
   const loupePixels = 20;
   const loupeZoom = 8;
   const query = new URLSearchParams(location.search);
@@ -55,6 +58,8 @@
   let badgeHeight = $state(0);
   let toolbarWidth = $state(0);
   let toolbarHeight = $state(0);
+  let hintWidth = $state(0);
+  let hintHeight = $state(0);
   let finishErrorHeight = $state(0);
   let finished = $state(false);
   let finishError = $state(0);
@@ -100,16 +105,24 @@
     const toolbarBottom = toolbarPosition.top + toolbarHeight;
 
     // When both elements run out of room below the selection, clear the toolbar first.
-    if (
-      left < toolbarPosition.left + toolbarWidth + gap &&
-      left + badgeWidth + gap > toolbarPosition.left &&
-      top < toolbarBottom + gap &&
-      top + badgeHeight + gap > toolbarPosition.top
-    ) {
+    if (isNear(
+      { left, top, width: badgeWidth, height: badgeHeight },
+      { ...toolbarPosition, width: toolbarWidth, height: toolbarHeight },
+    )) {
       const aboveToolbar = toolbarPosition.top - gap - badgeHeight;
       top = clamp(aboveToolbar >= margin ? aboveToolbar : toolbarBottom + gap, margin, maxTop);
     }
     return { left, top };
+  });
+  // The hint goes to the bottom while the selection needs its place, unless it would cover something there too.
+  let hintAtBottom = $derived.by(() => {
+    if (!box || !badgePosition || !toolbarPosition) return false;
+    const badge = { ...badgePosition, width: badgeWidth, height: badgeHeight };
+    const toolbar = { ...toolbarPosition, width: toolbarWidth, height: toolbarHeight };
+    const hint = { left: (innerWidth - hintWidth) / 2, top: hintMargin, width: hintWidth, height: hintHeight };
+    const bottomHint = { ...hint, top: innerHeight - hintMargin - hintHeight };
+    return [box, badge].some((part) => isNear(part, hint)) &&
+      ![box, badge, toolbar].some((part) => isNear(part, bottomHint));
   });
   let finishErrorTop = $derived.by(() => {
     if (!toolbarPosition || !badgePosition) return margin;
@@ -157,6 +170,11 @@
 
   function clamp(value: number, min: number, max: number) {
     return Math.min(Math.max(value, min), max);
+  }
+
+  function isNear(a: Box, b: Box) {
+    return a.left < b.left + b.width + gap && a.left + a.width + gap > b.left &&
+      a.top < b.top + b.height + gap && a.top + a.height + gap > b.top;
   }
 
   function even(value: number) {
@@ -502,7 +520,14 @@
     </div>
   {/if}
 
-  <p class={finishError ? "visually-hidden" : "hint"} id="region-hint">
+  <p
+    class={finishError ? "visually-hidden" : "hint"}
+    id="region-hint"
+    style:top={hintAtBottom ? "auto" : `${hintMargin}px`}
+    style:bottom={hintAtBottom ? `${hintMargin}px` : undefined}
+    bind:offsetWidth={hintWidth}
+    bind:offsetHeight={hintHeight}
+  >
     <span class="hint-title">{selection ? messages.regionAdjustHint : messages.regionHint}</span>
     <span class="hint-keys">{messages.regionKeys}</span>
     <span class="hint-keys">{loupeStatus ? messages.regionZoomUnavailable : messages.regionZoomHint}</span>
@@ -664,6 +689,7 @@
 
   .loupe {
     position: absolute;
+    z-index: 1;
     top: 50%;
     right: 8px;
     transform: translateY(-50%);
@@ -745,7 +771,6 @@
   }
 
   .hint {
-    top: 24px;
     max-width: calc(100% - 32px);
     padding: 9px 16px;
     display: grid;
