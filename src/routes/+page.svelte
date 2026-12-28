@@ -145,15 +145,15 @@
     lossless: `${messages.codecLabels.lossless} (MKV)`,
   });
   let monitorSelectLabel = $derived.by(() => {
-    if (monitors.length === 0) return messages.noMonitors;
+    // Before the first answers, an empty list says nothing.
+    if (monitors.length === 0) return initialized ? messages.noMonitors : "";
     const monitor = monitors.find(({ index }) => index === selectedMonitorIndex);
     return monitor ? messages.monitorOption(monitor) : messages.selectTarget.monitor;
   });
-  let windowSelectLabel = $derived(
-    windows.length === 0
-      ? messages.noWindows
-      : windows.find(({ hwnd }) => hwnd === selectedWindowHwnd)?.title ?? messages.selectTarget.window,
-  );
+  let windowSelectLabel = $derived.by(() => {
+    if (windows.length === 0) return initialized ? messages.noWindows : "";
+    return windows.find(({ hwnd }) => hwnd === selectedWindowHwnd)?.title ?? messages.selectTarget.window;
+  });
   let saveDirDraft = $state("");
   let saveDirInput = $state<HTMLInputElement>();
   let bitrateDraft = $state("");
@@ -1130,8 +1130,12 @@
       errorMessage = nextCompletionError ? "" : status.error ?? "";
     }
     warningMessage = status.warning ?? "";
-    // Show the result even if a whole recording happened between polls.
-    return (ended || newSave || newFailure) && showRecordingResult();
+    // A whole recording can happen between polls.
+    if (!ended && !newSave && !newFailure) return false;
+    // The recorded window may have closed, and the focus can return before the end is known here.
+    // Wait for a pending Stop to unlock the list.
+    if (captureMode === "window") void tick().then(reloadWindows);
+    return showRecordingResult();
   }
 
   function formatElapsed(seconds: number) {
@@ -1566,7 +1570,7 @@
                 >
                   {@render selectButton(monitorSelectLabel)}
                   {#if monitors.length === 0}
-                    <option value={selectedMonitorIndex}>{messages.noMonitors}</option>
+                    <option value={selectedMonitorIndex}>{monitorSelectLabel}</option>
                   {:else}
                     {#if selectedMonitorIndex === null}
                       <option value={null} disabled>{messages.selectTarget.monitor}</option>
@@ -1609,7 +1613,7 @@
                 >
                   {@render selectButton(windowSelectLabel)}
                   {#if windows.length === 0}
-                    <option value={selectedWindowHwnd}>{messages.noWindows}</option>
+                    <option value={selectedWindowHwnd}>{windowSelectLabel}</option>
                   {:else}
                     {#if selectedWindowHwnd === null}
                       <option value={null} disabled>{messages.selectTarget.window}</option>

@@ -354,6 +354,19 @@ for (const listFirst of [true, false]) {
 }
 
 {
+  const list = deferred();
+  await test("the monitor list says that it is empty only after the first answer", async () => {
+    assert(!find("#monitor").textContent.includes("No monitors found"), "The empty list was reported before the answer");
+    list.resolve([]);
+    await settle();
+    assert(find("#monitor").textContent.includes("No monitors found"), "The empty list was not reported");
+  }, {
+    setup: () => mock.handlers.set("list_monitors", () => list.promise),
+    ready: () => mock.calls.includes("list_monitors"),
+  });
+}
+
+{
   const status = deferred();
   await test("startup waits for its single status request before allowing Start", async () => {
     const button = find(".record-button");
@@ -1813,6 +1826,23 @@ await test("startup prefers the monitor error when both target queries fail", as
   ready: () => find("fieldset.target")?.disabled === false,
 });
 
+{
+  const list = deferred();
+  await test("a window-only session says that no window is open only after the first answer", async () => {
+    const label = () => find("#window").textContent;
+    assert(!label().includes("No windows found"), "The empty list was reported before the answer");
+    list.resolve([]);
+    await settle();
+    assert(label().includes("No windows found"), "The empty list was not reported");
+  }, {
+    setup: () => {
+      windowOnlySession();
+      mock.handlers.set("list_windows", () => list.promise);
+    },
+    ready: () => mock.calls.includes("list_windows"),
+  });
+}
+
 await test("a window-only Linux session starts with a recordable X11 window", async () => {
   const picker = find("#window");
   assert(picker && !picker.disabled, "Window selection is unavailable");
@@ -2520,6 +2550,40 @@ const showingWindows = (...titles) => mock.handlers.set("list_windows", () => ti
 const windowTitles = () => [...find("#window").options].map((option) => option.textContent.trim());
 const focusWindow = async () => { window.dispatchEvent(new Event("focus")); await settle(); };
 const windowRequests = () => argsOf("list_windows").length;
+
+for (const viaStop of [false, true]) {
+  await test(`a window that closed during its recording is deselected after ${viaStop ? "Stop" : "a poll reports the end"}`, async () => {
+    const button = find(".record-button");
+    await click(modeRadio("window"));
+    await click(button);
+    showingWindows([43, "Other"]);
+    const before = windowRequests();
+    // The window returns to the front before the page learns that the recording ended.
+    await focusWindow();
+    assert(windowRequests() === before && find("#window").value === "42", "The list changed during the recording");
+    if (viaStop) {
+      await click(button);
+    } else {
+      completeMockRecording({ saved_path: savedFile });
+      await poll();
+    }
+    await settle();
+    assert(find(".saved") && button.disabled, "The closed window can still be recorded");
+    assert(windowRequests() === before + 1, `Expected one reload, got ${windowRequests() - before}`);
+    await poll();
+    assert(windowRequests() === before + 1, "A later poll reloaded the list again");
+  });
+}
+
+await test("a window that closed during a recording between two polls is deselected", async () => {
+  await click(modeRadio("window"));
+  showingWindows([43, "Other"]);
+  startMockRecording();
+  completeMockRecording({ saved_path: savedFile });
+  await poll();
+  await settle();
+  assert(find(".saved") && find(".record-button").disabled, "The closed window can still be recorded");
+});
 
 await test("switching to Window and focusing the app reload the window list without locking it", async () => {
   showingWindows([42, "Window"], [43, "Opened later"]);
