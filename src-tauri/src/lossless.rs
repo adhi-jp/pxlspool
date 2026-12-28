@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::audio::{
     wav_data_bytes, wav_header, AudioErrorSink, AudioSink, AudioSinkResult, EndBoundary,
-    FirstFrameSignal, PcmWavFile, WAV_HEADER_BYTES,
+    FirstFrameSignal, PcmWavFile, DEVICE_TIMEOUT, WAV_HEADER_BYTES,
 };
 use crate::recording::{
     pack_bgra_rows, read_back, readback_size, remove_claim, CaptureCadence, CaptureRegion, FileIdentity, OutputClaim,
@@ -20,7 +20,8 @@ use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::{Frame, Readback};
 use windows_capture::graphics_capture_api::InternalCaptureControl;
 
-const FFMPEG_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+// If the audio device hangs at stop, FFmpeg gets the end of the sound only after DEVICE_TIMEOUT.
+const FFMPEG_WAIT_TIMEOUT: Duration = DEVICE_TIMEOUT.saturating_add(Duration::from_secs(10));
 const MAX_STOP_CATCH_UP_FRAMES: u32 = 300;
 // If the writer lag at stop, or the lead of an image over its own time, reaches this,
 // the recording is still completed and the user is told.

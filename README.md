@@ -716,8 +716,8 @@ $r.saved_path
   begins, the app stops and tries to save the video already recorded.
   If the message ends with `Output reserved` and a path, the MP4 may be
   incomplete. Check the file and retry with another name.
-  You can also get `Video saved` if the audio device is removed during
-  recording, if the video ends early but the encoder finishes the file, or
+  You can also get `Video saved` if the audio device is removed or stops
+  responding during recording, if the video ends early but the encoder finishes the file, or
   if lossless encoding falls behind (`Lossless encoding could not keep up
   with the recording`). If the app saves the video but cannot add the
   lossless audio track, look for `Audio left as WAV: <path>`.

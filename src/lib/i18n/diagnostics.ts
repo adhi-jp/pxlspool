@@ -70,6 +70,7 @@ const exactMessages = new Map([
   ["FFmpeg did not report the X11 start time", "FFmpeg から録画の開始時刻を取得できませんでした。"],
   ["The video keep-alive thread terminated abnormally", "映像の維持処理スレッドが異常終了しました。"],
   ["The audio capture thread terminated abnormally", "音声キャプチャースレッドが異常終了しました。"],
+  ["The audio device does not respond", "音声デバイスが応答しません。"],
   ["System audio was interrupted while the output device changed", "出力デバイスの切り替え中にシステム音声が途切れました。"],
   ["The lossless video writer thread terminated abnormally", "ロスレス映像の書き込みスレッドが異常終了しました。"],
   ["Could not verify the original file", "録画時に作成したファイルかどうか確認できませんでした。"],

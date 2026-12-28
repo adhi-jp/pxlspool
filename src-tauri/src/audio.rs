@@ -42,11 +42,18 @@ const PAUSE_WAKES: u32 = 3;
 const EDIT_SECTION: usize = 480;
 const DEVICE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MIN_REPORTED_OUTAGE: Duration = Duration::from_secs(2);
+// While a device closes or opens, how often silence is sent, and how far it stays behind the
+// clock, because the new sound has its place from the start of the device on.
+const REOPEN_WAKE: Duration = Duration::from_millis(20);
+const REOPEN_LAG: Duration = Duration::from_millis(100);
+// How long a start or a stop waits for a device call that does not return.
+pub(crate) const DEVICE_TIMEOUT: Duration = Duration::from_secs(10);
 
 // All recording threads share this clock. A single slow writer cannot signal a pause.
 const PAUSE_GAP: Duration = Duration::from_secs(1);
 const SUSPEND_GAP: Duration = Duration::from_secs(30);
 const SUSPENDED: &str = "The system or the app was suspended";
+const NO_RESPONSE: &str = "The audio device does not respond";
 
 pub type FirstFrameSignal = Arc<OnceLock<Instant>>;
 pub type EndBoundary = Arc<VideoEnd>;
@@ -172,6 +179,8 @@ pub(crate) fn send_mp4_audio<E>(
 
 pub struct AudioCapture {
     thread: JoinHandle<()>,
+    // Gets the result of the opening, and disconnects when the thread is done.
+    ready: mpsc::Receiver<Result<(), String>>,
     stop: EndBoundary,
 }
 
@@ -345,56 +354,68 @@ impl AudioCapture {
         first_frame: FirstFrameSignal,
         stop: EndBoundary,
     ) -> Result<Self, String> {
-        let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
         let thread_stop = stop.clone();
+        Self::spawn(stop, DEVICE_TIMEOUT, move |ready_sender| {
+            struct AudioComGuard(std::marker::PhantomData<*const ()>);
+
+            impl Drop for AudioComGuard {
+                fn drop(&mut self) {
+                    wasapi::deinitialize();
+                }
+            }
+
+            if let Err(error) = initialize_mta().ok() {
+                let _ = ready_sender.send(Err(format!(
+                    "Failed to initialize COM for audio: {error}"
+                )));
+                return;
+            }
+            // Balance both S_OK and S_FALSE after run_audio_thread drops its sinks.
+            let _com = AudioComGuard(std::marker::PhantomData);
+            run_audio_thread(sink, error_sink, first_frame, thread_stop, ready_sender);
+        })
+    }
+
+    fn spawn(
+        stop: EndBoundary,
+        limit: Duration,
+        run: impl FnOnce(&mpsc::SyncSender<Result<(), String>>) + Send + 'static,
+    ) -> Result<Self, String> {
+        let (ready_sender, ready) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("pxlspool-audio".into())
-            .spawn(move || {
-                struct AudioComGuard(std::marker::PhantomData<*const ()>);
-
-                impl Drop for AudioComGuard {
-                    fn drop(&mut self) {
-                        wasapi::deinitialize();
-                    }
-                }
-
-                if let Err(error) = initialize_mta().ok() {
-                    let _ = ready_sender.send(Err(format!(
-                        "Failed to initialize COM for audio: {error}"
-                    )));
-                    return;
-                }
-                // Balance both S_OK and S_FALSE after run_audio_thread drops its sinks.
-                let _com = AudioComGuard(std::marker::PhantomData);
-                run_audio_thread(sink, error_sink, first_frame, thread_stop, ready_sender);
-            })
+            .spawn(move || run(&ready_sender))
             .map_err(|error| format!("Could not initialize the audio capture thread: {error}"))?;
-
-        match ready_receiver.recv() {
-            Ok(Ok(())) => Ok(Self { thread, stop }),
-            Ok(Err(error)) => {
-                if thread.join().is_err() {
-                    log_error!("The audio capture thread terminated abnormally");
-                }
-                Err(error)
-            }
-            Err(error) => {
-                if thread.join().is_err() {
-                    log_error!("The audio capture thread terminated abnormally");
-                }
-                Err(format!(
-                    "Could not initialize the audio capture thread: {error}"
-                ))
-            }
+        let audio = Self { thread, ready, stop };
+        let error = match audio.ready.recv_timeout(limit) {
+            Ok(Ok(())) => return Ok(audio),
+            Ok(Err(error)) => error,
+            // If the device opens after all, the thread closes it, because nobody receives that.
+            Err(mpsc::RecvTimeoutError::Timeout) => return Err(NO_RESPONSE.to_string()),
+            Err(error) => format!("Could not initialize the audio capture thread: {error}"),
+        };
+        if let Err(error) = audio.join(limit) {
+            log_error!("{error}");
         }
+        Err(error)
     }
 
     pub fn stop(self) -> Result<(), String> {
+        self.stop_within(DEVICE_TIMEOUT)
+    }
+
+    fn stop_within(self, limit: Duration) -> Result<(), String> {
         self.stop.end(Instant::now(), None);
-        let Self { thread, .. } = self;
-        thread
-            .join()
-            .map_err(|_| "The audio capture thread terminated abnormally".to_string())
+        self.join(limit)
+    }
+
+    // A thread that does not end is left alone. It only has the sink of its own recording, which
+    // takes nothing more once that is finished.
+    fn join(self, limit: Duration) -> Result<(), String> {
+        if self.ready.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+            return Err(NO_RESPONSE.to_string());
+        }
+        self.thread.join().map_err(|_| "The audio capture thread terminated abnormally".to_string())
     }
 }
 
@@ -403,7 +424,7 @@ fn run_audio_thread(
     error_sink: AudioErrorSink,
     first_frame: FirstFrameSignal,
     stop: EndBoundary,
-    ready_sender: mpsc::SyncSender<Result<(), String>>,
+    ready_sender: &mpsc::SyncSender<Result<(), String>>,
 ) {
     let enumerator = match DeviceEnumerator::new() {
         Ok(enumerator) => enumerator,
@@ -414,7 +435,16 @@ fn run_audio_thread(
             return;
         }
     };
-    let mut capture = Capture::new(WasapiSource { enumerator }, first_frame, stop);
+    let capture = Capture::new(WasapiSource { enumerator }, first_frame, stop);
+    open_and_run(capture, &sink, &error_sink, ready_sender);
+}
+
+fn open_and_run<S: CaptureSource>(
+    mut capture: Capture<S>,
+    sink: &AudioSink,
+    error_sink: &AudioErrorSink,
+    ready_sender: &mpsc::SyncSender<Result<(), String>>,
+) {
     if let Err(error) = capture.open() {
         let _ = ready_sender.send(Err(error));
         return;
@@ -423,7 +453,7 @@ fn run_audio_thread(
         capture.close();
         return;
     }
-    capture.run(&sink, &error_sink);
+    capture.run(sink, error_sink);
 }
 
 // The device calls and the clock of the audio thread. Tests replace them.
@@ -787,6 +817,11 @@ impl<S: CaptureSource> Capture<S> {
                 empty_at.map_or(target_samples, |at| elapsed_samples(t0, at))
             }
         };
+        // Silence sent during a slow start can overlap the first sound of the device. Drop that
+        // part, or all sound after it would be late.
+        let overlap = restart.map_or(0, |at| start.saturating_sub(end.max(elapsed_samples(t0, at))));
+        drop(self.queued_audio.drain(..overlap as usize * BLOCK_ALIGN));
+        let (new, end) = (new - overlap, end + overlap);
         let offset = end as i64 - start as i64;
         // Drift is no gap, not even with a late wake on top of it.
         let first = self.drift.is_new();
@@ -831,7 +866,7 @@ impl<S: CaptureSource> Capture<S> {
             return result;
         }
 
-        self.restarted_at = self.reopen();
+        self.restarted_at = self.reopen_during_recording(sink, t0, pushed_samples);
         let observed = match &self.stream {
             Some(open) => open.opened_at,
             None => self.source.now(),
@@ -904,6 +939,41 @@ impl<S: CaptureSource> Capture<S> {
     fn lose_stream(&mut self, error: String) {
         self.lost_since.get_or_insert(self.source.now());
         self.first_error.get_or_insert(error);
+    }
+
+    // FFmpeg reads no video that is far ahead of the sound, and a device can take long to close
+    // or open. The device calls stay on this thread, so another one sends the silence meanwhile.
+    fn reopen_during_recording(&mut self, sink: &AudioSink, t0: Instant, pushed_samples: &mut u64) -> Option<Instant> {
+        if self.stop.get().is_some() {
+            return None;
+        }
+        // The silence takes the place of this sound.
+        self.queued_audio.clear();
+        let stop = self.stop.clone();
+        let (done, reopening) = mpsc::channel::<()>();
+        thread::scope(|scope| {
+            // It cannot share the source, so it reads the clock itself.
+            let send_silence = move || {
+                while reopening.recv_timeout(REOPEN_WAKE) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    let now = Instant::now();
+                    // Also fill up to the end, because the device may never return.
+                    let end = stop.observe(now).copied();
+                    let target = match end {
+                        Some(end) => elapsed_samples(t0, end),
+                        None => elapsed_samples(t0 + REOPEN_LAG, now),
+                    };
+                    let result = push_silence(sink, &stop.at, pushed_samples, target, end.is_none());
+                    if end.is_some() || result == PushResult::SinkGone {
+                        return;
+                    }
+                }
+            };
+            // Without this thread, the same silence follows after the call.
+            let _ = thread::Builder::new().name("pxlspool-silence".into()).spawn_scoped(scope, send_silence);
+            let started_at = self.reopen();
+            drop(done);
+            started_at
+        })
     }
 
     fn reopen(&mut self) -> Option<Instant> {
@@ -2515,6 +2585,214 @@ mod tests {
         let waiting = record(Script { first_frame: 60_000, stop: 70_000, sleep_at: Some(600), ..Script::default() });
         assert_eq!(waiting.runs, []);
         assert_eq!(waiting.errors, [""; 0]);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Call {
+        // The part of an opening before the device captures, and the part after it.
+        Open(u32),
+        Start(u32),
+        Close(u32),
+    }
+
+    // A device in real time. The first stream fails after 600 ms, so another one replaces it.
+    // Each frame of its sound holds its own number since `start`. A test can hold up its calls.
+    struct RealDevice {
+        start: Instant,
+        openings: Cell<u32>,
+        read: Cell<u64>,
+        hold: Box<dyn Fn(Call) + Send>,
+    }
+
+    impl CaptureSource for RealDevice {
+        type Stream = u32;
+
+        fn now(&self) -> Instant {
+            Instant::now()
+        }
+
+        fn default_id(&self) -> Result<String, String> {
+            Ok("test".to_string())
+        }
+
+        fn open(&self) -> Result<(String, u32, Instant), String> {
+            let number = self.openings.get() + 1;
+            self.openings.set(number);
+            (self.hold)(Call::Open(number));
+            let started_at = self.now();
+            self.read.set(elapsed_samples(self.start, started_at));
+            (self.hold)(Call::Start(number));
+            Ok(("test".to_string(), number, started_at))
+        }
+
+        fn close(&self, number: u32) {
+            (self.hold)(Call::Close(number));
+        }
+
+        fn wait(&self, _: Option<&u32>, timeout: Duration) -> Result<(), String> {
+            thread::sleep(timeout.min(Duration::from_millis(10)));
+            Ok(())
+        }
+
+        fn read_packet(&self, number: &u32, scratch: &mut Vec<u8>) -> Result<Option<(usize, bool)>, String> {
+            let played = elapsed_samples(self.start, self.now());
+            if *number == 1 && played > frames(600) {
+                return Err("device lost".to_string());
+            }
+            // Packets of 10 ms, of which the device keeps the last second.
+            let end = played - played % frames(10);
+            let from = self.read.replace(end).max(end.saturating_sub(frames(1_000)));
+            scratch.clear();
+            scratch.extend((from..end).flat_map(|frame| (frame as u32).to_le_bytes()));
+            Ok((from < end).then_some((scratch.len(), false)))
+        }
+    }
+
+    #[test]
+    fn silence_goes_on_while_a_device_closes_or_opens_slowly() {
+        let check = |slow: Call, stop_during_call: bool| {
+            let start = Instant::now();
+            let stop = EndBoundary::default();
+            let end = stop.clone();
+            let hold = Box::new(move |call| {
+                if call == slow {
+                    thread::sleep(Duration::from_millis(700));
+                    if stop_during_call {
+                        end.end(Instant::now(), None);
+                    }
+                    thread::sleep(Duration::from_millis(800));
+                }
+            });
+            let device = RealDevice { start, openings: Cell::new(0), read: Cell::new(0), hold };
+            let mut capture = Capture::new(device, FirstFrameSignal::default(), stop.clone());
+            capture.open().unwrap();
+            let pushes = Arc::new(Mutex::new((vec![start], Vec::new())));
+            let output = pushes.clone();
+            let sink: AudioSink = Arc::new(move |packet| {
+                let mut output = output.lock().unwrap();
+                output.0.push(Instant::now());
+                output.1.extend_from_slice(packet);
+                AudioSinkResult::Sent
+            });
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(2_600));
+                    stop.end(Instant::now(), None);
+                });
+                capture.record(&sink, start);
+            });
+
+            let (times, pcm) = &*pushes.lock().unwrap();
+            let longest = times.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap();
+            assert!(longest < Duration::from_millis(600), "{slow:?}: no sound for {longest:?}");
+            let total = elapsed_samples(start, *stop.get().unwrap());
+            assert_eq!((pcm.len() / BLOCK_ALIGN) as u64, total, "{slow:?}");
+            // All sound stands at its own time, before the call and after it.
+            let sound: Vec<_> = pcm.chunks(BLOCK_ALIGN).zip(0_i64..)
+                .map(|(frame, at)| (at, i64::from(u32::from_le_bytes(frame.try_into().unwrap()))))
+                .filter(|(_, frame)| *frame != 0)
+                .collect();
+            let late = sound.iter().map(|(at, frame)| at - frame).max_by_key(|late| late.abs()).unwrap();
+            assert!(late.unsigned_abs() < frames(200), "{slow:?}: a frame is {late} frames late");
+            let last = sound.last().unwrap().0 as u64;
+            let silent_end = total - last;
+            assert_eq!(silent_end > frames(100), stop_during_call, "{slow:?}: {silent_end} silent frames at the end");
+        };
+        thread::scope(|scope| {
+            for (slow, stop_during_call) in
+                [(Call::Close(1), false), (Call::Open(2), false), (Call::Start(2), false), (Call::Open(2), true)]
+            {
+                scope.spawn(move || check(slow, stop_during_call));
+            }
+        });
+    }
+
+    #[test]
+    fn silence_during_a_slow_opening_ends_with_the_sink() {
+        let start = Instant::now();
+        let hold = Box::new(|call| {
+            if call == Call::Open(2) {
+                thread::sleep(Duration::from_millis(500));
+            }
+        });
+        let device = RealDevice { start, openings: Cell::new(0), read: Cell::new(0), hold };
+        let mut capture = Capture::new(device, FirstFrameSignal::default(), EndBoundary::default());
+        capture.open().unwrap();
+        let refused = Arc::new(Mutex::new(0));
+        let output = refused.clone();
+        let sink: AudioSink = Arc::new(move |_| {
+            // The first stream is lost before that, and the second one starts after it.
+            if start.elapsed() < Duration::from_millis(850) {
+                return AudioSinkResult::Sent;
+            }
+            *output.lock().unwrap() += 1;
+            AudioSinkResult::Done
+        });
+        capture.record(&sink, start);
+        // Once during the opening, and once after it.
+        assert_eq!(*refused.lock().unwrap(), 2);
+    }
+
+    // Fails instead of waiting for ever.
+    fn returned<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> T {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || sender.send(call()));
+        receiver.recv_timeout(Duration::from_secs(5)).expect("the hung device held up the caller")
+    }
+
+    #[test]
+    fn a_hung_device_holds_up_neither_start_nor_stop_and_adds_no_sound_later() {
+        const LIMIT: Duration = Duration::from_millis(600);
+        for hung in [Call::Open(1), Call::Open(2), Call::Close(1)] {
+            let path = crate::recording::tests::temporary_directory("hung-audio").with_extension("wav");
+            let file = File::create_new(&path).unwrap();
+            let error_sink: AudioErrorSink = Arc::new(|_| {});
+            let (wav, sink) = PcmWavFile::create(&file, error_sink.clone()).unwrap();
+            let (release, released) = mpsc::channel::<()>();
+            let (calls_sender, calls) = mpsc::channel();
+
+            let start = Instant::now();
+            let stop = EndBoundary::default();
+            let thread_stop = stop.clone();
+            let limit = if hung == Call::Open(1) { LIMIT } else { DEVICE_TIMEOUT };
+            let started = returned({
+                let stop = stop.clone();
+                move || AudioCapture::spawn(stop, limit, move |ready| {
+                    let hold = Box::new(move |call| {
+                        calls_sender.send(call).unwrap();
+                        if call == hung {
+                            let _ = released.recv();
+                        }
+                    });
+                    let device = RealDevice { start, openings: Cell::new(0), read: Cell::new(0), hold };
+                    let capture = Capture::new(device, Arc::new(OnceLock::from(start)), thread_stop);
+                    open_and_run(capture, &sink, &error_sink, ready);
+                })
+            });
+            if hung == Call::Open(1) {
+                assert_eq!(started.err().as_deref(), Some(NO_RESPONSE));
+                stop.end(Instant::now(), None);
+            } else {
+                let audio = started.unwrap();
+                if hung == Call::Open(2) {
+                    while calls.recv().unwrap() != hung {}
+                }
+                assert_eq!(returned(move || audio.stop_within(LIMIT)).unwrap_err(), NO_RESPONSE);
+            }
+
+            // The finished file has silence up to the end, and stays as it is.
+            wav.finalize().unwrap();
+            let finished = std::fs::read(&path).unwrap();
+            let expected = if hung == Call::Open(1) { 0 } else { elapsed_samples(start, *stop.get().unwrap()) };
+            assert_eq!(((finished.len() - WAV_HEADER_BYTES) / BLOCK_ALIGN) as u64, expected, "{hung:?}");
+            drop(release);
+            // The thread closes what it opened. The list ends when it is done with the device.
+            let calls: Vec<_> = calls.iter().collect();
+            assert!(matches!(calls.last(), Some(Call::Close(_))), "{calls:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), finished, "{hung:?}");
+            drop(file);
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
