@@ -13,7 +13,7 @@ export const savedFile = "C:\\Videos\\out.mp4";
 // calls keeps command names; invocations also keeps each call's arguments.
 export const mock = {
   calls: [], invocations: [], handlers: new Map(), settings: { ...defaults }, status: { ...idle },
-  platform: "Win32", update: null, hotkeyRegistered: false,
+  platform: "Win32", update: null, hotkeyRegistered: false, hotkeyKeyLabel: null,
 };
 export function reset() {
   mock.calls.length = 0;
@@ -24,12 +24,16 @@ export function reset() {
   mock.platform = "Win32";
   mock.update = null;
   mock.hotkeyRegistered = false;
+  mock.hotkeyKeyLabel = null;
 }
 
 export function hotkeyStatus() {
   const { hotkey, hotkey_enabled } = mock.settings;
-  return { hotkey, hotkey_enabled, registered: mock.hotkeyRegistered };
+  return { hotkey, hotkey_enabled, registered: mock.hotkeyRegistered, key_label: mock.hotkeyKeyLabel };
 }
+
+// Windows virtual keys that the tests press.
+const keyNames = { 35: "End", 65: "KeyA", 82: "KeyR", 124: "F13", 187: "Equal" };
 
 export function startMockRecording(expected) {
   const { session_serial, failure_serial } = mock.status;
@@ -98,6 +102,8 @@ export async function invoke(command, args) {
     case "end_hotkey_capture":
       mock.hotkeyRegistered = mock.settings.hotkey_enabled;
       return hotkeyStatus();
+    case "hotkey_key_name": return keyNames[args.virtualKey] ?? null;
+    case "hotkey_key_label": return mock.hotkeyKeyLabel;
     case "select_region": return null;
     case "restart_for_update":
     case "open_release_page":

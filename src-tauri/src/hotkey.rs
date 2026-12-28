@@ -11,6 +11,8 @@ pub struct Status {
     hotkey: String,
     hotkey_enabled: bool,
     registered: bool,
+    #[cfg(windows)]
+    key_label: Option<char>,
 }
 
 #[derive(Debug, Serialize)]
@@ -43,6 +45,178 @@ pub(crate) fn parse(value: &str) -> Result<Shortcut, String> {
         return Err("A hotkey must include Ctrl, Alt, Shift, or Win (F13 to F24 can be used alone)".to_string());
     }
     Ok(shortcut)
+}
+
+// The key names are positions on a US keyboard, but Windows matches the virtual key, which each
+// keyboard layout assigns to its own positions and characters.
+#[cfg(windows)]
+mod virtual_key {
+    use tauri_plugin_global_shortcut::{Code, Shortcut};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+    };
+
+    // Both tables and `name` must match key_to_vk in the Windows backend of global-hotkey. It also
+    // registers NumpadEnter as Enter, MediaPause as Pause and NumpadEqual as E.
+    const LAYOUT_KEYS: [(Code, VIRTUAL_KEY); 11] = [
+        (Code::Semicolon, VK_OEM_1),
+        (Code::Equal, VK_OEM_PLUS),
+        (Code::Comma, VK_OEM_COMMA),
+        (Code::Minus, VK_OEM_MINUS),
+        (Code::Period, VK_OEM_PERIOD),
+        (Code::Slash, VK_OEM_2),
+        (Code::Backquote, VK_OEM_3),
+        (Code::BracketLeft, VK_OEM_4),
+        (Code::Backslash, VK_OEM_5),
+        (Code::BracketRight, VK_OEM_6),
+        (Code::Quote, VK_OEM_7),
+    ];
+    const NAMED_KEYS: [(Code, VIRTUAL_KEY); 33] = [
+        (Code::Backspace, VK_BACK),
+        (Code::Tab, VK_TAB),
+        (Code::Enter, VK_RETURN),
+        (Code::Pause, VK_PAUSE),
+        (Code::CapsLock, VK_CAPITAL),
+        (Code::Escape, VK_ESCAPE),
+        (Code::Space, VK_SPACE),
+        (Code::PageUp, VK_PRIOR),
+        (Code::PageDown, VK_NEXT),
+        (Code::End, VK_END),
+        (Code::Home, VK_HOME),
+        (Code::ArrowLeft, VK_LEFT),
+        (Code::ArrowUp, VK_UP),
+        (Code::ArrowRight, VK_RIGHT),
+        (Code::ArrowDown, VK_DOWN),
+        (Code::PrintScreen, VK_SNAPSHOT),
+        (Code::Insert, VK_INSERT),
+        (Code::Delete, VK_DELETE),
+        (Code::NumpadMultiply, VK_MULTIPLY),
+        (Code::NumpadAdd, VK_ADD),
+        (Code::NumpadSubtract, VK_SUBTRACT),
+        (Code::NumpadDecimal, VK_DECIMAL),
+        (Code::NumpadDivide, VK_DIVIDE),
+        (Code::NumLock, VK_NUMLOCK),
+        (Code::ScrollLock, VK_SCROLL),
+        (Code::AudioVolumeMute, VK_VOLUME_MUTE),
+        (Code::AudioVolumeDown, VK_VOLUME_DOWN),
+        (Code::AudioVolumeUp, VK_VOLUME_UP),
+        (Code::MediaTrackNext, VK_MEDIA_NEXT_TRACK),
+        (Code::MediaTrackPrevious, VK_MEDIA_PREV_TRACK),
+        (Code::MediaStop, VK_MEDIA_STOP),
+        (Code::MediaPlayPause, VK_MEDIA_PLAY_PAUSE),
+        (Code::MediaPlay, VK_PLAY),
+    ];
+
+    pub(super) fn name(virtual_key: VIRTUAL_KEY) -> Option<String> {
+        Some(match virtual_key {
+            VK_0..=VK_9 => format!("Digit{}", virtual_key - VK_0),
+            VK_A..=VK_Z => format!("Key{}", char::from(virtual_key as u8)),
+            VK_NUMPAD0..=VK_NUMPAD9 => format!("Numpad{}", virtual_key - VK_NUMPAD0),
+            VK_F1..=VK_F24 => format!("F{}", virtual_key - VK_F1 + 1),
+            _ => LAYOUT_KEYS
+                .iter()
+                .chain(&NAMED_KEYS)
+                .find(|(_, key)| *key == virtual_key)?
+                .0
+                .to_string(),
+        })
+    }
+
+    // The character that the active keyboard layout gives the key, if the layout decides it.
+    pub(super) fn label(hotkey: &str) -> Option<char> {
+        let key = hotkey.parse::<Shortcut>().ok()?.key;
+        let (_, virtual_key) = LAYOUT_KEYS.iter().find(|(code, _)| *code == key)?;
+        let layout = active_layout()?;
+        // SAFETY: the call only reads its arguments.
+        character(unsafe { MapVirtualKeyExW(u32::from(*virtual_key), MAPVK_VK_TO_CHAR, layout) })
+    }
+
+    // Each thread has its own layout, and the focused window of the app belongs to WebView2.
+    fn active_layout() -> Option<HKL> {
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: info is writable and has its size set. The window may close at any time, and
+        // then has no thread.
+        unsafe {
+            GetGUIThreadInfo(0, &mut info);
+            let thread = GetWindowThreadProcessId(info.hwndFocus, std::ptr::null_mut());
+            (thread != 0).then(|| GetKeyboardLayout(thread))
+        }
+    }
+
+    fn character(mapped: u32) -> Option<char> {
+        // The high bit marks a dead key.
+        char::from_u32(mapped & 0x7FFF_FFFF).filter(|character| !character.is_control())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_virtual_key_has_the_name_that_registers_it() {
+            for (name, virtual_key) in [
+                ("Semicolon", 0xBA),
+                ("Equal", 0xBB),
+                ("Comma", 0xBC),
+                ("Minus", 0xBD),
+                ("Period", 0xBE),
+                ("Slash", 0xBF),
+                ("Backquote", 0xC0),
+                ("BracketLeft", 0xDB),
+                ("Backslash", 0xDC),
+                ("BracketRight", 0xDD),
+                ("Quote", 0xDE),
+            ] {
+                let key = format!("Ctrl+{name}").parse::<Shortcut>().unwrap().key;
+                let (_, registered) = LAYOUT_KEYS.iter().find(|(code, _)| *code == key).unwrap();
+                assert_eq!(*registered, virtual_key, "{name}");
+                assert_eq!(super::name(virtual_key).as_deref(), Some(name));
+            }
+            for (name, virtual_key) in [
+                ("KeyA", 0x41),
+                ("KeyZ", 0x5A),
+                ("Digit0", 0x30),
+                ("Digit9", 0x39),
+                ("Numpad0", 0x60),
+                ("Numpad9", 0x69),
+                ("F1", 0x70),
+                ("F24", 0x87),
+                ("End", 0x23),
+                ("Enter", 0x0D),
+                ("Pause", 0x13),
+            ] {
+                assert_eq!(super::name(virtual_key).as_deref(), Some(name));
+            }
+        }
+
+        #[test]
+        fn every_name_is_a_valid_hotkey_and_other_keys_have_none() {
+            let names: Vec<_> = (0..=0xFF).filter_map(name).collect();
+            assert_eq!(names.len(), 26 + 10 + 10 + 24 + LAYOUT_KEYS.len() + NAMED_KEYS.len());
+            for name in names {
+                let key = format!("Ctrl+{name}").parse::<Shortcut>().unwrap().key;
+                assert_eq!(key.to_string(), name);
+            }
+            // Keypad 5 without NumLock, the key beside the left Shift, and a key that an IME handles.
+            for virtual_key in [VK_CLEAR, VK_OEM_102, VK_PROCESSKEY] {
+                assert_eq!(name(virtual_key), None);
+            }
+        }
+
+        #[test]
+        fn only_keys_that_depend_on_the_layout_get_a_character() {
+            for hotkey in ["Ctrl+Shift+F9", "Ctrl+KeyA", "Ctrl+Digit1", "Ctrl+Space", "Ctrl+NumpadDecimal"] {
+                assert_eq!(label(hotkey), None, "{hotkey}");
+            }
+            assert_eq!(character(u32::from(';')), Some(';'));
+            assert_eq!(character(0x8000_0000 | u32::from('^')), Some('^'));
+            assert_eq!(character(0), None);
+        }
+    }
 }
 
 pub(crate) trait Registrar {
@@ -103,6 +277,8 @@ impl Lifecycle {
             hotkey: settings.hotkey.clone(),
             hotkey_enabled: settings.hotkey_enabled,
             registered: settings.hotkey_enabled && !self.capturing && self.registered.is_some(),
+            #[cfg(windows)]
+            key_label: virtual_key::label(&settings.hotkey),
         };
         match result {
             Ok(()) => Ok(status),
@@ -292,6 +468,20 @@ pub fn apply_hotkey(
         state.persist(settings)
     });
     lifecycle.command_result(&stored, result)
+}
+
+// The stored name of a key that the page received as a Windows virtual key.
+#[cfg(windows)]
+#[tauri::command]
+pub fn hotkey_key_name(virtual_key: u16) -> Option<String> {
+    virtual_key::name(virtual_key)
+}
+
+// The page asks again after the user may have switched the keyboard layout.
+#[cfg(windows)]
+#[tauri::command(async)]
+pub fn hotkey_key_label(state: State<'_, SettingsState>) -> Option<char> {
+    virtual_key::label(&state.get().hotkey)
 }
 
 #[cfg(test)]

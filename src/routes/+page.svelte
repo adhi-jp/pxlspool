@@ -73,7 +73,11 @@
     "codec" | "fps" | "with_audio" | "with_cursor" | "with_input_log"
   > & { video_bitrate_kbps: number | null; audio_bitrate_kbps: number | null };
 
-  type HotkeyStatus = Pick<AppSettings, "hotkey" | "hotkey_enabled"> & { registered: boolean };
+  type HotkeyStatus = Pick<AppSettings, "hotkey" | "hotkey_enabled"> & {
+    registered: boolean;
+    // Windows only: the character that the keyboard layout gives the key.
+    key_label?: string | null;
+  };
 
   type RecordingStatus = {
     elapsed_ms: number;
@@ -296,7 +300,8 @@
     "MEDIATRACKNEXT",
     "MEDIATRACKPREVIOUS",
   ]);
-  let hotkeyDisplay = $derived(formatHotkey(settings.hotkey));
+  let hotkeyKeyLabel = $state<string | null>();
+  let hotkeyDisplay = $derived(formatHotkey(settings.hotkey, hotkeyKeyLabel));
   let hotkeyWorks = $derived(
     settingsLoaded && initialized && settings.hotkey_enabled && registeredHotkey === settings.hotkey,
   );
@@ -1122,6 +1127,7 @@
     cancelCountdown();
     updateOpen = false;
     page = "settings";
+    refreshHotkeyLabel();
     await tick();
     settingsHeading?.focus();
   }
@@ -1185,9 +1191,10 @@
   }
 
   // Convert the stored form (Super, KeyR, Digit1) to the display form (Win, R, 1).
-  function formatHotkey(value: string) {
-    return value
-      .split("+")
+  function formatHotkey(value: string, keyLabel?: string | null) {
+    const parts = value.split("+");
+    if (keyLabel) parts[parts.length - 1] = keyLabel;
+    return parts
       .map((part) => {
         if (/^super$/i.test(part)) return "Win";
         const key = /^(?:key|digit)(\w)$/i.exec(part);
@@ -1206,9 +1213,18 @@
     if (disposed) return;
     const { hotkey, hotkey_enabled, registered } = status;
     registeredHotkey = registered ? hotkey : null;
+    hotkeyKeyLabel = status.key_label;
     if (hotkey !== settings.hotkey || hotkey_enabled !== settings.hotkey_enabled) {
       settings = { ...settings, hotkey, hotkey_enabled };
     }
+  }
+
+  // The user may have switched the keyboard layout.
+  function refreshHotkeyLabel() {
+    if (linux) return;
+    void queueHotkey(async () => {
+      hotkeyKeyLabel = await invoke<string | null>("hotkey_key_label");
+    });
   }
 
   function hotkeyStatusFromError(error: unknown): HotkeyStatus | undefined {
@@ -1296,7 +1312,7 @@
     if (page === "settings" && focusLost) returnFocus?.focus();
   }
 
-  function handleHotkeyKeydown(event: KeyboardEvent) {
+  async function handleHotkeyKeydown(event: KeyboardEvent) {
     if (hotkeyCapture === "starting") {
       if (event.key === "Escape") {
         event.preventDefault();
@@ -1307,7 +1323,8 @@
       return;
     }
     if (hotkeyCapture !== "capturing") return;
-    if (event.isComposing || event.key === "Process") return;
+    // keyCode 229 means that an IME handles the key.
+    if (event.isComposing || event.key === "Process" || (!linux && event.keyCode === 229)) return;
     if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) {
       void cancelHotkeyCapture();
       return;
@@ -1325,7 +1342,13 @@
     if (event.altKey) modifiers.push("Alt");
     if (event.shiftKey) modifiers.push("Shift");
     if (event.metaKey) modifiers.push("Super");
-    const code = event.code;
+    let code = event.code;
+    if (!linux) {
+      // Windows registers a virtual key, and the layout decides which position sends it.
+      const attempt = hotkeyAttempt;
+      code = (await invoke<string | null>("hotkey_key_name", { virtualKey: event.keyCode })) ?? "";
+      if (disposed || attempt !== hotkeyAttempt) return;
+    }
     const keyName = code.toUpperCase();
     if (!hotkeyKeyPattern.test(keyName) && !hotkeyKeyNames.has(keyName)) {
       hotkeyRuleError = "invalidHotkey";
@@ -1361,6 +1384,7 @@
   onkeyup={(event) => { if (event.key === "Enter") enterDown = false; }}
   onblur={() => (enterDown = false)}
   onfocus={() => {
+    refreshHotkeyLabel();
     if (captureMode === "window") void reloadWindows();
   }}
   oncontextmenu={blockReloadMenu}

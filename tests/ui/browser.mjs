@@ -878,6 +878,65 @@ await test("Shift+Tab during hotkey capture cancels without registering", async 
   assert(mock.calls.filter((c) => c === "end_hotkey_capture").length === initialEnds + 1, "Shift+Tab did not end capture");
 });
 
+const pressSemicolon = (keyCode) => press(";", { code: "Semicolon", keyCode, ctrlKey: true, altKey: true });
+
+for (const [name, key, init, stored] of [
+  // A Japanese keyboard sends VK_OEM_PLUS for the key at the US semicolon.
+  ["a Japanese semicolon", ";", { code: "Semicolon", keyCode: 187 }, "Ctrl+Equal"],
+  ["a shifted Japanese semicolon", "+", { code: "Semicolon", keyCode: 187, shiftKey: true }, "Ctrl+Shift+Equal"],
+  ["the A of an AZERTY keyboard", "a", { code: "KeyQ", keyCode: 65 }, "Ctrl+KeyA"],
+  ["keypad 1 without NumLock", "End", { code: "Numpad1", keyCode: 35 }, "Ctrl+End"],
+]) {
+  await test(`Windows stores the virtual key of ${name}`, async () => {
+    await click(gear());
+    await click(find(".hotkey-capture"));
+    await press(key, { ctrlKey: true, ...init });
+    assert(mock.settings.hotkey === stored, `Stored ${mock.settings.hotkey}`);
+  });
+}
+
+await test("a virtual key without a hotkey name is refused and capturing goes on", async () => {
+  await click(gear());
+  await click(find(".hotkey-capture"));
+  await press("Clear", { code: "Numpad5", keyCode: 12, ctrlKey: true });
+  assert(!mock.calls.includes("apply_hotkey"), "Keypad 5 without NumLock was stored");
+  assert(find("#hotkey-status").textContent.trim() === "This key cannot be used as a hotkey", "The refusal is not explained");
+  await pressSemicolon(187);
+  assert(mock.settings.hotkey === "Ctrl+Alt+Equal", "Capturing did not go on");
+});
+
+await test("a key that an IME handles is ignored and capturing goes on", async () => {
+  await click(gear());
+  await click(find(".hotkey-capture"));
+  const hint = find("#hotkey-status").textContent;
+  await pressSemicolon(229);
+  assert(!mock.calls.includes("apply_hotkey") && find("#hotkey-status").textContent === hint, "The IME key was used");
+  await pressSemicolon(187);
+  assert(mock.settings.hotkey === "Ctrl+Alt+Equal", "Capturing did not go on");
+});
+
+await test("canceling capture drops a key whose name is still being requested", async () => {
+  await click(gear());
+  const button = find(".hotkey-capture");
+  await click(button);
+  const name = deferred();
+  mock.handlers.set("hotkey_key_name", () => name.promise);
+  await pressSemicolon(187);
+  await press("Escape", { code: "Escape", keyCode: 27 });
+  await click(button);
+  name.resolve("Equal");
+  await settle();
+  assert(!mock.calls.includes("apply_hotkey") && button.classList.contains("capturing"), "A late name was applied");
+});
+
+await test("Linux stores the position of the pressed key", async () => {
+  await click(gear());
+  await click(find(".hotkey-capture"));
+  await pressSemicolon(187);
+  assert(mock.settings.hotkey === "Ctrl+Alt+Semicolon" && !mock.calls.includes("hotkey_key_name"),
+    `Stored ${mock.settings.hotkey}`);
+}, { setup: () => { mock.platform = "Linux x86_64"; } });
+
 await test("unmount restores hotkey after pending capture", async () => {
   await click(gear());
   const begin = deferred();
@@ -1096,7 +1155,7 @@ await test("language follows Windows until overridden and persists across remoun
   assert(input.value === "D:\\Clips" && saveDirApplied()[0] === "C:\\Videos", "Language switch lost or applied a draft");
   await click(find('.checkbox input[type="checkbox"]'));
   await click(find(".hotkey-capture"));
-  await press("r", { code: "KeyR", ctrlKey: true, altKey: true });
+  await press("r", { code: "KeyR", keyCode: 82, ctrlKey: true, altKey: true });
   assert(mock.settings.language === "en" && !mock.settings.with_cursor && mock.settings.hotkey === "Ctrl+Alt+KeyR", "Setting or shortcut save lost the preference");
   await unmount(component);
   component = mount(Page, { target: find("#app") });
@@ -2116,7 +2175,7 @@ async function checkBitrateDraft(language) {
   await click(gear(language));
   await editBitrate("30000");
   await click(find(".hotkey-capture"));
-  await press("r", { code: "KeyR", ctrlKey: true, altKey: true });
+  await press("r", { code: "KeyR", keyCode: 82, ctrlKey: true, altKey: true });
   assert(mock.settings.hotkey === "Ctrl+Alt+KeyR" && bitrate().value === "30000", "Hotkey change lost the draft");
   mock.handlers.set("update_settings", () => Promise.reject("Save failed"));
   await changeLanguage(language === "en" ? "ja" : "en");
@@ -2660,6 +2719,24 @@ await test("the action bar names no hotkey that could not be registered", async 
   assert(hotkeyHint() === "Ctrl+Shift+F9 to start", "The registered hotkey is missing");
 }, failedHotkey);
 
+await test("the hotkey is shown with the character of the keyboard layout", async () => {
+  assert(hotkeyHint() === "Ctrl+Alt+; to start", `Wrong hint: ${hotkeyHint()}`);
+  mock.hotkeyKeyLabel = "=";
+  await click(gear());
+  assert(find("#hotkey-value").textContent.trim() === "Ctrl+Alt+=", "Opening Settings kept the old layout");
+  mock.hotkeyKeyLabel = "$";
+  window.dispatchEvent(new Event("focus"));
+  await settle();
+  assert(find("#hotkey-value").textContent.trim() === "Ctrl+Alt+$", "Focusing the app kept the old layout");
+  mock.hotkeyKeyLabel = null;
+  await click(resetHotkeyButton());
+  assert(find("#hotkey-value").textContent.trim() === "Ctrl+Shift+F9", "The label outlived its key");
+  assert(argsOf("apply_hotkey").at(-1).hotkey === "Ctrl+Shift+F9", "The label reached the stored key");
+}, { setup: () => {
+  mock.settings.hotkey = "Ctrl+Alt+Equal";
+  mock.hotkeyKeyLabel = ";";
+} });
+
 for (const command of ["begin_hotkey_capture", "apply_hotkey"]) {
   await test(`a failed ${command} keeps showing the registered shortcut`, async () => {
     await click(gear());
@@ -2707,7 +2784,7 @@ await test("failed enabling leaves the shortcut off, and another saved key can b
   mock.handlers.delete("update_settings");
   await click(gear());
   await click(find(".hotkey-capture"));
-  await press("F13", { code: "F13" });
+  await press("F13", { code: "F13", keyCode: 124 });
   assert(mock.settings.hotkey === "F13" && !mock.settings.hotkey_enabled, "Changing a disabled key enabled it");
   await click(settingsCheckbox("Enable hotkey"));
   await click(gear());

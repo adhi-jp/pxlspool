@@ -486,6 +486,10 @@ pub fn run() {
             hotkey::begin_hotkey_capture,
             hotkey::end_hotkey_capture,
             hotkey::apply_hotkey,
+            #[cfg(windows)]
+            hotkey::hotkey_key_name,
+            #[cfg(windows)]
+            hotkey::hotkey_key_label,
             update::update_status,
             update::restart_for_update,
             update::open_release_page
