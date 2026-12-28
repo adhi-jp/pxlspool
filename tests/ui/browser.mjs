@@ -2258,6 +2258,61 @@ for (const language of ["en", "ja"]) {
   }
 }
 
+await test("a refused bitrate entry scrolls its error into view", () => atAppSize(320, 200, async () => {
+  await click(gear());
+  await editBitrate("1");
+  bitrate().scrollIntoView({ block: "end" });
+  await submitBitrate();
+  visibleBox(find("#video-bitrate-error"), find(".content").getBoundingClientRect(), "Bitrate error");
+}), { setup: () => { mock.settings.video_bitrate_kbps = 12000; } });
+
+await test("a new result scrolls into view once unless the focus is elsewhere", () => atAppSize(320, 200, async () => {
+  const content = find(".content");
+  const button = find(".record-button");
+  const shown = (selector) => visibleBox(find(selector), content.getBoundingClientRect(), selector);
+  const staysAtTop = async (label) => {
+    content.scrollTop = 0;
+    await poll();
+    assert(content.scrollTop === 0, label);
+  };
+  mock.handlers.set("start_recording", () => Promise.reject("Could not create the save folder: denied"));
+  await click(button);
+  shown(".error");
+  await staysAtTop("A poll scrolled to the same start error again");
+
+  mock.handlers.set("start_recording", () => failMockStart("Start failed"));
+  for (const attempt of ["first", "second"]) {
+    content.scrollTop = 0;
+    await click(button);
+    shown(".error");
+    await staysAtTop(`A poll scrolled to the ${attempt} failure again`);
+  }
+  // The same failure of a start by hotkey, which does not clear the first one.
+  failMockStart("Start failed");
+  await poll();
+  shown(".error");
+
+  mock.handlers.delete("start_recording");
+  await click(button);
+  await click(button);
+  shown(".saved");
+  await staysAtTop("A poll scrolled to the same saved file again");
+
+  button.blur();
+  mock.handlers.set("recording_status", () => Promise.reject("denied"));
+  await poll();
+  shown(".error");
+  await staysAtTop("A repeated status error scrolled again");
+  mock.handlers.delete("recording_status");
+  await staysAtTop("The end of an error scrolled to the older result");
+
+  find("#monitor").focus();
+  startMockRecording();
+  completeMockRecording({ saved_path: savedFile + ".mp4" });
+  await staysAtTop("A result scrolled the page away from the focused control");
+  assert(find(".saved").title === savedFile + ".mp4", "The new result is missing");
+}));
+
 for (const [width, height] of [[320, 200], [420, 336]]) {
   await test(`the selected region details fit at ${width} × ${height}`, () => atAppSize(width, height, async (app) => {
     await click(modeRadio("region"));
@@ -2762,6 +2817,17 @@ for (const command of ["begin_hotkey_capture", "apply_hotkey"]) {
 function resetHotkeyButton() {
   return [...document.querySelectorAll("button")].find((button) => button.textContent.trim() === "Reset to default");
 }
+
+await test("a failed shortcut change keeps the shortcut field in view", () => atAppSize(320, 200, async () => {
+  await click(gear());
+  const field = find(".hotkey-capture");
+  await click(field);
+  field.scrollIntoView({ block: "end" });
+  mock.handlers.set("apply_hotkey", () => Promise.reject({ message: hotkeyFailure, status: hotkeyStatus() }));
+  await press("F13", { code: "F13", keyCode: 124 });
+  assert(same(settingsAlerts(), [hotkeyFailure]), "Hotkey error missing");
+  visibleBox(field, find(".content").getBoundingClientRect(), "Shortcut field");
+}));
 
 await test("a failed apply can report the newly saved and registered shortcut", async () => {
   await click(gear());

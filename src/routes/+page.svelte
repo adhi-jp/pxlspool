@@ -159,6 +159,7 @@
   let bitrateDraft = $state("");
   let bitrateError = $state(false);
   let bitrateInput = $state<HTMLInputElement>();
+  let bitrateErrorRow = $state<HTMLElement>();
   let draftKbps = $derived(Number(bitrateDraft));
   let validBitrate = $derived(Number.isInteger(draftKbps) && draftKbps >= 500 && draftKbps <= 200000);
   let customBitrate = $derived(settings.video_bitrate_kbps !== undefined);
@@ -197,6 +198,7 @@
   let updateError = $state("");
   let displayedUpdateError = $derived(localizeDiagnostic(updateError, locale));
   let updateErrorRow = $state<HTMLElement>();
+  let resultArea = $state<HTMLElement>();
   let settingsError = $state<string | { saveError: string; reloadError: string }>("");
   // Separate from settingsError so that saving another setting does not hide it.
   let hotkeyError = $state("");
@@ -399,6 +401,26 @@
     if (!initialized) return;
     const selection = selectedTarget();
     untrack(() => void publishHotkeyTarget(selection));
+  });
+
+  // Show a new result or error in a small window, unless the focus is on another control.
+  // showUpdateFailure does this for update errors.
+  let shownResults: string[] = [];
+  $effect(() => {
+    // The same failure can happen again.
+    const failure = (text: string) => text && `${failureAnnouncement} ${text}`;
+    // The order of the rows in resultArea.
+    const results = [
+      failure(displayedCompletionError) || savedPath, displayedWarning, failure(displayedError), displayedHotkeyTargetError,
+      displayedTargetListError, displayedSettingsLoadError, displayedRevealError, displayedRecordingStatusError,
+    ];
+    const changed = results.findIndex((result, index) => result && result !== shownResults[index]);
+    shownResults = results;
+    const active = document.activeElement;
+    if (changed < 0 || (active && active !== document.body && active !== untrack(() => recordButton))) return;
+    const row = results.slice(0, changed).filter(Boolean).length;
+    // The rows are bound only after this effect.
+    void tick().then(() => resultArea?.children[row]?.scrollIntoView({ block: "nearest" }));
   });
 
   // When the page is destroyed, restore the hotkey if a capture is in progress.
@@ -814,12 +836,14 @@
     if (validBitrate) bitrateError = false;
   }
 
-  function submitBitrate(event: SubmitEvent) {
+  async function submitBitrate(event: SubmitEvent) {
     event.preventDefault();
     if (settingsDisabled || settings.codec === "lossless") return;
     if (!validBitrate) {
       bitrateError = true;
       bitrateInput?.focus();
+      await tick();
+      bitrateErrorRow?.scrollIntoView({ block: "nearest" });
       return;
     }
     if (draftKbps !== settings.video_bitrate_kbps) {
@@ -1309,7 +1333,11 @@
     await tick();
     const active = document.activeElement;
     const focusLost = !active || active === document.body || active === returnFocus;
-    if (page === "settings" && focusLost) returnFocus?.focus();
+    if (page === "settings" && focusLost) {
+      returnFocus?.focus();
+      // A new error takes space from the page, as in persistSettings.
+      returnFocus?.scrollIntoView({ block: "nearest" });
+    }
   }
 
   async function handleHotkeyKeydown(event: KeyboardEvent) {
@@ -1605,7 +1633,7 @@
         {#if savedPath || displayedCompletionError || displayedWarning || displayedError ||
           displayedHotkeyTargetError || displayedTargetListError || displayedSettingsLoadError ||
           displayedRevealError || displayedRecordingStatusError || displayedUpdateError}
-          <div class="status">
+          <div class="status" bind:this={resultArea}>
             {#if displayedCompletionError}
               <div class="error error-row">
                 {#key failureAnnouncement}
@@ -1779,7 +1807,7 @@
                 </button>
               </form>
               {#if bitrateError}
-                <p id="video-bitrate-error" class="error" role="alert">{messages.videoBitrateRange}</p>
+                <p id="video-bitrate-error" class="error" role="alert" bind:this={bitrateErrorRow}>{messages.videoBitrateRange}</p>
               {/if}
             </div>
           {/if}
