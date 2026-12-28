@@ -1099,6 +1099,19 @@ impl ActiveCapture {
             Self::Lossless { tail, .. } => tail.encoder_works(),
         }
     }
+
+    // The recording ended after the encoder setup but before the first image was sent. Only the
+    // stop sends that image, so there is no result to wait for.
+    fn ended_before_first_submission(&self) -> bool {
+        match self {
+            Self::Lossy { control, .. } => control.callback().try_lock().is_some_and(|handler| {
+                handler.end_boundary.get().is_some()
+                    && handler.timeline.is_some_and(|timeline| timeline.last_submitted.is_none())
+                    && handler.encoder_works().is_none()
+            }),
+            Self::Lossless { .. } => false,
+        }
+    }
 }
 
 struct ActiveSession {
@@ -1966,7 +1979,7 @@ fn accept_encoder_start(
             }),
             None => {
                 let wait = limit.saturating_sub(started.elapsed());
-                if wait.is_zero() {
+                if wait.is_zero() || session.capture.ended_before_first_submission() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10).min(wait));
@@ -5665,6 +5678,34 @@ pub(crate) mod tests {
             }
         }
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_start_that_ended_during_setup_waits_only_for_an_image_that_was_sent() {
+        const LONG: Duration = Duration::from_secs(10);
+        const SHORT: Duration = Duration::from_millis(200);
+        for (sent, limit) in [(false, LONG), (true, SHORT)] {
+            let end = EndBoundary::default();
+            let mut handler = idle_handler(end.clone());
+            let ready = Instant::now();
+            let mut timeline = timeline_from(ready, 0);
+            if sent {
+                timeline.record_submission(0, ready);
+            }
+            handler.timeline = Some(timeline);
+            end.end(ready, None);
+            let mut session = Some(stand_in_session(handler, Path::new("demo.mp4"), true));
+            let asked = Instant::now();
+            assert_eq!(accept_encoder_start(&mut session, None, limit, limit), Ok(()));
+            let waited = asked.elapsed();
+            if sent {
+                assert!(waited >= SHORT, "did not wait for the image that was sent");
+            } else {
+                assert!(waited < Duration::from_secs(1), "waited {waited:?} for an image that cannot come");
+            }
+            assert_eq!(stop_session(session.unwrap()), Ok("demo.mp4".into()));
+        }
     }
 
     #[cfg(windows)]
