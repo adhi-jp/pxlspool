@@ -2682,7 +2682,7 @@ fn prepare_time_limit(
             let Some(session) = &lifecycle.session else { return };
             let (cause, restore) = time_limit_stop(&session.capture);
             if let Err(error) = stop_recording_internal(&mut lifecycle, &app, cause, restore) {
-                log_error!("Failed to stop at the recording time limit: {error}");
+                log_error!("The recording that stopped by itself reported: {error}");
             }
         })
         .map_err(|error| format!("Could not start the recording time limit timer: {error}"))?;
