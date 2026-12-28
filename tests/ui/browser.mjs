@@ -2303,6 +2303,14 @@ await test("a refused bitrate entry scrolls its error into view", () => atAppSiz
   visibleBox(find("#video-bitrate-error"), find(".content").getBoundingClientRect(), "Bitrate error");
 }), { setup: () => { mock.settings.video_bitrate_kbps = 12000; } });
 
+await test("the hint for a new hotkey is in view", () => atAppSize(320, 200, async () => {
+  await click(gear());
+  const button = find(".hotkey-capture");
+  button.scrollIntoView({ block: "end" });
+  await click(button);
+  visibleBox(find("#hotkey-status"), find(".content").getBoundingClientRect(), "Hotkey hint");
+}));
+
 await test("a new result scrolls into view once unless the focus is elsewhere", () => atAppSize(320, 200, async () => {
   const content = find(".content");
   const button = find(".record-button");

@@ -160,6 +160,7 @@
   let bitrateError = $state(false);
   let bitrateInput = $state<HTMLInputElement>();
   let bitrateErrorRow = $state<HTMLElement>();
+  let hotkeyHint = $state<HTMLElement>();
   let draftKbps = $derived(Number(bitrateDraft));
   let validBitrate = $derived(Number.isInteger(draftKbps) && draftKbps >= 500 && draftKbps <= 200000);
   let customBitrate = $derived(settings.video_bitrate_kbps !== undefined);
@@ -1296,7 +1297,10 @@
     hotkeyError = "";
     try {
       await invokeHotkey("begin_hotkey_capture");
-      if (isCurrentAttempt(attempt)) hotkeyCapture = "capturing";
+      if (!isCurrentAttempt(attempt)) return;
+      hotkeyCapture = "capturing";
+      await tick();
+      hotkeyHint?.scrollIntoView({ block: "nearest" });
     } catch (error) {
       if (isCurrentAttempt(attempt)) {
         hotkeyCapture = "idle";
@@ -1960,6 +1964,7 @@
               class="hotkey-status"
               class:invalid={hotkeyRuleError !== ""}
               aria-live="polite"
+              bind:this={hotkeyHint}
             >
               {#if hotkeyCapture === "capturing"}
                 {hotkeyRuleError ? messages[hotkeyRuleError] : messages.pressKeyCombination}

@@ -76,7 +76,7 @@ export const ja: Messages = {
   preparingHotkey: "準備中…",
   pressKeys: "キーを入力…",
   resetHotkey: "既定値に戻す",
-  pressKeyCombination: "キーの組み合わせを入力してください（Esc でキャンセル）",
+  pressKeyCombination: "キーの組み合わせを入力してください（Esc でキャンセル）。反応がない場合は、その組み合わせをほかのアプリが使用している可能性があります。",
   invalidHotkey: "このキーはホットキーに使用できません",
   hotkeyModifierRule: "Ctrl、Alt、Shift、Win のいずれかが必要です（F13～F24 は単独で使用できます）",
   autoUpdate: "自動的に更新する",

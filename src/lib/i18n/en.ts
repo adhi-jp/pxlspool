@@ -84,7 +84,7 @@ export const en = {
   preparingHotkey: "Preparing…",
   pressKeys: "Press keys…",
   resetHotkey: "Reset to default",
-  pressKeyCombination: "Press a key combination (Esc to cancel)",
+  pressKeyCombination: "Press a key combination (Esc to cancel). If nothing happens, another app may be using it.",
   invalidHotkey: "This key cannot be used as a hotkey",
   hotkeyModifierRule: "A hotkey must include Ctrl, Alt, Shift, or Win (F13 to F24 can be used alone)",
   autoUpdate: "Update automatically",
