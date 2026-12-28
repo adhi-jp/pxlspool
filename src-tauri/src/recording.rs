@@ -1563,6 +1563,17 @@ impl RecordingState {
         self.restore_region_guide(&mut self.lifecycle(), region);
     }
 
+    // Windows can move the windows of an outline without a change of its target, so draw a new one.
+    #[cfg(windows)]
+    pub(crate) fn redraw_region_guide(&self, region: &RegionState) {
+        let mut lifecycle = self.lifecycle();
+        region.begin_redraw();
+        if lifecycle.session.is_none() {
+            lifecycle.guide = None;
+        }
+        self.restore_region_guide(&mut lifecycle, region);
+    }
+
     pub(crate) fn prepare_region_snapshot(&self, capture: impl FnOnce()) {
         let lifecycle = self.lifecycle();
         if lifecycle.session.is_none() && !self.is_closing() {
@@ -2920,6 +2931,8 @@ fn toggle_after_press(
             WindowRestore::Allowed,
         )
         .map(|_| ()),
+        // The picker can open after the press, while this waits for the lock.
+        HotkeyAction::Start if app.state::<RegionState>().is_selecting() => Ok(()),
         HotkeyAction::Start => {
             // While closing, do not overwrite the recording result with a failure such as no target selected.
             state.refuse_start_while_closing()?;
@@ -5678,6 +5691,49 @@ pub(crate) mod tests {
             }
         }
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_display_change_redraws_only_an_idle_outline() {
+        let state = RecordingState::default();
+        let region = RegionState::default();
+        let session = stand_in_session(idle_handler(EndBoundary::default()), Path::new("demo.mp4"), true);
+        {
+            let mut lifecycle = state.lifecycle();
+            lifecycle.guide = Some(crate::region::tests::guide_without_lines());
+            lifecycle.session = Some(session);
+        }
+        state.redraw_region_guide(&region);
+        assert!(state.lifecycle().guide.is_some(), "the outline of a recording was removed");
+        stop_session(state.lifecycle().session.take().unwrap()).unwrap();
+        // Nothing is selected, so no new outline follows.
+        state.redraw_region_guide(&region);
+        assert!(state.lifecycle().guide.is_none(), "the old idle outline stayed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn display_changes_share_one_waiting_redraw_and_none_is_lost() {
+        let state = RecordingState::default();
+        let region = RegionState::default();
+        let requests = |count| {
+            let mut started = 0;
+            for _ in 0..count {
+                region.request_redraw(|| started += 1);
+            }
+            started
+        };
+        std::thread::scope(|scope| {
+            // A long start or stop holds the lock.
+            let lifecycle = state.lifecycle();
+            assert_eq!(requests(3), 1, "each change started a worker");
+            let worker = scope.spawn(|| state.redraw_region_guide(&region));
+            assert_eq!(requests(3), 0, "a second worker waits for the lock");
+            drop(lifecycle);
+            worker.join().unwrap();
+        });
+        assert_eq!(requests(3), 1, "a change after the redraw was lost");
     }
 
     #[cfg(windows)]

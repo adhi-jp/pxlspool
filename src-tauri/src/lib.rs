@@ -89,6 +89,8 @@ fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWin
         .find(|config| config.label == MAIN_WINDOW_LABEL)
         .ok_or(tauri::Error::WindowNotFound)?;
     let window = tauri::WebviewWindowBuilder::from_config(app, config)?.build()?;
+    #[cfg(windows)]
+    region::watch_displays(&window);
     let settings = app.state::<settings::SettingsState>().get();
     // Even if another app has taken the hotkey, do not crash;
     // continue the launch without a hotkey (it can be re-enabled later in the settings).

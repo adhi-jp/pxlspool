@@ -2,6 +2,8 @@
 // the chosen monitor and waits until the selection is confirmed or canceled there.
 // Region selection only decides the recording target; it does not start or stop recording.
 
+#[cfg(windows)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -259,6 +261,9 @@ pub struct RegionState {
     session: Mutex<Option<Session>>,
     loupe_cleared: Condvar,
     serial: AtomicU64,
+    // A redraw after a display change waits for the recording lifecycle lock.
+    #[cfg(windows)]
+    redraw_waiting: AtomicBool,
 }
 
 impl RegionState {
@@ -337,6 +342,22 @@ impl RegionState {
         self.session().is_some()
     }
 
+    // Windows sends several messages for one display change, and a start or stop can hold the
+    // lifecycle lock for long. A redraw that still waits also covers the later messages.
+    #[cfg(windows)]
+    pub(crate) fn request_redraw(&self, start_worker: impl FnOnce()) {
+        if !self.redraw_waiting.swap(true, Ordering::AcqRel) {
+            start_worker();
+        }
+    }
+
+    // Call with the lifecycle lock held and before reading the display, so that a change
+    // during the redraw starts another one.
+    #[cfg(windows)]
+    pub(crate) fn begin_redraw(&self) {
+        self.redraw_waiting.swap(false, Ordering::AcqRel);
+    }
+
     fn finish_if_overlay(&self, label: &str, region: Option<CaptureRegion>) {
         let sender = self
             .session()
@@ -352,6 +373,34 @@ impl RegionState {
     // If the overlay closes without a confirm or cancel, end that selection as canceled.
     pub fn cancel_if_overlay(&self, label: &str) {
         self.finish_if_overlay(label, None);
+    }
+}
+
+// Keep the idle outline on its target through display changes. A region that does not fit for a
+// while, or whose monitor is away, gets its outline back later. Only the main window selects a
+// region, so there is nothing to watch without it.
+#[cfg(windows)]
+pub(crate) fn watch_displays(window: &WebviewWindow) {
+    let main_window = window.clone();
+    // The second launch creates the window from another thread, which cannot subclass it.
+    let queued = window.run_on_main_thread(move || {
+        let app = main_window.app_handle().clone();
+        let result = main_window.hwnd().map_err(|error| error.to_string()).and_then(|hwnd| {
+            platform::on_display_change(hwnd.0, move || {
+                let handle = app.clone();
+                app.state::<RegionState>().request_redraw(|| {
+                    tauri::async_runtime::spawn_blocking(move || {
+                        handle.state::<RecordingState>().redraw_region_guide(&handle.state::<RegionState>());
+                    });
+                });
+            })
+        });
+        if let Err(error) = result {
+            log_error!("Could not watch for display changes: {error}");
+        }
+    });
+    if let Err(error) = queued {
+        log_error!("Could not watch for display changes: {error}");
     }
 }
 
@@ -564,9 +613,18 @@ fn minimize_main_window(app: &AppHandle) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokio::sync::oneshot::error::TryRecvError;
+
+    // It opens no window.
+    #[cfg(windows)]
+    pub(crate) fn guide_without_lines() -> Guide {
+        Guide {
+            lines: Vec::new(),
+            _native: platform::Guide::show(Vec::new(), None).unwrap(),
+        }
+    }
 
     #[test]
     fn idle_edges_are_visible_but_recording_strokes_never_enter_the_crop() {

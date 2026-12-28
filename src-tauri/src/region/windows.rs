@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 
 use tauri::{PhysicalPosition, PhysicalSize};
 use windows_capture::monitor::Monitor;
-use windows_sys::Win32::Foundation::{HWND, POINT, SIZE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WAIT_OBJECT_0, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmFlush, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
 };
@@ -21,11 +21,13 @@ use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
 use windows_sys::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW,
     SetWindowDisplayAffinity, SetWindowPos, TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG,
     MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_QUIT, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_DISPLAYCHANGE, WM_NCDESTROY, WM_QUIT, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -240,6 +242,46 @@ impl Drop for GuideWindow {
     }
 }
 
+type DisplayCallback = Box<dyn Fn()>;
+
+const DISPLAY_SUBCLASS: usize = 1;
+
+// Call on the thread of the window. The callback runs there for each display change, until the
+// window is destroyed.
+pub(super) fn on_display_change(hwnd: HWND, changed: impl Fn() + 'static) -> Result<(), String> {
+    let changed: *mut DisplayCallback = Box::into_raw(Box::new(Box::new(changed)));
+    // SAFETY: the callback stays valid until display_subclass frees it with the window.
+    if unsafe { SetWindowSubclass(hwnd, Some(display_subclass), DISPLAY_SUBCLASS, changed as usize) } == 0 {
+        // SAFETY: the window did not take the callback.
+        drop(unsafe { Box::from_raw(changed) });
+        return Err("SetWindowSubclass failed".to_string());
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn display_subclass(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    changed: usize,
+) -> LRESULT {
+    let changed = changed as *mut DisplayCallback;
+    match message {
+        // SAFETY: the callback is freed only with the last message of the window.
+        WM_DISPLAYCHANGE => unsafe { (*changed)() },
+        // SAFETY: no later message reaches this function.
+        WM_NCDESTROY => unsafe {
+            RemoveWindowSubclass(hwnd, Some(display_subclass), DISPLAY_SUBCLASS);
+            drop(Box::from_raw(changed));
+        },
+        _ => {}
+    }
+    // SAFETY: these are the arguments of this call.
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
 pub(super) fn snapshot(x: i32, y: i32, width: u32, height: u32) -> Result<Snapshot, String> {
     let _dpi = PhysicalDpi::enter()?;
     // The caller has already confirmed minimization and has yet to open the selection overlay.
@@ -394,10 +436,44 @@ fn win32_error(operation: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowDisplayAffinity, GetWindowRect, IsWindowVisible,
+        GetWindowDisplayAffinity, GetWindowRect, IsWindowVisible, SendMessageW, HWND_MESSAGE, WM_NULL,
     };
+
+    #[test]
+    fn each_display_change_calls_back_until_the_window_is_destroyed() {
+        // A message-only window is never on the desktop.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                windows_sys::core::w!("STATIC"),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let changes = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&changes);
+        on_display_change(hwnd, move || counted.set(counted.get() + 1)).unwrap();
+        for (message, expected) in [(WM_NULL, 0), (WM_DISPLAYCHANGE, 1), (WM_NULL, 1), (WM_DISPLAYCHANGE, 2)] {
+            unsafe { SendMessageW(hwnd, message, 0, 0) };
+            assert_eq!(changes.get(), expected);
+        }
+        assert_ne!(unsafe { DestroyWindow(hwnd) }, 0);
+        assert_eq!(Rc::strong_count(&changes), 1, "the callback outlived its window");
+        assert!(on_display_change(hwnd, || {}).is_err());
+    }
 
     #[test]
     #[ignore = "requires Windows 11 with desktop composition"]
