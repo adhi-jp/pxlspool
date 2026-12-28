@@ -8,7 +8,7 @@ use windows_sys::Win32::Foundation::{HWND, POINT, RECT, WAIT_FAILED};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC_EX, VK_SHIFT};
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, GetRegisteredRawInputDevices, RegisterRawInputDevices, RAWINPUT,
     RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD,
@@ -197,6 +197,10 @@ impl Target {
                         ),
                         Self::Monitor(..) => (true, true),
                     };
+                    if down {
+                        // The message time, so a stall of this thread is no gap.
+                        keys.end_lost_hold(capture, at, key, GetMessageTime() as u32, open)?;
+                    }
                     keys.key(capture, at, key, down, open, fresh)?;
                 }
             }
@@ -241,7 +245,11 @@ fn key(make: u16, flags: u16, vkey: u16) -> Option<(Key, bool)> {
     } else {
         0
     };
-    let scan = match u32::from(make) | prefix {
+    let scan = match make {
+        0 => mapped(vkey, prefix),
+        make => u32::from(make) | prefix,
+    };
+    let scan = match scan {
         // Shifts faked around navigation keys, and a Shift release faked by
         // NumLock that reports the numpad key's scan code.
         0xe02a | 0xe036 => return None,
@@ -253,6 +261,19 @@ fn key(make: u16, flags: u16, vkey: u16) -> Option<(Key, bool)> {
     };
     let key = Key { id: scan, code: keys::windows(scan), native: u32::from(vkey) };
     Some((key, flags & RI_KEY_BREAK == 0))
+}
+
+// Synthetic input and some media keys carry no scan code.
+fn mapped(vkey: u16, prefix: u32) -> u32 {
+    // SAFETY: a table lookup that accepts any value.
+    let scan = unsafe { MapVirtualKeyW(u32::from(vkey), MAPVK_VK_TO_VSC_EX) };
+    if scan == 0 {
+        return u32::from(vkey) << 16;
+    }
+    // The packet tells the right Ctrl from the left, but senders also set E0
+    // for keys that have no second code, such as NumLock.
+    let extended = scan | prefix;
+    if keys::windows(extended).is_some() { extended } else { scan }
 }
 
 fn decode(
@@ -425,6 +446,25 @@ mod tests {
         }
         let (unknown, _) = key(0x5f, e0, 0x5f).unwrap();
         assert_eq!(serde_json::to_string(&unknown).unwrap(), r#"{"code":"Unidentified","vk":95,"scan":57439}"#);
+    }
+
+    #[test]
+    fn a_key_without_a_scan_code_is_found_by_its_virtual_key() {
+        let e0 = RI_KEY_E0 as u16;
+        for (flags, vkey, code) in [
+            (0, 0x11, "ControlLeft"), (e0, 0x11, "ControlRight"), (0, 0x53, "KeyS"),
+            (0, 0x10, "ShiftLeft"), (e0, 0x10, "ShiftLeft"), (0, 0x5b, "MetaLeft"),
+            (e0, 0x25, "ArrowLeft"), (e0, 0x0d, "NumpadEnter"), (e0, 0x90, "NumLock"),
+            (0, 0x2c, "PrintScreen"), (e0, 0x2c, "PrintScreen"), (0, 0xad, "AudioVolumeMute"),
+        ] {
+            let decoded = |flags| key(0, flags, vkey).map(|(key, down)| (key.code, key.native, down));
+            assert_eq!(decoded(flags), Some((Some(code), u32::from(vkey), true)), "{code}");
+            assert_eq!(decoded(flags | RI_KEY_BREAK as u16), Some((Some(code), u32::from(vkey), false)), "{code}");
+        }
+        // Virtual keys that no layout gives a scan code.
+        let [(a, _), (b, _)] = [0x88, 0x89].map(|vkey| key(0, 0, vkey).unwrap());
+        assert_ne!(a.id, b.id);
+        assert_eq!(serde_json::to_string(&a).unwrap(), r#"{"code":"Unidentified","vk":136,"scan":0}"#);
     }
 
     #[test]

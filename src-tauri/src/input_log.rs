@@ -1,4 +1,6 @@
-use std::collections::HashSet;
+#[cfg(windows)]
+use std::collections::HashMap;
+use std::collections::{HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -24,6 +26,11 @@ const CAPACITY: usize = 65_536;
 const TIMEOUT: Duration = Duration::from_secs(10);
 // About three frame ticks: an older press may predate a focus change.
 const STALE_MS: u32 = 50;
+// The accessibility settings let a held key wait up to 2 s for its next repeat.
+#[cfg(windows)]
+const REPEAT_MS: i32 = 2500;
+// The origin can lie about 10 s back, the longest wait for the video encoder to start.
+const MARGIN: Duration = Duration::from_secs(15);
 
 pub(crate) fn path(video: &Path) -> PathBuf {
     let mut name = video.as_os_str().to_owned();
@@ -65,7 +72,8 @@ const NATIVE: &str = "keysym";
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Key {
     // The scan code on Windows or the X keycode: stable while a key is held,
-    // even if the layout changes.
+    // even if the layout changes. A Windows key without a scan code has its
+    // virtual key above the low 16 bits.
     id: u32,
     code: Option<&'static str>,
     native: u32,
@@ -78,7 +86,7 @@ impl Serialize for Key {
         map.serialize_entry("code", self.code.unwrap_or("Unidentified"))?;
         map.serialize_entry(NATIVE, &self.native)?;
         if self.code.is_none() {
-            map.serialize_entry("scan", &self.id)?;
+            map.serialize_entry("scan", &(self.id & 0xffff))?;
         }
         map.end()
     }
@@ -199,6 +207,9 @@ impl Capture {
 struct Keys {
     held: HashSet<u32>,
     sent: HashSet<u32>,
+    // The message time of each key's last make.
+    #[cfg(windows)]
+    makes: HashMap<u32, u32>,
     // Observed only for a window target.
     focused: Option<bool>,
 }
@@ -213,6 +224,26 @@ impl Keys {
             capture.send(at, Event::Focus(focused))?;
         }
         Ok(open)
+    }
+
+    // Windows does not deliver a release while the lock screen or an elevated
+    // window has the focus. A make too late for an autorepeat is a new press.
+    #[cfg(windows)]
+    fn end_lost_hold(&mut self, capture: &Capture, at: Instant, key: Key, time: u32, open: bool)
+        -> io::Result<()>
+    {
+        let last = self.makes.insert(key.id, time);
+        if self.held.contains(&key.id)
+            && last.is_some_and(|last| time.wrapping_sub(last) as i32 > REPEAT_MS)
+        {
+            if open {
+                return self.key(capture, at, key, false, false, false);
+            }
+            // The new press belongs to another app, so its time stays out of the log.
+            self.held.remove(&key.id);
+            self.sent.remove(&key.id);
+        }
+        Ok(())
     }
 
     fn key(&mut self, capture: &Capture, at: Instant, key: Key, down: bool, open: bool, fresh: bool)
@@ -350,7 +381,9 @@ impl Drop for InputLog {
 }
 
 fn write_log(clock: &Clock, video: &Path, rx: mpsc::Receiver<Sample>) -> io::Result<()> {
-    let mut pending = Vec::new();
+    let mut pending: VecDeque<Sample> = VecDeque::new();
+    // Before the origin only the last position and focus count.
+    let (mut position, mut focus) = (None, None);
     let origin = loop {
         if clock.failure.get().is_some() {
             return Ok(());
@@ -359,8 +392,18 @@ fn write_log(clock: &Clock, video: &Path, rx: mpsc::Receiver<Sample>) -> io::Res
             break *origin;
         }
         match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok(sample) if pending.len() < CAPACITY => pending.push(sample),
-            Ok(_) => return Err(io::Error::other("Input buffer full before first frame")),
+            Ok(sample) => {
+                while let Some(old) = pending.pop_front_if(|old| {
+                    sample.at.saturating_duration_since(old.at) > MARGIN
+                }) {
+                    match old.event {
+                        Event::Pointer(..) => position = Some(old),
+                        Event::Focus(_) => focus = Some(old),
+                        Event::Key(..) => {}
+                    }
+                }
+                pending.push_back(sample);
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 // A stop can end the capture while the first frame is still being
                 // prepared. Read the origin after the flag, which is set last.
@@ -381,7 +424,7 @@ fn write_log(clock: &Clock, video: &Path, rx: mpsc::Receiver<Sample>) -> io::Res
     }
     let file = options.open(path(video))?;
     let mut log = Writer::new(BufWriter::new(file), origin, video)?;
-    let mut pending = pending.into_iter();
+    let mut pending = position.into_iter().chain(focus).chain(pending);
     let mut flush_at = Instant::now() + Duration::from_secs(1);
     while clock.failure.get().is_none() {
         if Instant::now() >= flush_at {
@@ -721,6 +764,55 @@ pub(crate) mod tests {
         ]);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_press_long_after_the_last_one_ends_a_hold_whose_release_was_lost() {
+        let (tx, rx) = mpsc::sync_channel(64);
+        let capture = Capture { clock: Clock::default(), tx, tick: Duration::ZERO };
+        let key = Key { id: 0x1e, code: Some("KeyA"), native: 0x41 };
+        let at = Instant::now();
+        let press = |keys: &mut Keys, ms, open| {
+            keys.end_lost_hold(&capture, at, key, ms, open).unwrap();
+            keys.key(&capture, at, key, true, open, true).unwrap();
+        };
+        let logged = || rx.try_iter().map(|sample| match sample.event {
+            Event::Key(_, press) => format!("{press:?}"),
+            Event::Focus(focused) => format!("{focused}"),
+            Event::Pointer(..) => unreachable!(),
+        }).collect::<Vec<_>>();
+
+        // The first wait is the longest autorepeat delay, across the wrap of the tick count.
+        let mut keys = Keys::default();
+        for ms in [u32::MAX - 499, 1500, 1530, 60_000] {
+            press(&mut keys, ms, true);
+        }
+        keys.key(&capture, at, key, false, true, true).unwrap();
+        press(&mut keys, 120_000, true);
+        assert_eq!(logged(), ["Down", "Repeat", "Repeat", "Up", "Down", "Up", "Down"]);
+
+        // A key held in another app never had a press in the log.
+        let mut window = Keys::default();
+        for (ms, focused) in [(0, false), (59_000, true), (60_000, true)] {
+            let open = window.focus(&capture, at, focused).unwrap();
+            if !focused || open {
+                press(&mut window, ms, open);
+            }
+        }
+        assert_eq!(logged(), ["false", "true", "Down"]);
+
+        // The next press goes to another app, so the log must not show when.
+        window.focus(&capture, at, false).unwrap();
+        press(&mut window, 90_000, false);
+        window.key(&capture, at, key, false, false, true).unwrap();
+        for ms in [119_000, 120_000] {
+            let open = window.focus(&capture, at, true).unwrap();
+            if open {
+                press(&mut window, ms, open);
+            }
+        }
+        assert_eq!(logged(), ["false", "true", "Down"]);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn log_times_follow_the_wall_clock_in_both_directions() {
@@ -813,6 +905,48 @@ pub(crate) mod tests {
         assert!(log.finish().is_err());
         assert_eq!(fs::read(path(&video)).unwrap(), b"existing");
         fs::remove_file(path(&video)).unwrap();
+    }
+
+    #[test]
+    fn a_long_wait_for_the_first_frame_keeps_the_last_state_and_later_input() {
+        let video = video("long-wait");
+        let clock = Clock::default();
+        // Without a queue, a sent sample has reached the writer.
+        let (tx, rx) = mpsc::sync_channel(0);
+        let writer = {
+            let (clock, video) = (clock.clone(), video.clone());
+            thread::spawn(move || write_log(&clock, &video, rx))
+        };
+        let start = Instant::now();
+        let send = |ms, event| {
+            let _ = tx.send(Sample { at: start + Duration::from_millis(ms), event });
+        };
+        send(0, Event::Focus(true));
+        for ms in 0..70_000 {
+            send(ms, Event::Pointer(Pointer::Move, Position { x: ms as i32, y: 0 }));
+        }
+        // The encoder's setup puts the origin before input that has already arrived.
+        let origin = start + Duration::from_millis(60_000);
+        clock.origin.set(origin).unwrap();
+        let click = Pointer::ButtonDown { button: Button::Left };
+        send(70_005, Event::Pointer(click, Position { x: 9, y: 9 }));
+        let end = start + Duration::from_millis(70_010);
+        #[cfg(windows)]
+        clock.end.end(end, None);
+        #[cfg(target_os = "linux")]
+        clock.end.set(end).unwrap();
+        drop(tx);
+        writer.join().unwrap().unwrap();
+        let text = fs::read_to_string(path(&video)).unwrap();
+        fs::remove_file(path(&video)).unwrap();
+        let lines: Vec<_> = text.lines().skip(1).collect();
+        assert_eq!(lines, [
+            r#"{"t":0.0,"type":"focus","focused":true}"#,
+            r#"{"t":0.0,"type":"move","x":60000,"y":0}"#,
+            r#"{"t":9999.0,"type":"move","x":69999,"y":0}"#,
+            r#"{"t":10005.0,"type":"button_down","button":"left","x":9,"y":9}"#,
+            r#"{"t":10010.0,"type":"end"}"#,
+        ]);
     }
 
     #[test]

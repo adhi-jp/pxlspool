@@ -343,6 +343,7 @@ recording on Windows might look like this.
   virtual-key code. On Linux `keysym` is the X keysym of the key without
   Shift in the first layout. A key without a name has the code
   `Unidentified` and its scan code (Windows) or X keycode (Linux) in `scan`.
+  On Windows `scan` is 0 for a key without a scan code.
 - A held key gives one `key_down`, one `key_repeat` and one `key_up`, or
   another `key_repeat` each time focus leaves and returns during the hold.
   `key_repeat` counts the repeats from `from` to `to`. It is written when
@@ -352,7 +353,10 @@ recording on Windows might look like this.
 - A `key_up` without a `key_down` means the key was held before the log
   covers it. A `key_down` without a `key_up` means the key was still held
   at `end`. In a window recording, a logged key's `key_up` is kept even
-  after focus moves away.
+  after focus moves away. If Windows does not report a release, for example
+  because an elevated window took the focus, the `key_up` is written at the
+  next press of that key. It is missing if there is no such press or if a
+  window recording does not log it.
 - `focus` appears only in window recordings, at 0 ms and on each change.
   Keys typed while it is `false` are not logged. If the recorder falls more
   than 50 ms behind, a window recording also skips the delayed keys, because
