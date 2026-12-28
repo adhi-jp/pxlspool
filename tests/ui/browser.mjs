@@ -2556,6 +2556,17 @@ for (const [language, primary] of [["en", "2 (primary): DELL U2720Q (3840 × 216
   } });
 }
 
+for (const [language, primary] of [["en", "1 (primary): (1920 × 1080)"], ["ja", "1（メイン）: (1920 × 1080)"]]) {
+  await test(`a monitor without a name shows its number and size in ${language}`, () => {
+    const labels = [...monitorPicker().options].map((option) => option.textContent.trim());
+    assert(same(labels, [primary, "2: (1920 × 1080)"]), `Wrong monitor names: ${labels}`);
+  }, { setup: () => {
+    mock.settings.language = language;
+    mock.handlers.set("list_monitors", () => [1, 2].map((index) =>
+      ({ index, name: "", width: 1920, height: 1080, primary: index === 1 })));
+  } });
+}
+
 const hotkeyHint = () => find(".hotkey-hint")?.textContent.trim();
 
 for (const late of [false, true]) {

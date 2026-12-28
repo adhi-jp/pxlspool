@@ -1600,8 +1600,7 @@ pub fn list_monitors() -> Result<Vec<GuiMonitorInfo>, String> {
             let index = monitor
                 .index()
                 .map_err(|error| format!("Could not get the monitor index: {error}"))?;
-            let (name, device_path) = monitor
-                .name_and_path()
+            let (name, device_path) = monitor_identity(monitor)
                 .map_err(|error| format!("Could not get the monitor name: {error}"))?;
             let width = monitor
                 .width()
@@ -1994,13 +1993,28 @@ fn find_monitor(monitor_index: usize) -> Result<Monitor, String> {
         .ok_or_else(|| MONITOR_NOT_FOUND.to_string())
 }
 
+// A remote session or a virtual display can have no name and path.
+#[cfg(windows)]
+fn monitor_identity(monitor: Monitor) -> Result<(String, String), windows_capture::monitor::Error> {
+    identity_or_device_name(monitor.name_and_path(), || monitor.device_name())
+}
+
+// The device name, such as \\.\DISPLAY1, keeps two monitors without a name apart.
+#[cfg(any(windows, test))]
+fn identity_or_device_name<E>(
+    identity: Result<(String, String), E>,
+    device_name: impl FnOnce() -> Result<String, E>,
+) -> Result<(String, String), E> {
+    identity.or_else(|_| Ok((String::new(), device_name()?)))
+}
+
 #[cfg(windows)]
 pub(crate) fn find_selected_monitor(
     monitor_index: usize,
     expected_monitor: Option<&ExpectedMonitor>,
 ) -> Result<Monitor, String> {
     let monitor = find_monitor(monitor_index)?;
-    check_monitor_identity(expected_monitor, || monitor.name_and_path().ok())?;
+    check_monitor_identity(expected_monitor, || monitor_identity(monitor).ok())?;
     Ok(monitor)
 }
 
@@ -6044,6 +6058,24 @@ pub(crate) mod tests {
         assert!(check_monitor_identity(Some(&expected), || Some(("Other".into(), "".into()))).is_err());
         assert!(check_monitor_identity(Some(&expected), || Some(("Display".into(), "monitor-b".into()))).is_err());
         assert!(check_monitor_identity(None, || panic!("CLI start does not look up identity")).is_ok());
+    }
+
+    #[test]
+    fn a_monitor_without_a_name_is_identified_by_its_device_name() {
+        let named = ("Display".to_string(), "monitor-a".to_string());
+        assert_eq!(
+            identity_or_device_name(Ok::<_, &str>(named.clone()), || panic!("the name is known")),
+            Ok(named)
+        );
+        let unnamed = |device: &str| identity_or_device_name(Err("no path"), || Ok(device.to_string()));
+        let first = unnamed(r"\\.\DISPLAY1");
+        assert_eq!(first, Ok((String::new(), r"\\.\DISPLAY1".to_string())));
+
+        let (name, device_path) = first.unwrap();
+        let expected = ExpectedMonitor { name, device_path };
+        assert_eq!(check_monitor_identity(Some(&expected), || unnamed(r"\\.\DISPLAY1").ok()), Ok(()));
+        assert!(check_monitor_identity(Some(&expected), || unnamed(r"\\.\DISPLAY2").ok()).is_err());
+        assert_eq!(identity_or_device_name(Err("no path"), || Err("no device")), Err("no device"));
     }
 
     #[cfg(windows)]
