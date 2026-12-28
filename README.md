@@ -814,8 +814,9 @@ without the hotkey. The record button still works and Settings shows the error.
 A recording hotkey assigned to a region editing shortcut, such as Ctrl+Right
 Arrow, can prevent that shortcut from reaching the region selector. Change the
 recording hotkey or use the mouse to adjust the region.
-During region selection, the hotkey can stop an ongoing CLI recording. Starting
-a new recording with the hotkey is blocked until selection ends.
+During region selection, the hotkey can stop an ongoing CLI recording. The record
+button can too if the region selector does not cover it. Starting a new recording
+with either is blocked until selection ends.
 
 ### Linux capture
 

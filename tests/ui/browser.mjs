@@ -597,6 +597,27 @@ for (const action of ["button", "Escape", "settings", "external start"]) {
   }, { setup: () => { mock.settings.start_countdown = true; } });
 }
 
+// A keyboard or scripted click has detail 0; the clicks of a double-click have 1 and 2.
+async function doubleClick(element) {
+  for (const detail of [1, 2]) {
+    element.dispatchEvent(new MouseEvent("click", { bubbles: true, detail }));
+    await settle();
+  }
+}
+
+await test("a double-click on the record button starts and stops once", async () => {
+  const button = find(".record-button");
+  await doubleClick(button);
+  assert(mock.status.recording && !argsOf("stop_recording").length, "The second click of Start stopped the recording");
+  await doubleClick(button);
+  assert(!mock.status.recording && argsOf("start_recording").length === 1, "The second click of Stop started a recording");
+});
+
+await test("a double-click on the record button keeps the countdown it started", async () => {
+  await doubleClick(find(".record-button"));
+  assert(countdownTimer(), "The second click cancelled the countdown");
+}, { setup: () => { mock.settings.start_countdown = true; } });
+
 // Press the record button, then run the countdown past its deadline.
 async function expireCountdown() {
   let now = 0;
@@ -1213,6 +1234,22 @@ await test("region mode records only the selected region", async () => {
   assert(document.activeElement === regionButton(), "Focus did not return after cancel");
   await click(find(".record-button"));
   assert(same(argsOf("start_recording")[0]?.target, target), "Recording did not use the region");
+});
+
+await test("a CLI recording can be stopped but not started while a region is being selected", async () => {
+  await click(modeRadio("region"));
+  mock.handlers.set("select_region", () => firstRegion);
+  await click(regionButton());
+  const button = find(".record-button");
+  assert(!button.disabled, "Recording disabled with a region");
+  mock.handlers.set("select_region", () => new Promise(() => {}));
+  await click(regionButton());
+  startMockRecording();
+  await poll();
+  assert(!button.disabled, "Stop is unavailable during region selection");
+  await click(button);
+  assert(!mock.status.recording && argsOf("stop_recording").length === 1, "The recording did not stop");
+  assert(button.disabled && !argsOf("start_recording").length, "Start is available during region selection");
 });
 
 await test("region selection failure shows the error and returns focus", async () => {
@@ -1906,11 +1943,24 @@ async function atAppSize(width, height, run) {
 function visibleBox(element, bounds, label) {
   assert(element, `${label} is missing`);
   const box = element.getBoundingClientRect();
-  const fits = box.left >= bounds.left && box.right <= bounds.right && box.top >= bounds.top && box.bottom <= bounds.bottom;
+  // Scrolling can leave an element that just fits at a sub-pixel position.
+  const fits = Math.max(
+    bounds.left - box.left, box.right - bounds.right, bounds.top - box.top, box.bottom - bounds.bottom,
+  ) < 1;
   assert(box.width > 0 && box.height > 0 && fits && getComputedStyle(element).visibility === "visible",
     `${label} is clipped: ${JSON.stringify(box)} within ${JSON.stringify(bounds)}`);
   return box;
 }
+
+await test("the visibility check allows a sub-pixel scroll position but not a clipped pixel", () => {
+  const { left, right, top, bottom } = find(".record-button").getBoundingClientRect();
+  const clippedBy = (pixels) => {
+    try { visibleBox(find(".record-button"), { left, right, top: top + pixels, bottom }, "Button"); return false; }
+    catch { return true; }
+  };
+  assert(!clippedBy(0.34), "A sub-pixel position counts as clipped");
+  assert(clippedBy(1), "A clipped pixel is accepted");
+});
 
 const overlap = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
 const belowCaption = (app) => {
@@ -2979,6 +3029,27 @@ await test("the title bar notification dismisses without invoking the update", a
   await settle();
   assert(updatePanel().hidden && !argsOf("restart_for_update").length, "Outside press did not dismiss");
 }, withUpdate("ready"));
+
+await test("Escape cancels the countdown while the update notice is open", async () => {
+  await click(find(".record-button"));
+  await click(updateTrigger());
+  assert(countdownTimer() && !updatePanel().hidden, "The notice is not open during a countdown");
+  await press("Escape");
+  assert(!countdownTimer() && find(".record-button").textContent.includes("Start in 3s"), "Escape left the countdown running");
+  assert(updatePanel().hidden, "Escape left the notice open");
+}, { setup: () => {
+  mock.settings.start_countdown = true;
+  mock.update = { state: "ready", version: "0.5.0" };
+} });
+
+await test("a double-click on a title bar toggle acts once", async () => {
+  await doubleClick(updateTrigger());
+  assert(!updatePanel().hidden, "The second click closed the update notice");
+  await doubleClick(gear());
+  assert(find(".settings-page"), "The second click closed Settings");
+  await doubleClick(gear());
+  assert(find(".main-view"), "The second click reopened Settings");
+}, { setup: () => { mock.update = { state: "ready", version: "0.5.0" }; } });
 
 await test("polling cannot turn a focused download into a restart", async () => {
   await click(updateTrigger());

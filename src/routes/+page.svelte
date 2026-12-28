@@ -510,7 +510,7 @@
   }
 
   async function toggleRecording() {
-    if (recordingControlBusy || selectingRegion) return;
+    if (recordingControlBusy || (selectingRegion && !recording)) return;
     if (countdown) {
       cancelCountdown();
     } else if (recording) {
@@ -1142,7 +1142,13 @@
     return true;
   }
 
-  function toggleSettingsPage() {
+  // The second click of a double-click would undo the first.
+  function isRepeatedClick(event: MouseEvent) {
+    return event.detail > 1;
+  }
+
+  function toggleSettingsPage(event: MouseEvent) {
+    if (isRepeatedClick(event)) return;
     if (page === "settings") {
       void showMainPage(true);
     } else {
@@ -1337,11 +1343,10 @@
       if (enterDown && event.repeat && event.target instanceof HTMLButtonElement) event.preventDefault();
       enterDown = true;
     }
-    if (updateOpen && event.key === "Escape") {
-      closeUpdate();
-      return;
+    if (event.key === "Escape") {
+      if (updateOpen) closeUpdate();
+      cancelCountdown();
     }
-    if (countdown && event.key === "Escape") cancelCountdown();
     if (isReloadKey(event)) {
       event.preventDefault();
       if (page === "main" && !targetsLocked) void refreshTargets();
@@ -1414,7 +1419,9 @@
           aria-controls="update-panel"
           aria-label={messages.updateLabel[update.state]}
           title={messages.updateLabel[update.state]}
-          onclick={() => (updateOpen = !updateOpen)}
+          onclick={(event) => {
+            if (!isRepeatedClick(event)) updateOpen = !updateOpen;
+          }}
         >
           <Icon name="refresh" />
           <span>{messages.updateLabel[update.state]}</span>
@@ -1935,8 +1942,10 @@
         class="record-button"
         class:stop={recording}
         bind:this={recordButton}
-        disabled={recordingControlBusy || selectingRegion || (!recording && !targetIsSelected())}
-        onclick={toggleRecording}
+        disabled={recordingControlBusy || (!recording && (selectingRegion || !targetIsSelected()))}
+        onclick={(event) => {
+          if (!isRepeatedClick(event)) void toggleRecording();
+        }}
       >
         <Icon name={countdown ? "close" : recording ? "stop" : "record"} />
         {recordingControlBusy ? messages.processing

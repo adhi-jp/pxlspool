@@ -13,7 +13,7 @@
   }: {
     messages: Messages;
     children?: Snippet;
-    onsettings?: () => void;
+    onsettings?: (event: MouseEvent) => void;
     settingsActive?: boolean;
     settingsButton?: HTMLButtonElement;
   } = $props();
