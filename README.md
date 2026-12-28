@@ -785,6 +785,11 @@ $r.saved_path
   by four, it uses `gbrap` with opaque alpha to avoid truncated frames in
   system FFmpeg. This preserves the exact width, height and RGB values.
   Resize a 1×2 or 2×1 window before recording it in lossless mode.
+- Enough free processor time. If the encoder falls behind on a busy PC, frames
+  can be missing from the video without an error. In a test at 1080p and 60 fps,
+  HEVC used almost 4 processor cores, H.264 about 1.6 and lossless about 0.8. If
+  the motion is not smooth, record at 30 fps, choose a smaller region or use
+  lossless.
 - "Record system audio" is on by default. It requires FFmpeg with PulseAudio
   input and an AAC (MP4) or FLAC (MKV) encoder. pxlspool requests only the
   Linux playback monitor `@DEFAULT_MONITOR@`. If your PulseAudio-compatible
@@ -911,6 +916,10 @@ With an older FFmpeg the unfinished file is unplayable.
   the device opens. Start recording before the sound you need and leave
   a margin after it ends. Audio that pxlspool has yet to read when you stop
   is lost.
+  On Windows, the clock of the audio device can run slightly faster or slower
+  than that of the PC. pxlspool then repeats or drops single samples to keep the
+  sound in time with the video, also in lossless recordings. At a difference
+  of 20 parts per million that is about one sample a second.
 - **Resizing the recording target** can delay the first image. Lossless
   window recording starts with an image that matches the current window
   size. If you stop before the first usable image, there is no video to save.
