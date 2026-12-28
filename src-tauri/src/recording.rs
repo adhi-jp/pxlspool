@@ -128,6 +128,15 @@ enum StartTarget {
     PrimaryMonitor,
 }
 
+impl StartTarget {
+    fn selection(&self) -> Option<(&CaptureTarget, Option<&ExpectedMonitor>)> {
+        match self {
+            Self::Selected(target, expected) => Some((target, expected.as_ref())),
+            Self::PrimaryMonitor => None,
+        }
+    }
+}
+
 // Recording region, in physical pixels with the top-left of the monitor as the origin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub(crate) struct CaptureRegion {
@@ -1262,6 +1271,7 @@ enum StopCause {
 
 #[derive(Default)]
 struct RecordingLifecycle {
+    guide: Option<crate::region::Guide>,
     session: Option<ActiveSession>,
     session_settings: Option<RecordingTargets>,
     status: RecordingStatus,
@@ -1522,7 +1532,32 @@ impl RecordingState {
         .ok_or_else(|| "Select a recording target before using the hotkey".to_string())
     }
 
-    fn set_hotkey_target(&self, target: Option<CaptureTarget>, expected_monitor: Option<ExpectedMonitor>) {
+    // Keep all changes to native guide windows under the same lock as
+    // recording setup. A late GUI update can only change the next target.
+    fn restore_region_guide(&self, lifecycle: &mut RecordingLifecycle, region: &RegionState) {
+        if lifecycle.session.is_some() {
+            return;
+        }
+        let target = if region.is_selecting() || self.is_closing() {
+            None
+        } else {
+            self.hotkey_start_target().ok()
+        };
+        crate::region::Guide::update_idle(&mut lifecycle.guide, target.as_ref().and_then(StartTarget::selection));
+    }
+
+    pub(crate) fn refresh_region_guide(&self, region: &RegionState) {
+        self.restore_region_guide(&mut self.lifecycle(), region);
+    }
+
+    pub(crate) fn prepare_region_snapshot(&self, capture: impl FnOnce()) {
+        let lifecycle = self.lifecycle();
+        if lifecycle.session.is_none() && !self.is_closing() {
+            capture();
+        }
+    }
+
+    pub(crate) fn set_hotkey_target(&self, target: Option<CaptureTarget>, expected_monitor: Option<ExpectedMonitor>) {
         let mut stored = match self.hotkey_target.lock() {
             Ok(target) => target,
             Err(poisoned) => poisoned.into_inner(),
@@ -1715,6 +1750,14 @@ fn start_recording_internal(
         StartOrigin::Interactive => None,
         StartOrigin::Cli { max_duration_secs, .. } => Some(Duration::from_secs(max_duration_secs)),
     };
+    // Remove every idle stroke (including those along the inside of a
+    // screen edge) before launching any capture, including CLI captures.
+    lifecycle.guide = None;
+    let region = app.state::<RegionState>();
+    if matches!(origin, StartOrigin::Interactive) {
+        let _ = region.clear_loupe(app);
+    }
+    let mut recording_guide = None;
     let minimized_on_start = Arc::new(AtomicBool::new(false));
     let request_minimize = {
         let app = app.clone();
@@ -1726,8 +1769,21 @@ fn start_recording_internal(
     #[cfg(target_os = "linux")]
     let result = {
         let app = app.clone();
-        linux::launch(target, settings, origin, limit, move || {
-            app.state::<RecordingState>().prepare_capture(request_minimize)
+        let selected = target.selection().map(|(target, _)| target);
+        crate::x11::resolve(selected).and_then(|source| {
+            if matches!(origin, StartOrigin::Interactive)
+                && matches!(selected, Some(CaptureTarget::Region { .. }))
+            {
+                recording_guide = source.monitor_area().map(|area| (area, CaptureRegion {
+                    x: source.x - area.x,
+                    y: source.y - area.y,
+                    width: source.width,
+                    height: source.height,
+                }));
+            }
+            linux::launch(source, settings, origin, limit, move || {
+                app.state::<RecordingState>().prepare_capture(request_minimize)
+            })
         })
         .map(|session| lifecycle.session = Some(session))
     };
@@ -1799,6 +1855,9 @@ fn start_recording_internal(
                 .height()
                 .map_err(|error| format!("Could not get the monitor height: {error}"))?;
             region.check_on_monitor(monitor_width, monitor_height)?;
+            if matches!(origin, StartOrigin::Interactive) {
+                recording_guide = Some((monitor, region));
+            }
             launch_for_item(
                 monitor,
                 input_log::Target::Monitor(monitor.as_raw_hmonitor() as usize, Some(region)),
@@ -1828,6 +1887,7 @@ fn start_recording_internal(
         let error = lifecycle.record_launch_error(error);
         #[cfg(target_os = "linux")]
         lifecycle.record_start_error(error.clone());
+        state.restore_region_guide(lifecycle, &region);
         show_failure();
         return Err(error);
     }
@@ -1847,7 +1907,11 @@ fn start_recording_internal(
         }
     }
     #[cfg(windows)]
-    lifecycle.confirm_encoder(limit).inspect_err(|_| show_failure())?;
+    lifecycle.confirm_encoder(limit).inspect_err(|_| {
+        state.restore_region_guide(lifecycle, &region);
+        show_failure();
+    })?;
+    lifecycle.guide = recording_guide.and_then(|(monitor, rect)| crate::region::Guide::recording(monitor, rect));
     lifecycle.from_cli = matches!(origin, StartOrigin::Cli { .. });
     Ok(lifecycle.mark_started(settings))
 }
@@ -2364,6 +2428,10 @@ fn stop_recording_internal(
     let ended_by_itself = !lifecycle.from_cli && (session.capture.is_finished() || session.capture.ended_early());
     let result = stop_session(session);
     lifecycle.retain_completion(&result, cause);
+    // A recording guide may have retired after a display change. Always
+    // recreate the idle guide, even when the target coordinates still match.
+    lifecycle.guide = None;
+    app.state::<RecordingState>().restore_region_guide(lifecycle, &app.state::<RegionState>());
     // Queue this inside the lock as well: behind the minimize of this recording, which decides
     // whether there is anything to restore, and before the minimize of the next one.
     let handle = app.clone();
@@ -2468,7 +2536,15 @@ pub(crate) fn start_for_cli(
         .with_overrides(overrides)?;
     let origin = StartOrigin::Cli { max_duration_secs, output, disconnected };
     let (output, targets, warning) = {
-        let mut lifecycle = state.lifecycle_for_cli_start(origin)?;
+        // A lens can contain pixels outside the CLI crop. Wait for its
+        // removal without the recording lock, then recheck for a new picker.
+        let region = app.state::<RegionState>();
+        let mut lifecycle = loop {
+            let lifecycle = state.lifecycle_for_cli_start(origin)?;
+            let Some(label) = region.clear_loupe(app) else { break lifecycle };
+            drop(lifecycle);
+            region.wait_for_loupe(&label, Duration::from_secs(2))?;
+        };
         let start_target = target
             .clone()
             .map_or(StartTarget::PrimaryMonitor, |target| StartTarget::Selected(target, None));
@@ -2708,11 +2784,17 @@ fn target_dimensions(target: Option<&CaptureTarget>) -> Option<(u32, u32)> {
 // null means "there is no target to record" and makes the hotkey refuse to start a recording.
 #[tauri::command]
 pub fn set_hotkey_target(
+    app: AppHandle,
     target: Option<CaptureTarget>,
     expected_monitor: Option<ExpectedMonitor>,
     state: State<'_, RecordingState>,
 ) {
     state.set_hotkey_target(target, expected_monitor);
+    // Re-read the current target on the worker so earlier requests can
+    // never reinstall an old outline after a more recent change.
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<RecordingState>().refresh_region_guide(&app.state::<RegionState>());
+    });
 }
 
 #[tauri::command(async)]
@@ -2840,6 +2922,7 @@ pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
     // Taking the lock waits for an ongoing stop_recording to complete finalize before
     // the exit check (so the process does not end during finalize and corrupt the recording).
     let mut lifecycle = state.lifecycle();
+    lifecycle.guide = None;
     if let Some(session) = lifecycle.session.take() {
         let (cause, _) = session.stop_options(StopCause::Manual, WindowRestore::Skipped);
         let result = stop_session(session);

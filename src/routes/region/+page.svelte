@@ -1,6 +1,6 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { catalogs, resolveLocale } from "$lib/i18n";
   import { blockReloadMenu, isReloadKey } from "$lib/reload";
 
@@ -30,6 +30,8 @@
   // Gap to the badge and toolbar placed beside the selection, and margin from the screen edges (CSS px).
   const gap = 8;
   const margin = 8;
+  const loupePixels = 20;
+  const loupeZoom = 8;
   const query = new URLSearchParams(location.search);
   const locale = resolveLocale(query.get("lang"));
   const messages = catalogs[locale];
@@ -37,8 +39,14 @@
   let innerWidth = $state(window.innerWidth);
   let innerHeight = $state(window.innerHeight);
   let dpr = $state(window.devicePixelRatio);
-  let selection = $state.raw<Rect | null>(null);
-  let selectionAnnouncement = $state(messages.regionEmptyAnnouncement);
+  // A CSS viewport rounded at fractional scale can differ from the physical monitor size.
+  const boundsWidth = queryInteger("width");
+  const boundsHeight = queryInteger("height");
+  let maxX = $derived(boundsWidth || Math.round(innerWidth * dpr));
+  let maxY = $derived(boundsHeight || Math.round(innerHeight * dpr));
+  const initial = initialSelection();
+  let selection = $state.raw<Rect | null>(initial);
+  let selectionAnnouncement = $state(initial ? messages.regionAnnouncement(initial) : messages.regionEmptyAnnouncement);
   let drag = $state.raw<Drag | null>(null);
   // The pointer capture makes the overlay choose the cursor during a drag.
   let dragCursor = $derived(drag && (drag.mode === "move" ? "move" : handles[drag.mode]));
@@ -54,13 +62,12 @@
   let disposed = false;
   let enterPress: EnterTarget | null | undefined;
   let announceTimer: ReturnType<typeof setTimeout> | undefined;
+  let loupeHeld = false;
+  let loupeStatus = $state<"unavailable" | "ended">();
+  let loupeRequest = 0;
+  let loupeImage = $state.raw<ImageData>();
+  let loupeSize = $derived(loupePixels * loupeZoom / dpr);
 
-  // The selection is limited to the physical pixel dimensions of the monitor, passed as width/height on open.
-  // With a fractional scale factor, conversion from CSS px can be off by 1 pixel, so use them when passed.
-  const boundsWidth = dimension(query.get("width"));
-  const boundsHeight = dimension(query.get("height"));
-  let maxX = $derived(boundsWidth ?? Math.round(innerWidth * dpr));
-  let maxY = $derived(boundsHeight ?? Math.round(innerHeight * dpr));
   // CSS px for display. The badge and the sent values use the physical pixels of selection as is.
   let box = $derived(
     selection && {
@@ -124,15 +131,28 @@
   onMount(() => {
     document.documentElement.lang = locale;
     surface?.focus();
+    window.addEventListener("region-snapshot-ended", endSnapshot);
+    return () => window.removeEventListener("region-snapshot-ended", endSnapshot);
   });
   onDestroy(() => {
     disposed = true;
+    loupeRequest++;
     clearTimeout(announceTimer);
   });
 
-  function dimension(value: string | null) {
-    const parsed = Number(value);
-    return value && Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+  function queryInteger(name: string) {
+    const value = Number(query.get(name) || NaN);
+    return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  }
+
+  function initialSelection(): Rect | null {
+    const x = queryInteger("x");
+    const y = queryInteger("y");
+    const width = queryInteger("w");
+    const height = queryInteger("h");
+    if (x === undefined || y === undefined || !width || !height || width % 2 !== 0 || height % 2 !== 0 ||
+        x + width > maxX || y + height > maxY) return null;
+    return { x, y, width, height };
   }
 
   function clamp(value: number, min: number, max: number) {
@@ -173,11 +193,52 @@
     return { x, y, width, height };
   }
 
+  function hideLoupe() {
+    loupeHeld = false;
+    loupeRequest++;
+    loupeImage = undefined;
+  }
+
+  async function endSnapshot() {
+    loupeStatus = "ended";
+    hideLoupe();
+    await tick();
+    if (disposed) return;
+    // Give the updated editor a chance to paint before acknowledging to the recorder.
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    });
+    if (!disposed) await invoke("region_loupe_hidden").catch(() => {});
+  }
+
+  async function sampleLoupe() {
+    const request = ++loupeRequest;
+    if (!loupeHeld || !selection) {
+      loupeImage = undefined;
+      return;
+    }
+    const { x, y } = selection;
+    try {
+      const pixels = await invoke<ArrayBuffer>("region_loupe", { x, y });
+      if (request === loupeRequest) {
+        loupeImage = new ImageData(new Uint8ClampedArray(pixels), loupePixels, loupePixels);
+        loupeStatus = undefined;
+      }
+    } catch {
+      // Sampling is optional. Leave the editor usable when the snapshot is unavailable.
+      if (request === loupeRequest) {
+        loupeImage = undefined;
+        loupeStatus = "unavailable";
+      }
+    }
+  }
+
   async function finish(region: Rect | null) {
     enterPress = undefined;
     if (finished || (region !== null && drag)) return;
     finished = true;
     finishError = 0;
+    hideLoupe();
     if (drag) {
       const { pointerId } = drag;
       drag = null;
@@ -195,11 +256,12 @@
   }
 
   function updateSelection(next: Rect | null) {
-    if (finishError && (selection?.x !== next?.x || selection?.y !== next?.y ||
-        selection?.width !== next?.width || selection?.height !== next?.height)) {
+    const cornerChanged = selection?.x !== next?.x || selection?.y !== next?.y;
+    if (finishError && (cornerChanged || selection?.width !== next?.width || selection?.height !== next?.height)) {
       finishError = 0;
     }
     selection = next;
+    if (loupeHeld && cornerChanged) void sampleLoupe();
   }
 
   function handlePointerDown(event: PointerEvent) {
@@ -265,6 +327,11 @@
   }
 
   function handleKeyup(event: KeyboardEvent) {
+    if (event.key.toLowerCase() === "z" && loupeHeld) {
+      event.preventDefault();
+      hideLoupe();
+      return;
+    }
     if (event.key === "Enter") {
       event.preventDefault();
       const target = enterPress;
@@ -294,6 +361,24 @@
 
   function handleKeydown(event: KeyboardEvent) {
     if (isReloadKey(event)) event.preventDefault();
+    if (event.key.toLowerCase() === "z" && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      event.preventDefault();
+      if (!event.repeat && !finished && loupeStatus !== "ended" && !loupeHeld) {
+        loupeHeld = true;
+        void sampleLoupe();
+      }
+      return;
+    }
+    if (event.key === "Delete") {
+      event.preventDefault();
+      if (!event.repeat && !finished && !drag && selection) {
+        enterPress = undefined;
+        updateSelection(null);
+        announceSelection();
+        surface?.focus();
+      }
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       if (!event.repeat) void finish(null);
@@ -355,7 +440,10 @@
   onresize={() => (dpr = window.devicePixelRatio)}
   onkeydown={handleKeydown}
   onkeyup={handleKeyup}
-  onblur={() => (enterPress = undefined)}
+  onblur={() => {
+    enterPress = undefined;
+    hideLoupe();
+  }}
   oncontextmenu={blockReloadMenu}
 />
 
@@ -392,9 +480,26 @@
     <div class="dim"></div>
   {/if}
 
+  {#if loupeImage && box}
+    <div
+      class={["loupe", { left: box.left > innerWidth / 2 }]}
+      style:--loupe-size="{loupeSize}px"
+      aria-hidden="true"
+    >
+      <canvas
+        width={loupePixels}
+        height={loupePixels}
+        {@attach (canvas) => {
+          if (loupeImage) canvas.getContext("2d")?.putImageData(loupeImage, 0, 0);
+        }}
+      ></canvas>
+    </div>
+  {/if}
+
   <p class={finishError ? "visually-hidden" : "hint"} id="region-hint">
-    <span class="hint-title">{messages.regionHint}</span>
+    <span class="hint-title">{selection ? messages.regionAdjustHint : messages.regionHint}</span>
     <span class="hint-keys">{messages.regionKeys}</span>
+    <span class="hint-keys">{loupeStatus ? messages.regionZoomUnavailable : messages.regionZoomHint}</span>
   </p>
 
   <p class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">
@@ -549,6 +654,54 @@
   .handle.e,
   .handle.se {
     left: 100%;
+  }
+
+  .loupe {
+    position: absolute;
+    top: 50%;
+    right: 8px;
+    transform: translateY(-50%);
+    border: 1px solid var(--panel-border);
+    border-radius: 7px;
+    overflow: hidden;
+    background: repeating-conic-gradient(#444 0% 25%, #30333a 0% 50%) 0 0 / 16px 16px;
+    box-shadow: var(--shadow);
+    pointer-events: none;
+  }
+
+  .loupe.left {
+    right: auto;
+    left: 8px;
+  }
+
+  .loupe canvas {
+    display: block;
+    width: var(--loupe-size);
+    height: var(--loupe-size);
+    image-rendering: crisp-edges;
+    image-rendering: pixelated;
+  }
+
+  /* The center lies between the two middle rows and columns of the sample. */
+  .loupe::before,
+  .loupe::after {
+    position: absolute;
+    background: white;
+    box-shadow: 0 0 0 1px #181b24;
+    forced-color-adjust: none;
+    content: "";
+  }
+
+  .loupe::before {
+    inset: 0 auto 0 50%;
+    width: 1px;
+    transform: translateX(-50%);
+  }
+
+  .loupe::after {
+    inset: 50% 0 auto;
+    height: 1px;
+    transform: translateY(-50%);
   }
 
   p {

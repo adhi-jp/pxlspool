@@ -102,6 +102,7 @@ export async function invoke(command, args) {
     case "restart_for_update":
     case "open_release_page":
     case "finish_region_select":
+    case "region_loupe_hidden":
     case "set_hotkey_target": return;
     default: throw new Error(`Unexpected Tauri command: ${command}`);
   }

@@ -12,9 +12,9 @@ use x11rb::utils::RawFdContainer;
 pub(super) const TIMEOUT: &str = "The X11 server did not respond in time";
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(super) type X11Connection = RustConnection<ReplyStream>;
+pub(crate) type X11Connection = RustConnection<ReplyStream>;
 
-pub(super) fn connect(display: &str) -> Result<(X11Connection, usize), ConnectError> {
+pub(crate) fn connect(display: &str) -> Result<(X11Connection, usize), ConnectError> {
     // Match x11rb's display discovery and authentication. The wrapper must
     // already be in place when x11rb sends the setup request on the socket.
     let display = parse_display(Some(display))?;
@@ -41,7 +41,7 @@ pub(super) fn connect(display: &str) -> Result<(X11Connection, usize), ConnectEr
     })
 }
 
-pub(super) struct ReplyStream {
+pub(crate) struct ReplyStream {
     stream: DefaultStream,
     timeout: Duration,
     timed_out: AtomicBool,

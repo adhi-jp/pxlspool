@@ -39,7 +39,7 @@ export const en = {
   },
   noRegion: "No region selected",
   selectRegion: "Select region",
-  reselectRegion: "Reselect",
+  adjustRegion: "Adjust region",
   regionSummary: ({ width, height, x, y }: RegionDimensions) =>
     `${width} × ${height} · Position ${x}, ${y}`,
   processing: "Processing…",
@@ -106,7 +106,10 @@ export const en = {
   settingsRecovery: (saveError: string, reloadError: string) => `${saveError} / ${reloadError}`,
   regionTitle: "Recording region selection",
   regionHint: "Drag or use the arrow keys to create a recording region",
-  regionKeys: "Arrows to move · Ctrl+arrows to resize · Shift for larger steps · Enter to confirm · Esc to cancel",
+  regionAdjustHint: "Drag the region or its handles to adjust it",
+  regionKeys: "Arrows to move · Ctrl+arrows to resize · Shift for larger steps · Delete to clear · Enter to confirm · Esc to cancel",
+  regionZoomHint: "Hold Z to magnify the top-left corner at 8×. Reopen to refresh the snapshot.",
+  regionZoomUnavailable: "Magnifier unavailable. Reopen the picker to refresh.",
   regionFinishError: "Could not send the region selection. Try again.",
   regionEmptyAnnouncement: "No region selected for recording",
   regionAnnouncement: ({ x, y, width, height }: RegionDimensions) =>

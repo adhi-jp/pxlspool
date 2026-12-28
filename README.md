@@ -98,6 +98,26 @@ installer is provided.
      or 10 with Shift+arrow. Ctrl+arrow resizes the right or bottom edge by 2 physical pixels,
      or 20 with Ctrl+Shift+arrow. "Confirm" or Enter confirms, and Esc cancels.
      The region width and height are made even (in physical pixels).
+
+     A black and white outline marks the confirmed region. Clicks pass through to
+     the desktop. Choose **Adjust region** to move or resize it before recording.
+     Drag outside the rectangle to draw another one, or press Delete to clear the
+     selection and start again. Esc keeps the last confirmed region.
+
+     Hold **Z** while dragging or using the arrow keys to magnify the top-left
+     corner 8×. The crosshair marks the corner of the first pixel to record.
+     The magnifier uses a snapshot taken when the picker opens. Reopen the picker
+     to refresh it, including after a CLI recording interrupts magnification.
+     If the snapshot is unavailable, you can still adjust the region.
+
+     During a region recording started with the button or hotkey, the outline is
+     fixed outside the video. Edges touching the screen boundary disappear, so
+     recording the whole screen leaves no region outline. CLI recordings hide the
+     preview outline. Close the picker before starting a CLI recording to keep
+     the selection controls out of the video. If the picker cannot confirm
+     that it hid the magnifier within two seconds, the CLI start fails.
+     Close the picker and retry. Switch to another capture mode to hide
+     the outline while idle.
      The selected region is kept until the app exits, or until a refresh finds that its
      monitor is gone or replaced, or that the region no longer fits.
 2. If needed, change settings in "Settings". Changes are kept after a restart.
@@ -891,7 +911,8 @@ With an older FFmpeg the unfinished file is unplayable.
   and any shrinkage is padded with black). For a window with an odd width or height,
   H.264 / HEVC drops the last column or row on Windows to keep the encoded dimensions
   even, while Linux pads to the next even size.
-- **Region recording**: the yellow border is shown around the whole monitor, not the region.
+- **Region recording**: Windows shows its yellow capture border around the whole
+  monitor in addition to the app's outline around the selected area.
   If the monitor resolution changes during recording, a lossless recording ends normally at that point.
   H.264 / HEVC ends with an error when the region no longer fits on the screen. If the video up to that point
   was saved, the error names it. Select the region within one monitor (a region spanning multiple monitors

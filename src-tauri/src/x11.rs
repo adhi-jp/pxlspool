@@ -16,7 +16,7 @@ use x11rb::protocol::Event;
 use crate::ipc_protocol::CaptureTarget;
 use crate::recording::{CaptureRegion, MonitorInfo, WindowInfo};
 
-mod stream;
+pub(crate) mod stream;
 use stream::{X11Connection, TIMEOUT};
 
 const WINDOW_ONLY: &str = "Only X11 windows can be recorded on XWayland";
@@ -43,6 +43,12 @@ pub(crate) struct Source {
     pub y: u32,
     pub width: u32,
     pub height: u32,
+}
+
+impl Source {
+    pub(crate) fn monitor_area(&self) -> Option<CaptureRegion> {
+        self.watch.as_ref()?.output.as_ref().map(|output| output.area)
+    }
 }
 
 // The worker must never wait for a server reply, even if X11 stops responding.

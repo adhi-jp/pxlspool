@@ -658,8 +658,11 @@
         name === monitor.name && (devicePath ?? "") === (monitor.devicePath ?? "")));
     if (selectedMonitor === undefined) {
       selectedMonitor = monitors.find((monitor) => monitor.primary) ?? monitors[0];
-    } else if (selectedMonitor && !kept.some((monitor) => monitor.index === selectedMonitorIndex)) {
-      selectedMonitor = null;
+    } else if (selectedMonitor) {
+      const refreshed = kept.find((monitor) => monitor.index === selectedMonitorIndex);
+      if (!refreshed) selectedMonitor = null;
+      // The guide's desktop position can change while the monitor-relative region stays the same.
+      else if (captureMode === "region" && currentRegion) selectedMonitor = refreshed;
     }
     const region = selectedRegion;
     if (region && !kept.some((monitor) =>
@@ -721,6 +724,7 @@
     try {
       const region = await invoke<Region | null>("select_region", {
         monitorIndex: monitor.index,
+        initialRegion: currentRegion,
         ...monitorExpectation(monitor),
       });
       if (region) selectedRegion = region;
@@ -1523,7 +1527,7 @@
                     onclick={() => void selectRegion()}
                   >
                     <Icon name="region" />
-                    {currentRegion ? messages.reselectRegion : messages.selectRegion}
+                    {currentRegion ? messages.adjustRegion : messages.selectRegion}
                   </button>
                 {/if}
                 {@render refreshControl(messages.refreshMonitors)}

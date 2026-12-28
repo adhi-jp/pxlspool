@@ -478,6 +478,8 @@ pub fn run() {
             recording::reveal_in_folder,
             region::select_region,
             region::finish_region_select,
+            region::region_loupe,
+            region::region_loupe_hidden,
             settings::get_settings,
             settings::update_settings,
             i18n::system_locale,

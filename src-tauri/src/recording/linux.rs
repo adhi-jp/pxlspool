@@ -16,7 +16,7 @@ use rustix::process;
 use crate::input_log::{Clock, EndGuard, InputLog, Target};
 use super::{
     claim_output, finish_recording, write_rate, ActiveSession, AppSettings, Codec, OutputClaim,
-    StartOrigin, StartTarget,
+    StartOrigin,
 };
 use crate::disk;
 use crate::x11::{self, Source, TargetWatch};
@@ -80,16 +80,12 @@ impl ActiveCapture {
 }
 
 pub(super) fn launch(
-    target: StartTarget,
+    source: Source,
     settings: &AppSettings,
     origin: StartOrigin<'_>,
     limit: Option<Duration>,
     before_capture: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Result<ActiveSession, String> {
-    let source = x11::resolve(match &target {
-        StartTarget::Selected(target, _expected_monitor) => Some(target),
-        StartTarget::PrimaryMonitor => None,
-    })?;
     // Even an empty fourth plane cannot make room for three 32-bit words
     // in a two-pixel Ut Video packet on affected system FFmpeg versions.
     if settings.codec == Codec::Lossless && matches!((source.width, source.height), (1, 2) | (2, 1)) {

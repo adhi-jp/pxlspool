@@ -48,6 +48,7 @@ pnpm build
   cargo check --locked &&
   cargo clippy --locked -- -D warnings &&
   cargo test --locked &&
+  xvfb-run -a cargo test --locked --lib x11_region_guide_pixels_input_and_removal -- --ignored &&
   xvfb-run -a cargo test --locked --lib a_reused_xid_cannot_revive_a_closed_window_handle -- --ignored &&
   xvfb-run -a cargo test --locked --lib input_log::linux -- --ignored --test-threads=1 &&
   xvfb-run -a cargo test --locked --lib update::tests::http -- --ignored
@@ -122,6 +123,13 @@ cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror && pnpm test:ui'
 The browser tests (`pnpm test:ui`) use Node and Microsoft Edge on Windows, and
 mock the actual recording. If Edge is not in its standard location, set
 `EDGE_PATH` to the path of its executable.
+
+On Windows 11, check the region outline's physical coordinates and capture
+exclusion using a hidden window. This test does not capture the desktop.
+
+```
+cmd.exe /c 'cd /d %LOCALAPPDATA%\pxlspool-mirror\src-tauri && set CARGO_TARGET_DIR=%LOCALAPPDATA%\pxlspool-target&& cargo.exe test --locked --lib recording_stroke_is_one_physical_pixel_and_excluded_before_showing -- --ignored --nocapture'
+```
 
 After changing Windows capture or encoding, also run the ignored tests on
 an interactive Windows desktop with H.264 and HEVC encoders and the FFmpeg

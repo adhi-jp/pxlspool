@@ -1189,13 +1189,14 @@ await test("region mode records only the selected region", async () => {
   mock.handlers.set("select_region", () => first.promise);
   await click(regionButton());
   assert(argsOf("select_region")[0].monitorIndex === 1 &&
+    argsOf("select_region")[0].initialRegion === null &&
     same(argsOf("select_region")[0].expectedMonitor, { name: "Monitor", devicePath: "" }),
-    "Selection did not include the chosen display with an empty device path");
+    "Selection did not open empty on the chosen display with an empty device path");
   first.resolve(firstRegion);
   await settle();
   const target = { kind: "region", ...firstRegion };
   assert(regionSummary() === "1280 × 720 · Position 100, 200", `Wrong summary: ${regionSummary()}`);
-  assert(regionButton().textContent.trim() === "Reselect", "Button did not offer reselection");
+  assert(regionButton().textContent.trim() === "Adjust region", "Button did not offer adjustment");
   assert(!find(".record-button").disabled, "Recording disabled with a region");
   assert(same(hotkeyTarget(), target), "Hotkey target is not the region");
   assert(document.activeElement === regionButton(), "Focus did not return after selection");
@@ -1203,6 +1204,7 @@ await test("region mode records only the selected region", async () => {
   const again = deferred();
   mock.handlers.set("select_region", () => again.promise);
   await click(regionButton());
+  assert(same(argsOf("select_region").at(-1).initialRegion, firstRegion), "Adjustment did not send the confirmed region");
   assert(find(".record-button").disabled, "Recording enabled while selecting");
   again.resolve(null);
   await settle();
@@ -1288,7 +1290,7 @@ await test("switching display hides the selected region", async () => {
   await click(modeRadio("region"));
   mock.handlers.set("select_region", () => firstRegion);
   await click(regionButton());
-  assert(regionButton().textContent.trim() === "Reselect", "Region not selected");
+  assert(regionButton().textContent.trim() === "Adjust region", "Region not selected");
   const select = find("#monitor");
   select.selectedIndex = 1;
   select.dispatchEvent(new Event("change", { bubbles: true }));
@@ -1560,6 +1562,16 @@ await test("a failed monitor refresh keeps the list and shows the error", async 
   await click(refreshMonitors());
   assert(find('[role="alert"]')?.textContent === "Could not get the monitor list: denied", "Refresh failure missing");
   assert(same(hotkeyTarget(), { kind: "monitor", monitor_index: 1 }), "Refresh failure lost the selection");
+});
+
+await test("a display refresh reapplies the confirmed region even when its selection stays the same", async () => {
+  await click(modeRadio("region"));
+  mock.handlers.set("select_region", () => firstRegion);
+  await click(regionButton());
+  const writes = argsOf("set_hotkey_target").length;
+  await click(refreshMonitors());
+  assert(argsOf("set_hotkey_target").length === writes + 1 &&
+    same(hotkeyTarget(), { kind: "region", ...firstRegion }), "The refresh did not reapply the region to the guide");
 });
 
 for (const [change, sizes, kept] of [
@@ -2165,6 +2177,11 @@ for (const language of ["en", "ja"]) {
       visibleBox(control, content.getBoundingClientRect(), control.id || control.textContent.trim() || "Refresh"));
     assert(boxes[0].width >= 64 && !overlap(boxes[0], boxes[1]) && !overlap(boxes[1], boxes[2]), "Region controls are cramped");
     assert(app.scrollWidth === app.clientWidth && content.scrollWidth === content.clientWidth, "Recorder scrolls sideways");
+    mock.handlers.set("select_region", () => firstRegion);
+    await click(regionButton());
+    const label = language === "ja" ? "範囲を調整" : "Adjust region";
+    assert(regionButton().textContent.trim() === label, "Adjustment action missing in the selected language");
+    visibleBox(regionButton(), content.getBoundingClientRect(), label);
   }), { setup: () => { mock.settings.language = language; } });
 }
 
@@ -3364,12 +3381,164 @@ await overlayTest("Japanese region keyboard feedback matches the confirmed physi
   assert(document.documentElement.lang === "ja" && document.title === "録画範囲の選択", "Wrong overlay language or title");
   assert(surface().getAttribute("aria-label") === "録画範囲の選択", "Missing localized overlay name");
   assert(find(".hint-keys")?.textContent.includes("Ctrl+矢印キー"), "Missing resize shortcut");
+  const hint = find("#region-hint").textContent;
+  assert(["Delete", "Z を押している間", "左上", "8 倍", "開き直す"].every((part) => hint.includes(part)),
+    "Missing clear and magnifier instructions in Japanese");
   assert(toolbarButton("キャンセル") && toolbarButton("確定")?.disabled, "Overlay actions not translated");
   assert(announced().includes("録画範囲が選択されていません"), "Missing initial feedback");
   await press("ArrowRight");
   assert(announced().includes("X 120、Y 80") && announced().includes("幅 240、高さ 160"), "Wrong position or size");
+  window.dispatchEvent(new Event("region-snapshot-ended"));
+  await settle();
+  assert(find("#region-hint").textContent.includes("拡大表示を利用できません。選択画面を開き直してください。"),
+    "Snapshot invalidation did not show the Japanese recovery hint");
   assert(same(await confirmed(), { x: 120, y: 80, width: 240, height: 160 }), "Wrong region payload");
 }, 1, () => "width=480&height=320&lang=ja");
+
+await overlayTest("a full-screen confirmed region can be cleared and redrawn", async () => {
+  const width = innerWidth - innerWidth % 2;
+  const height = innerHeight - innerHeight % 2;
+  assertSelection({ x: 0, y: 0, width, height }, "Restored full screen");
+  assert(!toolbarButton("Confirm").disabled && announced().includes("X 0, Y 0"), "Restored region was not available immediately");
+  await press("Delete");
+  assert(!find(".selection") && toolbarButton("Confirm").disabled && !finishes().length, "Delete did not clear the draft");
+  assert(announced().includes("No region selected"), "Clearing did not announce an empty selection");
+  await drag([110, 120], [250, 200]);
+  assert(same(await confirmed(), { x: 110, y: 120, width: 140, height: 80 }), "Redraw did not replace the initial region");
+}, 1, () => {
+  const width = innerWidth - innerWidth % 2;
+  const height = innerHeight - innerHeight % 2;
+  return `width=${width}&height=${height}&x=0&y=0&w=${width}&h=${height}`;
+});
+
+for (const [reason, rect] of [
+  ["missing coordinates", "x=0&w=300&h=300"],
+  ["odd dimensions", "x=0&y=0&w=301&h=300"],
+  ["outside the display", "x=200&y=0&w=300&h=300"],
+]) {
+  await overlayTest(`restoring a region with ${reason} opens an empty picker`, () => {
+    assert(!find(".selection") && toolbarButton("Confirm").disabled, "The picker accepted an invalid initial region");
+  }, 1, () => `width=480&height=320&${rect}`);
+}
+
+function loupeFrame(red) {
+  const rgba = new Uint8ClampedArray(20 * 20 * 4);
+  rgba.set([red, 40, 60, 255], (10 * 20 + 10) * 4);
+  return rgba.buffer;
+}
+
+function loupeCenterPixel() {
+  const canvas = find(".loupe canvas");
+  assert(canvas, "Magnifier did not display its sample");
+  return Array.from(canvas.getContext("2d").getImageData(10, 10, 1, 1).data);
+}
+
+await overlayTest("holding Z magnifies the restored corner and follows keyboard and pointer moves in physical pixels", async () => {
+  const initial = { x: 151, y: 121, width: 400, height: 200 };
+  assertSelection(initial, "Restored physical pixels");
+  const hint = find("#region-hint").textContent;
+  assert(["Delete", "Hold Z", "top-left", "8×", "Reopen"].every((part) => hint.includes(part)), "Missing magnifier or redraw instructions");
+  mock.handlers.set("region_loupe", ({ x }) => loupeFrame(x));
+
+  await hold("Z", { shiftKey: true });
+  assert(same(argsOf("region_loupe")[0], { x: 151, y: 121 }), "The magnifier did not sample the restored physical corner");
+  assert(same(loupeCenterPixel(), [151, 40, 60, 255]), "The canvas did not render the returned RGBA pixels");
+  const loupe = find(".loupe");
+  const preview = visibleBox(loupe, surface().getBoundingClientRect(), "Magnifier");
+  const canvas = find(".loupe canvas");
+  const image = canvas.getBoundingClientRect();
+  assert(preview.left > initial.x / 1.5 && getComputedStyle(loupe).pointerEvents === "none", "The magnifier blocked the selection corner");
+  assert(Math.abs(image.width * 1.5 - 160) < 0.1 && Math.abs(image.height * 1.5 - 160) < 0.1, "The magnifier is not 8×");
+  assert(Math.abs(parseFloat(getComputedStyle(loupe, "::before").left) - image.width / 2) < 0.1 &&
+    Math.abs(parseFloat(getComputedStyle(loupe, "::after").top) - image.height / 2) < 0.1,
+    "The crosshair missed the boundary between pixels");
+
+  await press("ArrowRight");
+  assert(same(argsOf("region_loupe").at(-1), { x: 152, y: 121 }) &&
+    same(loupeCenterPixel(), [152, 40, 60, 255]), "Keyboard movement did not refresh the sample");
+  await drag([150, 130], [170, 150]);
+  assert(same(argsOf("region_loupe").at(-1), { x: 182, y: 151 }) &&
+    same(loupeCenterPixel(), [182, 40, 60, 255]), "Pointer movement did not refresh the sample");
+  await release("z");
+  assert(!find(".loupe"), "Releasing Z kept the magnifier visible");
+  assert(same(await confirmed(), { ...initial, x: 182, y: 151 }), "Magnification changed the confirmed region");
+}, 1.5, () => "width=900&height=640&x=151&y=121&w=400&h=200");
+
+await overlayTest("the magnifier discards stale samples and stays usable after a failed sample", async () => {
+  const old = deferred();
+  mock.handlers.set("region_loupe", () => old.promise);
+  await hold("z");
+  mock.handlers.set("region_loupe", () => loupeFrame(7));
+  await press("ArrowRight");
+  assert(same(loupeCenterPixel(), [7, 40, 60, 255]), "The newer sample was not drawn");
+  old.resolve(loupeFrame(1));
+  await settle();
+  assert(same(loupeCenterPixel(), [7, 40, 60, 255]), "A stale reply replaced the current sample");
+  const failed = deferred();
+  mock.handlers.set("region_loupe", () => failed.promise);
+  await press("ArrowDown");
+  assert(same(loupeCenterPixel(), [7, 40, 60, 255]), "The magnifier flickered while a sample was pending");
+  failed.reject("Snapshot unavailable");
+  await settle();
+  assert(!find(".loupe") && !alerts().length, "Sampling failure kept stale pixels or reported a selection error");
+  assert(find("#region-hint").textContent.includes("Magnifier unavailable"), "The sampling failure did not update the hint");
+  mock.handlers.set("region_loupe", () => loupeFrame(8));
+  await press("ArrowRight");
+  assert(same(loupeCenterPixel(), [8, 40, 60, 255]), "Editing after a failure did not recover magnification");
+  assert(find("#region-hint").textContent.includes("Hold Z"), "Successful sampling did not restore the shortcut hint");
+  await release("z");
+  assert(same(await confirmed(), { x: 102, y: 121, width: 240, height: 200 }), "Sampling failure prevented confirmation");
+}, 1, () => "x=100&y=120&w=240&h=200");
+
+for (const [reason, end] of [
+  ["key release", () => release("z")],
+  ["window blur", () => window.dispatchEvent(new Event("blur"))],
+  ["cancellation", () => press("Escape")],
+]) {
+  await overlayTest(`a magnifier reply cannot restore the loupe after ${reason}`, async () => {
+    const pending = deferred();
+    mock.handlers.set("region_loupe", () => pending.promise);
+    await hold("z");
+    assert(argsOf("region_loupe").length === 1, "The magnifier request was not sent");
+    await end();
+    pending.resolve(loupeFrame(6));
+    await settle();
+    assert(!find(".loupe"), "A late response restored the magnifier");
+    if (reason === "cancellation") {
+      assert(same(finishes(), [null]), "The restored region could not be cancelled");
+    }
+  }, 1, () => "x=100&y=120&w=240&h=200");
+}
+
+await overlayTest("snapshot invalidation removes the magnifier before acknowledging the recorder", async () => {
+  mock.handlers.set("region_loupe", () => loupeFrame(7));
+  await hold("z");
+  const pending = deferred();
+  mock.handlers.set("region_loupe", () => pending.promise);
+  await press("ArrowRight");
+  assert(argsOf("region_loupe").length === 2 && same(loupeCenterPixel(), [7, 40, 60, 255]),
+    "No magnifier was visible with a sample pending");
+
+  const visibleAtAck = [];
+  mock.handlers.set("region_loupe_hidden", () => {
+    visibleAtAck.push(find(".loupe") !== null);
+    return Promise.reject("Acknowledgment failed");
+  });
+  window.dispatchEvent(new Event("region-snapshot-ended"));
+  await tick();
+  assert(!find(".loupe") && find("#region-hint").textContent.includes("Magnifier unavailable. Reopen the picker to refresh."),
+    "Snapshot invalidation kept the magnifier or omitted the recovery hint");
+  await new Promise((resolve) => requestAnimationFrame(resolve));
+  assert(!visibleAtAck.length, "The picker acknowledged before a frame could paint");
+  await frame();
+  assert(same(visibleAtAck, [false]), "The recorder did not receive one acknowledgment with the magnifier hidden");
+
+  pending.resolve(loupeFrame(6));
+  await hold("z");
+  assert(!find(".loupe") && argsOf("region_loupe").length === 2, "An invalidated snapshot was displayed or sampled again");
+  await press("Escape");
+  assert(same(finishes(), [null]) && !alerts().length, "Acknowledgment failure prevented cancellation");
+}, 1, () => "x=100&y=120&w=240&h=200");
 
 await overlayTest("region drag selects even physical pixels at 150% scale", async () => {
   const maxX = Math.round(innerWidth * 1.5);
