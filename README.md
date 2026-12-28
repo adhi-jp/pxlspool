@@ -25,11 +25,13 @@ Check the [Windows recording requirements](#windows-recording-requirements),
 then run the setup EXE or the MSI. Only an installation by the setup EXE
 [updates itself](#automatic-updates). The Windows programs are not code-signed.
 
-To update an existing setup EXE installation by hand, quit pxlspool and wait
-for all `pxlspool-cli.exe` commands to finish before running Setup over it.
-If Setup offers Retry, wait for any other update to finish and make sure
-the app and CLI have closed before choosing it. If you cancel, run Setup
-again before opening pxlspool.
+To update an existing setup EXE installation by hand, stop any recording, let
+it finish saving and wait for all `pxlspool-cli.exe` commands to finish before
+running Setup over it. Setup closes pxlspool for you, but not while it is
+recording or saving. The uninstaller of 0.4.1 and earlier closes it even then.
+If Setup offers Retry, stop the recording, wait for any other update to finish
+and make sure the app and CLI have closed before choosing it. If you cancel,
+run Setup again before opening pxlspool.
 
 Use the same installer type for updates. To switch types, quit pxlspool,
 wait for all CLI commands to finish and uninstall the current version before
@@ -282,8 +284,10 @@ can replace the installed files.
 
 The app keeps updates in `.update` inside the installation folder. After
 a successful automatic update and cleanup, only a lock file remains.
-On Windows, quit the app and let any CLI commands finish before uninstalling
-so that the uninstaller can remove this folder.
+On Windows, stop any recording, let it finish saving and let any CLI commands
+finish before uninstalling so that the uninstaller can remove this folder. The
+uninstaller of Setup closes the app for you, but not while it is recording or
+saving. Quit the app yourself before you remove an MSI installation.
 
 On Linux, a complete copy of the extracted archive can also update itself.
 Keep the installation folder and its `.update` contents under your account.

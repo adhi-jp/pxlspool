@@ -23,11 +23,33 @@ Var PxlRetries
   Abort "Run Setup again before starting pxlspool."
 !macroend
 
+; Closing is left to the CLI, because the template would kill the app and lose a recording.
+!macro PxlCloseApp
+pxl_close_try:
+  nsis_tauri_utils::FindProcessCurrentUser "${MAINBINARYNAME}.exe"
+  Pop $0
+  ${If} $0 = 0
+    ; The CLI can wait 10 seconds for the connection and 10 more for the exit. The result does not
+    ; matter, because an old or missing CLI cannot close the app either.
+    nsExec::Exec /TIMEOUT=30000 '"$INSTDIR\pxlspool-cli.exe" quit'
+    Pop $0
+    nsis_tauri_utils::FindProcessCurrentUser "${MAINBINARYNAME}.exe"
+    Pop $0
+    ${If} $0 = 0
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "pxlspool is still running and may be recording. Stop the recording and close pxlspool, then retry." /SD IDCANCEL IDRETRY pxl_close_try
+      SetErrorLevel 2
+      Abort "pxlspool is still running."
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
   StrCpy $PxlUpdateLock ""
 pxl_prepare_retry:
   StrCpy $PxlRetries 20
 pxl_prepare_try:
+  ; On every try, because a CLI command that is still running can start the app. No lock is held here.
+  !insertmacro PxlCloseApp
   ; Detect a running CLI before replacing the main program. Never stop the CLI.
   System::Call 'kernel32::CreateFileW(w "$INSTDIR\pxlspool-cli.exe", i 0x40000000, i 7, p 0, i 3, i 0, p 0) p.r0 ?e'
   Pop $1
@@ -93,6 +115,10 @@ pxl_publish_try:
 pxl_published:
   !insertmacro PxlUnlock
 pxl_done:
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro PxlCloseApp
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
