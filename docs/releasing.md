@@ -24,17 +24,26 @@ repository rulesets. Only the publish job requests `contents: write`.
    `src-tauri/Cargo.toml` and the pxlspool entry in `src-tauri/Cargo.lock`.
    Update the release link, archive name and directory name in the
    [Linux install instructions](../README.md#linux-x64) to match.
-2. Push to `main`.
-3. Draft English release notes from the changes since the previous release.
+2. Draft English release notes from the changes since the previous release.
    Summarize what users gain, explain changes that affect existing workflows,
    and use the README at the release commit to check the details.
-4. Find a successful run on `main` with the same commit SHA you plan to tag.
-   If the push skipped the workflow, run it manually while `main` points to
-   that commit. Download and extract its `release-prep` artifact (the five
-   downloads and `SHA256SUMS`). [Check those packages](#checking-the-packages).
-5. When ready to publish, tag that commit and push just the new tag.
+3. Push to `main` and confirm that the `validate` job of that run has passed.
+   It checks the versions and is the first job to finish. If the push skipped
+   the workflow, run it manually while `main` points to that commit.
+4. Tag that commit and push just the new tag right away.
    For example, use `git tag -a v0.5.0 <commit> -m "pxlspool 0.5.0"`
    followed by `git push origin refs/tags/v0.5.0`.
+
+The tag run builds, tests and publishes the packages. You do not have to wait
+for the rest of the run on `main`. A tag run that fails because of the code
+uses up that version number, because the tag cannot be moved.
+
+Optionally, try the packages before they are published. Before you tag the
+commit, wait until its run on `main` has passed. If the push skipped the
+workflow, this is the run you started manually. Download and extract its
+`release-prep` artifact (the five downloads and `SHA256SUMS`) and
+[check those packages](#checking-the-packages). The tag run builds the packages
+anew, so check the published files after publication in any case.
 
 A tag run needs the [signing key for updates](#signing-key-for-updates).
 Without its public half in `src-tauri/tauri.conf.json` or its secret half in the
@@ -69,8 +78,9 @@ Before calling the release complete, open it and check the title
 (`pxlspool <tag>`), the tag, the seven uploaded files listed above, and the
 published notes and links.
 
-Download the seven published files from that tag. The tag run rebuilds the
-packages, so [check them again](#checking-the-packages).
+Download the seven published files from that tag and
+[check these packages](#checking-the-packages), even if you tried the ones from
+`main` before.
 
 ### Checking the packages
 
