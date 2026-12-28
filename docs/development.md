@@ -50,7 +50,7 @@ pnpm build
   cargo test --locked &&
   xvfb-run -a cargo test --locked --lib x11_region_guide_pixels_input_and_removal -- --ignored &&
   xvfb-run -a cargo test --locked --lib a_reused_xid_cannot_revive_a_closed_window_handle -- --ignored &&
-  xvfb-run -a cargo test --locked --lib input_log::linux -- --ignored --test-threads=1 &&
+  xvfb-run -a -s '-screen 0 1280x1024x24 -noreset' cargo test --locked --lib input_log::linux -- --ignored --test-threads=1 &&
   xvfb-run -a cargo test --locked --lib update::tests::http -- --ignored
 )
 pnpm tauri build --debug --no-bundle
