@@ -186,6 +186,7 @@ jobs:
             grep -Eq '^test result: ok[.] [1-9][0-9]* passed' "$RUNNER_TEMP/xvfb.log"
           }
 
+          xvfb_test x11_region_guide_pixels_input_and_removal
           xvfb_test a_reused_xid_cannot_revive_a_closed_window_handle
           xvfb_test input_log::linux --test-threads=1
           xvfb_test update::tests::http
