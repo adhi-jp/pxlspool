@@ -513,8 +513,10 @@ pxlspool-cli --help
       `--output` resolves to `\\wsl.localhost\...`, so with H.264 / HEVC it is
       rejected.
     - On Linux, `start` waits for FFmpeg to report video frames and write a nonempty
-      file. This wait counts toward `--max-duration`. If the time limit expires
-      before video is ready, `start` fails and the reserved file may be incomplete.
+      file. The wait lasts up to 10 seconds, even with a longer `--max-duration`.
+      The time limit starts when FFmpeg starts, after preparation, and includes
+      the wait. If either limit expires before video is ready, `start` fails and
+      the reserved file may be incomplete.
       On Windows, `start` waits up to 2 seconds for the encoder to take the first
       image. H.264 and HEVC encoder setup can extend the wait to 10 seconds in
       total. During the wait, `start` fails if capture ends without an image or
