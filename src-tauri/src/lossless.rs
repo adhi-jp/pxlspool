@@ -371,6 +371,11 @@ impl TempFile {
                 let detail = stderr_message(&report.stderr);
                 return Err(format!("The audio FLAC mux failed: {detail}"));
             }
+            // The live encode can emit other diagnostics on success. A write
+            // failure means the video and recovery WAV must stay available.
+            if let Some(error) = crate::recording::ffmpeg_output_error(&report.stderr) {
+                return Err(format!("The lossless video encode failed: {}", stderr_message(error)));
+            }
             return self.check_output().map_err(|error| match operation {
                 Operation::Video => format!("The lossless video encode failed: {error}"),
                 Operation::Mux => format!("The audio FLAC mux failed: {error}"),
@@ -1796,6 +1801,8 @@ fn wait_for_child_blocking(
 
 fn read_ffmpeg_stderr(mut reader: impl Read, stderr: &Mutex<Vec<u8>>) -> io::Result<()> {
     let mut chunk = [0_u8; 4096];
+    let mut scan = Vec::new();
+    let mut output_failed = false;
     loop {
         let bytes = match reader.read(&mut chunk) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -1807,8 +1814,27 @@ fn read_ffmpeg_stderr(mut reader: impl Read, stderr: &Mutex<Vec<u8>>) -> io::Res
         // must not hide an error that would invalidate the mux.
         let mut buffer = stderr.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = if buffer.is_empty() { bytes.trim_ascii_start() } else { bytes };
-        let remaining = (4 * STDERR_LIMIT).saturating_sub(buffer.len());
+        const LIMIT: usize = 4 * STDERR_LIMIT;
+        let remaining = LIMIT.saturating_sub(buffer.len());
         buffer.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+        if !output_failed {
+            // An earlier diagnostic can fill the excerpt before the trailer
+            // is written. Keep enough overlap for a message split across reads.
+            scan.extend_from_slice(bytes);
+            let text = String::from_utf8_lossy(&scan);
+            if let Some(error) = crate::recording::ffmpeg_output_error(&text) {
+                output_failed = true;
+                if buffer.len() == LIMIT {
+                    // Preserve the delimiter too, or the next read can
+                    // become part of the same line.
+                    let start = text.find(error).expect("diagnostic is part of the excerpt");
+                    let tail = &text.as_bytes()[start..];
+                    buffer.clear();
+                    buffer.extend_from_slice(&tail[..tail.len().min(LIMIT)]);
+                }
+            }
+            scan.drain(..scan.len().saturating_sub(32));
+        }
     }
 }
 
@@ -2316,18 +2342,42 @@ pub(crate) mod tests {
         assert_eq!(stderr_or_reader_error(String::new(), Ok(Ok(()))), "");
     }
 
+    #[test]
+    fn a_split_output_error_survives_a_full_stderr_excerpt() {
+        let mut input = vec![b'x'; 4096 - b"\nError clos".len()];
+        input.extend_from_slice(b"\nError closing file: File too large\n");
+        input.extend_from_slice(&[b'y'; 4096]);
+        let output = Mutex::new(Vec::new());
+        read_ffmpeg_stderr(input.as_slice(), &output).unwrap();
+        let bytes = output.into_inner().unwrap();
+        assert!(bytes.len() <= 4 * STDERR_LIMIT);
+        let errors = String::from_utf8(bytes).unwrap();
+        assert_eq!(crate::recording::ffmpeg_output_error(&errors), Some("Error closing file: File too large"));
+    }
+
     fn successful_exit(stderr: &str) -> ChildReport {
         use std::os::windows::process::ExitStatusExt;
         ChildReport { status: ExitStatus::from_raw(0), stderr: stderr.to_string() }
     }
 
     #[test]
-    fn only_the_mux_rejects_a_nonempty_output_with_exit_zero_and_an_error() {
+    fn the_mux_rejects_any_error_but_the_initial_encode_requires_an_output_error() {
         let directory = TestDirectory::new();
         let mut output = TempFile::create(&directory.0.join("result.mkv")).unwrap();
         output.file.write_all(b"nonempty").unwrap();
         let error = "Input/output error\r\n";
         assert_eq!(output.check_result(successful_exit(error), Operation::Video), Ok(()));
+        for diagnostic in [
+            "Error writing trailer: No space left on device",
+            "Error closing file: File too large",
+            "Error muxing a packet",
+        ] {
+            let stderr = format!("[out#0/matroska @ 0x123] {diagnostic}\r\n");
+            assert_eq!(
+                output.check_result(successful_exit(&stderr), Operation::Video),
+                Err(format!("The lossless video encode failed: {diagnostic}"))
+            );
+        }
         assert_eq!(output.check_result(successful_exit("\r\n"), Operation::Mux), Ok(()));
         assert_eq!(
             output.check_result(successful_exit(error), Operation::Mux),

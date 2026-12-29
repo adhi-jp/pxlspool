@@ -64,6 +64,15 @@ pub(crate) use linux::kill_with_this_thread;
 #[cfg(target_os = "linux")]
 use linux::{stop_session, ActiveCapture};
 
+// An output can be nonempty and playable even after FFmpeg failed to finish it.
+pub(crate) fn ffmpeg_output_error(stderr: &str) -> Option<&str> {
+    stderr.lines().find_map(|line| {
+        ["Error writing trailer", "Error closing file", "Error muxing a packet"]
+            .iter()
+            .find_map(|error| line.find(error).map(|start| line[start..].trim()))
+    })
+}
+
 // Keep FFmpeg's automatic choice on smaller machines.
 pub(crate) fn ffmpeg_threads(codec: Codec, width: u32, height: u32) -> &'static [&'static str] {
     let cpus = std::thread::available_parallelism().map_or(0, usize::from);

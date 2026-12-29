@@ -976,11 +976,7 @@ impl Progress {
     }
 
     fn output_error(&self) -> Option<String> {
-        String::from_utf8_lossy(&self.errors).lines().find_map(|line| {
-            ["Error writing trailer", "Error closing file", "Error muxing a packet"]
-                .iter()
-                .find_map(|error| line.find(error).map(|start| line[start..].trim().to_string()))
-        })
+        super::ffmpeg_output_error(&String::from_utf8_lossy(&self.errors)).map(str::to_owned)
     }
 
     fn finish_line(&mut self) {
