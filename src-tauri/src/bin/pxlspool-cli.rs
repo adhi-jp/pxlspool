@@ -960,24 +960,82 @@ fn wide_nul(value: &OsStr) -> Vec<u16> {
 
 #[cfg(target_os = "linux")]
 fn launch_app() -> Result<LaunchedApp, String> {
-    use std::process::{Command, Stdio};
-
     let executable = env::current_exe()
         .map_err(|error| format!("Could not determine the location of pxlspool: {error}"))?;
     let Some(directory) = executable.parent() else {
         return Err("Could not determine the location of pxlspool".to_string());
     };
     let app = directory.join("pxlspool");
+    let mut command = process::Command::new(&app);
+    command.arg("--background").current_dir(directory);
+    spawn_background(&mut command)
+        .map_err(|error| format!("Could not launch {}: {error}", app.display()))
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_background(command: &mut process::Command) -> io::Result<LaunchedApp> {
+    use std::process::Stdio;
+
     // The GUI must not hold the caller's standard streams open or share the CLI's process group.
-    Command::new(&app)
-        .arg("--background")
-        .current_dir(directory)
+    command
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("Could not launch {}: {error}", app.display()))
+        .stderr(Stdio::null());
+    // SAFETY: The hook uses only Linux syscalls and allocation-free parsing and errors.
+    unsafe { command.pre_exec(cloexec_inherited_fds) };
+    command.spawn()
+}
+
+#[cfg(target_os = "linux")]
+fn cloexec_inherited_fds() -> io::Result<()> {
+    // Mark the descriptors so Rust can still report an exec error through its own pipe.
+    if unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, libc::CLOSE_RANGE_CLOEXEC) } == 0 {
+        return Ok(());
+    }
+    cloexec_proc_fds()
+}
+
+#[cfg(target_os = "linux")]
+fn cloexec_proc_fds() -> io::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    // Older kernels still expose open descriptors here, even above a lowered descriptor limit.
+    let directory = unsafe {
+        libc::open(c"/proc/self/fd".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+    };
+    if directory == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: The successful open gave this process sole ownership of the descriptor.
+    let directory = unsafe { OwnedFd::from_raw_fd(directory) };
+    let mut buffer = [0u8; 4096];
+    loop {
+        let count = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64, directory.as_raw_fd(), buffer.as_mut_ptr(), buffer.len(),
+            )
+        };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let mut entries = &buffer[..count as usize];
+        while !entries.is_empty() {
+            // The kernel's linux_dirent64 has d_reclen at offset 16 and d_name at offset 19.
+            let length = u16::from_ne_bytes([entries[16], entries[17]]) as usize;
+            let name = entries[19..length].split(|&byte| byte == 0).next().unwrap_or_default();
+            let name = std::str::from_utf8(name).unwrap_or_default();
+            if let Ok(fd) = name.parse::<libc::c_int>() {
+                if fd >= 3 && unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            entries = &entries[length..];
+        }
+    }
 }
 
 // So that a shell with any code page gets back the same string, non-ASCII characters become \uXXXX
@@ -1143,6 +1201,54 @@ mod tests {
         ] {
             assert_eq!(may_launch(&request), expected, "{request:?}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_background_app_does_not_inherit_the_callers_pipe() {
+        use std::fs;
+        use std::os::fd::AsRawFd;
+
+        let (_reader, writer) = io::pipe().unwrap();
+        let fd = writer.as_raw_fd();
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+        let pipe = fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
+
+        let spawn_with_fallback: fn(&mut process::Command) -> io::Result<LaunchedApp> = |command| {
+            // SAFETY: This is the same allocation-free hook used on older kernels.
+            unsafe { command.pre_exec(cloexec_proc_fds) };
+            command.spawn()
+        };
+        for (spawn, inherit) in [
+            (spawn_with_fallback, false),
+            (process::Command::spawn, true),
+            (spawn_background, false),
+        ] {
+            let mut command = process::Command::new("sleep");
+            command.arg("60");
+            let mut child = spawn(&mut command).unwrap();
+            let child_fd = fs::read_link(format!("/proc/{}/fd/{fd}", child.id()));
+            let running = child.try_wait().unwrap().is_none();
+            child.kill().unwrap();
+            child.wait().unwrap();
+
+            assert!(running);
+            match child_fd {
+                Ok(target) => assert_eq!(target == pipe, inherit),
+                Err(error) => {
+                    assert_eq!(error.kind(), ErrorKind::NotFound);
+                    assert!(!inherit);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_background_app_reports_an_exec_error() {
+        let mut command = process::Command::new("/dev/null/pxlspool");
+        let error = spawn_background(&mut command).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTDIR));
     }
 
     fn exiting_app(code: i32) -> LaunchedApp {
