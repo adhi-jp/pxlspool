@@ -322,12 +322,18 @@ fn ffmpeg_command(source: &Source, settings: &AppSettings, recoverable: bool) ->
             } else {
                 "libx265"
             };
-            // Pad odd client extents inside the encoder. Never enlarge the X11 capture.
+            // Skip the pad filter for even frames. Round odd dimensions up
+            // inside the encoder without enlarging the X11 capture.
+            let pad = if source.width.is_multiple_of(2) && source.height.is_multiple_of(2) {
+                ""
+            } else {
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2,"
+            };
             // Request yuv420p directly from scale so it applies the BT.709 conversion.
             command
+                .arg("-vf")
+                .arg(format!("{pad}scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"))
                 .args([
-                    "-vf",
-                    "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
                     "-pix_fmt",
                     "yuv420p",
                     "-colorspace",
@@ -1038,6 +1044,27 @@ mod tests {
     }
 
     #[test]
+    fn mp4_pads_only_odd_capture_sizes_before_color_conversion() {
+        for codec in [Codec::H264, Codec::Hevc] {
+            let settings = AppSettings { codec, ..AppSettings::default() };
+            for (width, height, padded) in [
+                (320, 240, false), (321, 240, true), (320, 241, true), (321, 241, true),
+            ] {
+                let source = Source {
+                    display: ":17".into(), window_id: Some(42), x: 0, y: 0, width, height, watch: None,
+                };
+                let command = ffmpeg_command(&source, &settings, false);
+                let args: Vec<_> = command.get_args().map(|arg| arg.to_str().unwrap()).collect();
+                let filter = args.windows(2).find(|pair| pair[0] == "-vf").unwrap()[1];
+                let pad = "pad=ceil(iw/2)*2:ceil(ih/2)*2,";
+                assert_eq!(filter.starts_with(pad), padded, "{width}x{height}");
+                assert_eq!(filter.strip_prefix(pad).unwrap_or(filter),
+                    "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p");
+            }
+        }
+    }
+
+    #[test]
     fn command_uses_the_selected_input_and_encoder_with_seekable_output() {
         let mut source = Source {
             display: ":17".into(),
@@ -1112,10 +1139,6 @@ mod tests {
                 }
             } else {
                 for pair in [
-                    [
-                        "-vf",
-                        "pad=ceil(iw/2)*2:ceil(ih/2)*2,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
-                    ],
                     ["-pix_fmt", "yuv420p"],
                     ["-colorspace", "bt709"],
                     ["-color_primaries", "bt709"],
