@@ -3253,6 +3253,7 @@ pub(crate) mod tests {
 
     #[test]
     fn images_far_ahead_of_their_frames_are_reported_after_the_writer_catches_up() {
+        const FPS: u32 = 30;
         for (last_slot, expected) in [
             // A stall that kept only the images of slots 82 to 90 for frame 0.
             (90, Some("seconds behind at stop, screen changes up to 2.7 seconds early). Video")),
@@ -3267,15 +3268,34 @@ pub(crate) mod tests {
                 shared.mailbox().publish(slot, (16, 16), &mut vec![slot as u8; 16 * 16 * 4]);
             }
             let mut tail = LosslessTail::start(
-                shared, Arc::new(AtomicBool::new(false)), directory.output(), false, 30,
+                shared.clone(), Arc::new(AtomicBool::new(false)), directory.output(), false, FPS,
             ).unwrap();
-            thread::sleep(Duration::from_millis(1_500));
+            // Keep the clock active while the writer catches up to the current slot.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let last_read = shared.mailbox().last_read;
+                let now = Instant::now();
+                shared.end.observe(now);
+                if last_read.is_some_and(|slot| {
+                    now.saturating_duration_since(frame_deadline(started_at, slot as u64, FPS))
+                        < Duration::from_millis(250)
+                }) {
+                    shared.end.end(now, None);
+                    break;
+                }
+                assert!(now < deadline, "expected the writer to catch up within 250 ms, last read slot: {last_read:?}");
+                thread::sleep(Duration::from_millis(5));
+            }
             tail.stop_writer();
-            assert_eq!(tail.take_error(), None);
+            assert_eq!(tail.take_error(), None, "expected the writer to finish without an error");
             let note = tail.take_writer_note();
-            assert_eq!(note.is_some(), expected.is_some(), "{note:?}");
-            if let (Some(note), Some(expected)) = (note, expected) {
-                assert!(note.contains(expected), "{note}");
+            if let Some(expected) = expected {
+                assert!(
+                    note.as_deref().is_some_and(|note| note.contains(expected)),
+                    "expected a writer note containing {expected:?}, got {note:?}"
+                );
+            } else {
+                assert_eq!(note, None, "expected no writer note for a still screen");
             }
         }
 
@@ -3286,23 +3306,46 @@ pub(crate) mod tests {
             publish_test_frame(&shared, Instant::now());
             let still = shared.mailbox().frames[0].pixels.clone();
             let mut tail = LosslessTail::start(
-                shared.clone(), Arc::new(AtomicBool::new(false)), directory.output(), false, 30,
+                shared.clone(), Arc::new(AtomicBool::new(false)), directory.output(), false, FPS,
             ).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while shared.mailbox().last_read.is_none() {
-                assert!(Instant::now() < deadline, "the first image was never written");
-                thread::sleep(Duration::from_millis(10));
-            }
-            // Leave time to write each image long before its slot.
+            let mut mailbox = loop {
+                let mailbox = shared.mailbox();
+                if mailbox.last_read.is_some() {
+                    break mailbox;
+                }
+                drop(mailbox);
+                let now = Instant::now();
+                shared.end.observe(now);
+                assert!(now < deadline, "expected the writer to read the first image, got no slot");
+                thread::sleep(Duration::from_millis(5));
+            };
+            let last_read = mailbox.last_read;
+            // Evict the first image so the next read uses slot 204 long before its time.
             for slot in 200..=212 {
                 let mut pixels = if changed_slot == Some(slot) { vec![255; still.len()] } else { still.clone() };
-                shared.mailbox().publish(slot, (16, 16), &mut pixels);
-                thread::sleep(Duration::from_millis(100));
+                mailbox.publish(slot, (16, 16), &mut pixels);
+            }
+            drop(mailbox);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let current = shared.mailbox().last_read;
+                let now = Instant::now();
+                shared.end.observe(now);
+                if current != last_read {
+                    shared.end.end(now, None);
+                    break;
+                }
+                assert!(now < deadline, "expected a read after slot {last_read:?}, last read slot: {current:?}");
+                thread::sleep(Duration::from_millis(5));
             }
             tail.stop_writer();
-            assert_eq!(tail.take_error(), None);
+            assert_eq!(tail.take_error(), None, "expected the writer to finish without an error");
             let note = tail.take_writer_note();
-            assert_eq!(note.is_some(), changed_slot.is_some(), "{changed_slot:?}: {note:?}");
+            assert_eq!(
+                note.is_some(), changed_slot.is_some(),
+                "expected a writer note only for changed pixels, changed slot: {changed_slot:?}, note: {note:?}"
+            );
         }
     }
 
