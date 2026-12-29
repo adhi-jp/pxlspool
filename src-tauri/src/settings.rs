@@ -1,7 +1,10 @@
 use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -207,14 +210,21 @@ impl Codec {
 pub struct SettingsState {
     path: PathBuf,
     settings: Mutex<Settings>,
+    keep_original: Mutex<bool>,
 }
 
 impl SettingsState {
     pub fn new(path: PathBuf) -> Self {
-        let settings = load(&path);
+        Self::with_reader(path, |path| fs::read(path))
+    }
+
+    fn with_reader(path: PathBuf, mut read: impl FnMut(&Path) -> io::Result<Vec<u8>>) -> Self {
+        let loaded = load_from(|| read(&path));
+        let keep_original = matches!(loaded, Err(LoadError::Unreadable));
         Self {
             path,
-            settings: Mutex::new(settings),
+            settings: Mutex::new(loaded.unwrap_or_default()),
+            keep_original: Mutex::new(keep_original),
         }
     }
 
@@ -223,7 +233,11 @@ impl SettingsState {
     }
 
     pub(crate) fn persist(&self, settings: &Settings) -> Result<(), String> {
-        save(&self.path, settings)
+        let mut keep_original = self.keep_original.lock()
+            .unwrap_or_else(|error| error.into_inner());
+        save_settings(&self.path, settings, *keep_original)?;
+        *keep_original = false;
+        Ok(())
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Settings> {
@@ -234,32 +248,48 @@ impl SettingsState {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LoadError {
+    Missing,
+    Unreadable,
+}
+
 pub fn load(path: &Path) -> Settings {
-    read_object(path)
-        .map(|fields| {
-            let mut settings = settings_from(fields);
-            if !matches!(settings.fps, 30 | 60) {
-                settings.fps = default_fps();
+    load_from(|| fs::read(path)).unwrap_or_default()
+}
+
+fn load_from(mut read: impl FnMut() -> io::Result<Vec<u8>>) -> Result<Settings, LoadError> {
+    let mut retries = 4;
+    let contents = loop {
+        match read() {
+            Ok(contents) => break contents,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(LoadError::Missing),
+            Err(_) if retries == 0 => return Err(LoadError::Unreadable),
+            // An editor or another process may only be holding the file briefly.
+            Err(_) => {
+                retries -= 1;
+                thread::sleep(Duration::from_millis(100));
             }
-            settings.video_bitrate_kbps = settings
-                .video_bitrate_kbps
-                .filter(|kbps| VIDEO_BITRATE_KBPS.contains(kbps));
-            if hotkey::parse(&settings.hotkey).is_err() {
-                settings.hotkey = default_hotkey();
-            }
-            settings
-        })
-        .unwrap_or_default()
+        }
+    };
+    let fields = serde_json::from_slice(&contents).map_err(|_| LoadError::Unreadable)?;
+    let mut settings = settings_from(fields);
+    if !matches!(settings.fps, 30 | 60) {
+        settings.fps = default_fps();
+    }
+    settings.video_bitrate_kbps = settings
+        .video_bitrate_kbps
+        .filter(|kbps| VIDEO_BITRATE_KBPS.contains(kbps));
+    if hotkey::parse(&settings.hotkey).is_err() {
+        settings.hotkey = default_hotkey();
+    }
+    Ok(settings)
 }
 
 // Before setup has installed SettingsState.
 pub(crate) fn auto_update_at_launch(identifier: &str) -> bool {
     dirs::config_dir()
         .is_none_or(|dir| load(&dir.join(identifier).join(SETTINGS_FILE_NAME)).auto_update)
-}
-
-fn read_object(path: &Path) -> Option<Map<String, Value>> {
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
 // A value of a wrong type loses only its own field.
@@ -278,14 +308,23 @@ fn settings_from(fields: Map<String, Value>) -> Settings {
     settings
 }
 
-pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
+fn save_settings(path: &Path, settings: &Settings, keep_original: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("Could not create the settings folder: {error}"))?;
     }
     let convert_error = |error| format!("Could not convert the settings to JSON: {error}");
-    let old = read_object(path);
-    let unreadable = old.is_none() && path.exists();
+    let save_error = |error| format!("Could not save the settings: {error}");
+    let original = match fs::read(path) {
+        Ok(contents) => Some(Ok(contents)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => Some(Err(())),
+    };
+    let old: Option<Map<String, Value>> = match &original {
+        Some(Ok(contents)) => serde_json::from_slice(contents).ok(),
+        _ => None,
+    };
+    let backup = original.filter(|_| keep_original || old.is_none());
     // A newer version may have written fields that this one does not know. Keep them for it.
     let mut fields = old.unwrap_or_default();
     // This field is left out when it is unset.
@@ -298,15 +337,30 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
     let mut temporary_path = path.as_os_str().to_os_string();
     temporary_path.push(".tmp");
     let temporary_path = PathBuf::from(temporary_path);
-    fs::write(&temporary_path, contents)
-        .map_err(|error| format!("Could not save the settings: {error}"))?;
-    // The unreadable settings may have been written by hand, so do not overwrite them.
-    if unreadable {
-        fs::rename(path, broken_path(path))
-            .map_err(|error| format!("Could not save the settings: {error}"))?;
+    let replace = |destination: &Path, contents: &[u8]| {
+        fs::write(&temporary_path, contents)
+            .and_then(|()| fs::rename(&temporary_path, destination))
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&temporary_path);
+            })
+            .map_err(save_error)
+    };
+    match backup {
+        // Put the backup in place before replacing the settings file.
+        Some(Ok(backup)) => replace(&broken_path(path), &backup)?,
+        // Its bytes cannot be copied, so move the file itself once the new one is written.
+        Some(Err(())) => {
+            return fs::write(&temporary_path, &contents)
+                .and_then(|()| fs::rename(path, broken_path(path)))
+                .and_then(|()| fs::rename(&temporary_path, path))
+                .inspect_err(|_| {
+                    let _ = fs::remove_file(&temporary_path);
+                })
+                .map_err(save_error);
+        }
+        None => {}
     }
-    fs::rename(&temporary_path, path)
-        .map_err(|error| format!("Could not save the settings: {error}"))
+    replace(path, &contents)
 }
 
 fn broken_path(path: &Path) -> PathBuf {
@@ -414,6 +468,10 @@ fn default_true() -> bool {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn save(path: &Path, settings: &Settings) -> Result<(), String> {
+        save_settings(path, settings, false)
+    }
 
     fn temporary_settings_path(label: &str) -> PathBuf {
         let unique = SystemTime::now()
@@ -626,6 +684,107 @@ mod tests {
             }
         }
         fs::remove_file(broken_path(&path)).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn load_retries_a_read_error_but_not_missing_or_malformed_settings() {
+        let mut reads = 0;
+        let loaded = load_from(|| {
+            reads += 1;
+            if reads < 3 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(br#"{"with_audio":false}"#.to_vec())
+        });
+        assert!(!loaded.unwrap().with_audio);
+        assert_eq!(reads, 3);
+
+        for (read, expected) in [
+            (Err(io::ErrorKind::NotFound), LoadError::Missing),
+            (Ok(b"{".as_slice()), LoadError::Unreadable),
+        ] {
+            let mut reads = 0;
+            let loaded = load_from(|| {
+                reads += 1;
+                read.map(|bytes| bytes.to_vec()).map_err(io::Error::from)
+            });
+            assert_eq!(loaded, Err(expected));
+            assert_eq!(reads, 1);
+        }
+    }
+
+    #[test]
+    fn the_first_save_backs_up_settings_that_could_not_be_read_at_launch() {
+        let path = temporary_settings_path("failed-read-at-launch");
+        let original = b"{ \"fps\": 30, \"with_audio\": false }\n";
+        fs::write(&path, original).unwrap();
+        let state = SettingsState::with_reader(path.clone(), |_| {
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(state.get(), Settings::default());
+
+        let backup = broken_path(&path);
+        let mut settings = Settings { with_cursor: false, ..state.get() };
+        state.persist(&settings).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert_eq!(load(&path), settings);
+
+        settings.fps = 30;
+        state.persist(&settings).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert_eq!(load(&path), settings);
+        fs::remove_file(backup).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_first_save_does_not_back_up_missing_settings() {
+        let path = temporary_settings_path("missing-at-launch");
+        let state = SettingsState::new(path.clone());
+        assert_eq!(state.get(), Settings::default());
+
+        // A valid file created after launch does not need a backup either.
+        fs::write(&path, br#"{"with_audio":false}"#).unwrap();
+        let settings = Settings { fps: 30, ..state.get() };
+        state.persist(&settings).unwrap();
+        assert!(!broken_path(&path).exists());
+        assert_eq!(load(&path), settings);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_failed_backup_leaves_the_original_settings_in_place() {
+        let path = temporary_settings_path("failed-backup");
+        fs::write(&path, b"{").unwrap();
+        let state = SettingsState::new(path.clone());
+        let original = br#"{"with_audio":false}"#;
+        fs::write(&path, original).unwrap();
+        let backup = broken_path(&path);
+        fs::create_dir(&backup).unwrap();
+
+        let settings = Settings { fps: 30, ..state.get() };
+        assert!(state.persist(&settings).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        fs::remove_dir(&backup).unwrap();
+        state.persist(&settings).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert_eq!(load(&path), settings);
+        fs::remove_file(backup).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_at_the_save_are_moved_aside() {
+        let path = temporary_settings_path("unreadable-at-save");
+        // A directory stands in for a file that cannot be read.
+        fs::create_dir(&path).unwrap();
+        let settings = Settings { fps: 30, ..Settings::default() };
+        save(&path, &settings).unwrap();
+        assert!(broken_path(&path).is_dir());
+        assert_eq!(load(&path), settings);
+        fs::remove_dir(broken_path(&path)).unwrap();
         fs::remove_file(path).unwrap();
     }
 
