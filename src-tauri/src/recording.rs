@@ -233,7 +233,7 @@ pub(crate) fn pack_bgra_rows(
     bottom_up: bool,
     output: &mut Vec<u8>,
 ) -> Result<(), String> {
-    copy_bgra_rows(pixels, row_pitch, source_size, target_size, bottom_up, output, false)
+    copy_bgra_rows(pixels, row_pitch, source_size, target_size, bottom_up, output, None)
 }
 
 #[cfg(windows)]
@@ -244,7 +244,7 @@ fn copy_bgra_rows(
     target_size: (u32, u32),
     bottom_up: bool,
     output: &mut Vec<u8>,
-    margins_black: bool,
+    previous_size: Option<(u32, u32)>,
 ) -> Result<(), String> {
     let (width, height) = source_size;
     let (target_width, target_height) = target_size;
@@ -268,26 +268,38 @@ fn copy_bgra_rows(
         output.extend_from_slice(&pixels[..target_bytes]);
         return Ok(());
     }
-    let margins_black = margins_black && output.len() == target_bytes;
+    // Only the previous image can leave nonblack pixels in newly exposed margins.
+    // With no layout history, assume the whole destination needs overwriting.
+    let (old_width, old_height) = previous_size
+        .filter(|_| output.len() == target_bytes)
+        .unwrap_or(target_size);
+    let old_row_bytes = old_width.min(target_width) as usize * 4;
+    let old_rows = old_height.min(target_height) as usize;
     if output.len() != target_bytes {
         output.resize(target_bytes, 0);
     }
-    // Only clear exposed margins. The copied rectangle overwrites the rest.
-    if !margins_black && height < target_height {
-        let missing = (target_height - height) as usize * target_row_bytes;
-        let start = if bottom_up { 0 } else { target_bytes - missing };
-        output[start..start + missing].fill(0);
-    }
     let copy_rows = height.min(target_height) as usize;
     let copy_bytes = source_row_bytes.min(target_row_bytes);
+    if copy_rows < old_rows {
+        let first = if bottom_up { target_height as usize - old_rows } else { copy_rows };
+        let start = first * target_row_bytes;
+        let rows = &mut output[start..start + (old_rows - copy_rows) * target_row_bytes];
+        if old_row_bytes == target_row_bytes {
+            rows.fill(0);
+        } else {
+            for row in rows.chunks_exact_mut(target_row_bytes) {
+                row[..old_row_bytes].fill(0);
+            }
+        }
+    }
     for y in 0..copy_rows {
         let source_start = y * row_pitch;
         let target_y = if bottom_up { target_height as usize - 1 - y } else { y };
         let target_start = target_y * target_row_bytes;
         output[target_start..target_start + copy_bytes]
             .copy_from_slice(&pixels[source_start..source_start + copy_bytes]);
-        if !margins_black && copy_bytes < target_row_bytes {
-            output[target_start + copy_bytes..target_start + target_row_bytes].fill(0);
+        if copy_bytes < old_row_bytes && y < old_rows {
+            output[target_start + copy_bytes..target_start + old_row_bytes].fill(0);
         }
     }
     Ok(())
@@ -738,8 +750,8 @@ impl VideoBuffers {
     fn pack(&mut self, pixels: &[u8], pitch: usize, valid: (u32, u32), target: (u32, u32)) -> Result<(), String> {
         let buffer = self.writable_buffer();
         let output = Arc::get_mut(&mut buffer.pixels).expect("exclusive frame for packing");
-        let margins_black = buffer.layout == Some((valid, target));
-        copy_bgra_rows(pixels, pitch, valid, target, true, output, margins_black)?;
+        let previous = buffer.layout.filter(|&(_, size)| size == target).map(|(size, _)| size);
+        copy_bgra_rows(pixels, pitch, valid, target, true, output, previous)?;
         buffer.layout = Some((valid, target));
         Ok(())
     }
@@ -7182,6 +7194,30 @@ pub(crate) mod tests {
         let result = audio.join().expect("late audio callbacks should return without panicking");
         assert_eq!(remaining, 0, "the video buffer should be freed while audio still holds its callbacks");
         assert_eq!(result, AudioSinkResult::Done, "late audio should see a finished recording");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mp4_resize_clears_old_pixels_in_both_directions() {
+        let mut buffers = VideoBuffers::default();
+        // Start with unknown contents, then change both dimensions independently.
+        // The last two targets have the same byte length but different row strides.
+        buffers.writable().resize(8 * 6 * 4, 0xff);
+        for (i, (valid, target)) in [
+            ((5, 4), (8, 6)), ((3, 5), (8, 6)), ((6, 2), (8, 6)),
+            ((1, 1), (8, 6)), ((7, 5), (8, 6)), ((2, 3), (6, 8)),
+        ].into_iter().enumerate() {
+            let source: Vec<u8> = (0..8).flat_map(|y| [10 * i as u8 + y + 1; 36]).collect();
+            buffers.pack(&source, 36, valid, target).unwrap();
+            let mut expected = Vec::new();
+            for y in (0..target.1).rev() {
+                for x in 0..target.0 {
+                    let value = if x < valid.0 && y < valid.1 { 10 * i as u8 + y as u8 + 1 } else { 0 };
+                    expected.extend([value; 4]);
+                }
+            }
+            assert_eq!(*buffers.current.pixels, expected, "frame {i}");
+        }
     }
 
     #[cfg(windows)]
