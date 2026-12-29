@@ -272,14 +272,16 @@ fn stream_audio(
     let pipe = AudioPipe { sender: Arc::downgrade(&sender), writer };
     let sink = Arc::new(move |buffer: &[u8]| {
         let result = wav(buffer);
-        if result == AudioSinkResult::Sent {
+        // A WAV write error is reported separately. Keep feeding the live
+        // track as long as it can still accept every packet.
+        if matches!(result, AudioSinkResult::Sent | AudioSinkResult::Failed) {
             let mut sender = sender.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(tx) = sender.as_ref() {
-                if tx.try_send(buffer.to_vec()).is_err() {
-                    // Keep a contiguous prefix. The complete WAV replaces
-                    // this track at stop if FFmpeg falls behind.
-                    *sender = None;
+                if tx.try_send(buffer.to_vec()).is_ok() {
+                    return AudioSinkResult::Sent;
                 }
+                // Keep a contiguous prefix for recovery at stop.
+                *sender = None;
             }
         }
         result
@@ -2676,6 +2678,40 @@ pub(crate) mod tests {
         assert!(saved.unmuxed_audio.is_none());
         assert_eq!(fs::read(&tail.paths.final_path).unwrap(), original);
         assert_eq!(decode_pcm(&tail.paths.final_path), pcm);
+    }
+
+    #[test]
+    fn a_failed_recovery_wav_does_not_cut_off_live_flac() {
+        let directory = TestDirectory::new();
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let mut tail = LosslessTail::start(
+            shared.clone(), Arc::new(AtomicBool::new(false)), directory.output(), true, 60,
+        ).unwrap();
+        let report = shared.audio_error_sink();
+        let (wav, write) = tail.create_wav(report.clone()).unwrap();
+        // Only the first packet reaches the recovery file.
+        let sink = tail.audio_sink(Arc::new(move |packet| {
+            if packet[0] == 1 {
+                write(packet)
+            } else {
+                report("WAV write failed".into());
+                AudioSinkResult::Failed
+            }
+        }));
+        publish_test_frame(&shared, Instant::now());
+        let pcm = [[1; 1920], [2; 1920], [3; 1920]];
+        for packet in &pcm {
+            assert!(sink(packet) == AudioSinkResult::Sent);
+        }
+        drop(sink);
+        wav.finalize().unwrap();
+        tail.stop_writer();
+        assert_eq!(tail.take_error(), None);
+        assert_eq!(tail.take_audio_error().as_deref(), Some("WAV write failed"));
+        let Ok(saved) = tail.finalize_after_audio_error() else { panic!("failed to publish MKV") };
+        assert!(matches!(saved.unmuxed_audio, Some(UnmuxedAudio::Kept { .. })));
+        assert_eq!(decode_pcm(&tail.paths.audio_path), pcm[0]);
+        assert_eq!(decode_pcm(&tail.paths.final_path), pcm.concat());
     }
 
     #[test]
