@@ -553,14 +553,20 @@ impl LosslessShared {
         self.request_capture_stop();
     }
 
-    pub fn record_audio_error(&self, error: String) {
-        let mut audio_error = match self.inner.audio_error.lock() {
-            Ok(error) => error,
-            Err(poisoned) => poisoned.into_inner(),
+    pub(crate) fn audio_error_sink(&self) -> AudioErrorSink {
+        // The audio thread can outlive the recording and its image mailbox.
+        let inner = Arc::downgrade(&self.inner);
+        let record = move |error| {
+            let Some(inner) = inner.upgrade() else { return };
+            let mut audio_error = match inner.audio_error.lock() {
+                Ok(error) => error,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if audio_error.is_none() {
+                *audio_error = Some(error);
+            }
         };
-        if audio_error.is_none() {
-            *audio_error = Some(error);
-        }
+        Arc::new(record)
     }
 
     fn take_error(&self) -> Option<String> {
@@ -2310,6 +2316,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn retained_lossless_audio_callbacks_release_the_writer_state() {
+        let directory = TestDirectory::new();
+        let file = fs::File::create_new(directory.0.join("audio.wav")).expect("test WAV should be created");
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        shared.mailbox().publish(0, (1, 1), &mut vec![0; 4]);
+        let writer_state = Arc::downgrade(&shared.inner);
+        let error_sink = shared.audio_error_sink();
+        let (wav, sink) = PcmWavFile::create(&file, error_sink.clone()).expect("test WAV should open");
+        let (input, reader) = mpsc::sync_channel(1);
+        let (sink, pipe) = stream_audio(input, sink).expect("test audio pipe should open");
+        let mut reader = reader.recv().expect("the reader end of the audio pipe should be sent");
+        error_sink("device removed".to_string());
+        assert_eq!(shared.take_audio_error().as_deref(), Some("device removed"));
+
+        let (resume, paused) = mpsc::channel::<()>();
+        let audio = thread::spawn(move || {
+            paused.recv().expect("the test should release the audio thread after writer teardown");
+            error_sink("late device error".to_string());
+            sink(&[0; 4])
+        });
+        wav.finalize().expect("the test WAV should finalize before the writer is dropped");
+        drop(shared);
+        let remaining = writer_state.strong_count();
+        resume.send(()).expect("the audio thread should still hold the callbacks");
+        let result = audio.join().expect("late audio callbacks should return without panicking");
+        let mut streamed = Vec::new();
+        reader.read_to_end(&mut streamed).expect("the test audio pipe should close cleanly");
+        let bytes = pipe.writer.join().expect("the pipe writer should exit successfully");
+        assert_eq!(remaining, 0, "the writer state should be freed while audio still holds its callbacks");
+        assert_eq!(result, AudioSinkResult::Done, "late audio should see a finished WAV");
+        assert_eq!(bytes, StreamedBytes::Exact(0), "late audio should send no PCM to the pipe");
+    }
+
+    #[test]
     fn a_late_mux_collision_saves_the_video_and_preserves_the_wav_and_other_file() {
         let directory = TestDirectory::new();
         let shared = LosslessShared::new(Arc::new(OnceLock::new()));
@@ -2588,7 +2628,7 @@ pub(crate) mod tests {
         publish_test_frame(&shared, Instant::now());
         let pcm = [37; 1920];
         assert!(sink(&pcm) == AudioSinkResult::Sent);
-        shared.record_audio_error("device removed".to_string());
+        shared.audio_error_sink()("device removed".to_string());
         wav.finalize().unwrap();
         tail.stop_writer();
         assert_eq!(tail.take_error(), None);

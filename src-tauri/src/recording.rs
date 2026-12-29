@@ -2250,6 +2250,46 @@ where
 }
 
 #[cfg(windows)]
+fn mp4_audio_callbacks(control: &CaptureControl<RecordingHandler, String>) -> (AudioSink, AudioErrorSink) {
+    let callback = control.callback();
+    // A device call can outlive the recording and its video buffers.
+    let sink_callback = Arc::downgrade(&callback);
+    let error_callback = sink_callback.clone();
+    let sink: AudioSink = Arc::new(move |buffer| {
+        let Some(callback) = sink_callback.upgrade() else {
+            return AudioSinkResult::Done;
+        };
+        let mut handler = callback.lock();
+        if handler.encoder_failed {
+            return AudioSinkResult::Failed;
+        }
+        let send_result = match &mut handler.encoder {
+            EncoderSlot::Active(encoder) => {
+                crate::audio::send_mp4_audio(buffer, |chunk| encoder.send_audio_buffer(chunk, 0))
+            }
+            EncoderSlot::Pending => return AudioSinkResult::Pending,
+            EncoderSlot::Done => return AudioSinkResult::Done,
+        };
+        match send_result {
+            Ok(()) => AudioSinkResult::Sent,
+            Err(error) => {
+                handler.encoder_failed = true;
+                handler.record_pipeline_error(format!(
+                    "Failed to encode system audio: {error}"
+                ));
+                AudioSinkResult::Failed
+            }
+        }
+    });
+    let error_sink: AudioErrorSink = Arc::new(move |error| {
+        if let Some(callback) = error_callback.upgrade() {
+            callback.lock().record_audio_error(error);
+        }
+    });
+    (sink, error_sink)
+}
+
+#[cfg(windows)]
 fn launch_lossy_session<T>(
     settings: CaptureSettings<RecordingFlags, T>,
     output_path: PathBuf,
@@ -2303,7 +2343,7 @@ where
             mp4_closed,
         }
     });
-    let keep_alive_callback = callback.clone();
+    let keep_alive_callback = callback;
     let keep_alive = match KeepAlive::spawn(end_boundary.clone(), move || {
         let mut handler = keep_alive_callback.lock();
         handler.send_keep_alive();
@@ -2322,34 +2362,7 @@ where
     };
 
     let audio = if with_audio {
-        let sink_callback = callback.clone();
-        let sink: AudioSink = Arc::new(move |buffer| {
-            let mut handler = sink_callback.lock();
-            if handler.encoder_failed {
-                return AudioSinkResult::Failed;
-            }
-            let send_result = match &mut handler.encoder {
-                EncoderSlot::Active(encoder) => {
-                    crate::audio::send_mp4_audio(buffer, |chunk| encoder.send_audio_buffer(chunk, 0))
-                }
-                EncoderSlot::Pending => return AudioSinkResult::Pending,
-                EncoderSlot::Done => return AudioSinkResult::Done,
-            };
-            match send_result {
-                Ok(()) => AudioSinkResult::Sent,
-                Err(error) => {
-                    handler.encoder_failed = true;
-                    handler.record_pipeline_error(format!(
-                        "Failed to encode system audio: {error}"
-                    ));
-                    AudioSinkResult::Failed
-                }
-            }
-        });
-        let error_callback = callback;
-        let error_sink: AudioErrorSink = Arc::new(move |error| {
-            error_callback.lock().record_audio_error(error);
-        });
+        let (sink, error_sink) = mp4_audio_callbacks(&control);
         match AudioCapture::start(sink, error_sink, first_frame, end_boundary) {
             Ok(audio) => Some(audio),
             Err(audio_error) => return Err(failed_setup(
@@ -2417,10 +2430,7 @@ where
     };
 
     let (audio, wav) = if with_audio {
-        let error_shared = shared.clone();
-        let error_sink: AudioErrorSink = Arc::new(move |error| {
-            error_shared.record_audio_error(error);
-        });
+        let error_sink = shared.audio_error_sink();
         let (wav, sink) = match tail.create_wav(error_sink.clone()) {
             Ok(wav) => wav,
             Err(error) => return Err(failed_setup(
@@ -5455,7 +5465,7 @@ pub(crate) mod tests {
             if let Some(error) = encoder_error {
                 crate::lossless::tests::fail_writer(&shared, error);
             }
-            shared.record_audio_error("no sound".to_string());
+            shared.audio_error_sink()("no sound".to_string());
             let capture = std::thread::spawn(|| Ok(()));
             let handler = crate::lossless::tests::handler(shared);
             let control = CaptureControl::new(capture, halt, Arc::new(handler.into()));
@@ -6903,6 +6913,33 @@ pub(crate) mod tests {
             end_boundary,
             timeline: None,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retained_mp4_audio_callbacks_release_the_video_buffer() {
+        let mut handler = idle_handler(EndBoundary::default());
+        handler.send_buffer.writable().extend_from_slice(&[0; 4]);
+        let buffer = Arc::downgrade(&handler.send_buffer.current);
+        let capture = std::thread::spawn(|| Ok(()));
+        let control = CaptureControl::new(capture, Arc::default(), Arc::new(handler.into()));
+        let (sink, error_sink) = mp4_audio_callbacks(&control);
+        assert_eq!(sink(&[0; 4]), AudioSinkResult::Pending, "the live encoder slot is pending");
+        error_sink("device removed".to_string());
+        assert_eq!(control.callback().lock().audio_error.as_deref(), Some("device removed"));
+
+        let (resume, paused) = mpsc::channel::<()>();
+        let audio = std::thread::spawn(move || {
+            paused.recv().expect("the test should release the audio thread after capture ends");
+            error_sink("late device error".to_string());
+            sink(&[0; 4])
+        });
+        control.wait().expect("the stand-in capture thread should exit successfully");
+        let remaining = buffer.strong_count();
+        resume.send(()).expect("the audio thread should still hold the callbacks");
+        let result = audio.join().expect("late audio callbacks should return without panicking");
+        assert_eq!(remaining, 0, "the video buffer should be freed while audio still holds its callbacks");
+        assert_eq!(result, AudioSinkResult::Done, "late audio should see a finished recording");
     }
 
     #[cfg(windows)]

@@ -151,7 +151,7 @@ impl VideoEnd {
 pub type AudioSink = Arc<dyn Fn(&[u8]) -> AudioSinkResult + Send + Sync>;
 pub type AudioErrorSink = Arc<dyn Fn(String) + Send + Sync>;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AudioSinkResult {
     Sent,
     Pending,
@@ -409,8 +409,7 @@ impl AudioCapture {
         self.join(limit)
     }
 
-    // A thread that does not end is left alone. It only has the sink of its own recording, which
-    // takes nothing more once that is finished.
+    // A thread that does not end is left alone. Its sinks must let the recording free its video buffers.
     fn join(self, limit: Duration) -> Result<(), String> {
         if self.ready.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
             return Err(NO_RESPONSE.to_string());
