@@ -4,7 +4,7 @@ use std::io::{self, PipeReader, Read, Write};
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -223,7 +223,40 @@ pub struct LosslessTail {
     streamed_bytes: StreamedBytes,
 }
 
-type PcmSender = Mutex<Option<mpsc::SyncSender<Vec<u8>>>>;
+type PcmSender = Mutex<Option<LiveAudioQueue>>;
+
+struct LiveAudioQueue {
+    sender: mpsc::SyncSender<Vec<u8>>,
+    queued_bytes: Arc<AtomicUsize>,
+}
+
+impl LiveAudioQueue {
+    // Keep the budget of 1,280 full 100 ms packets. Smaller packets (normally
+    // 10 ms) can wait longer without forcing a second copy of the entire video.
+    // Limit the packet count separately to bound the number of writes at stop.
+    const MAX_BYTES: usize = 1_280 * 19_200;
+    const MAX_PACKETS: usize = 2_560;
+
+    fn new() -> (Self, impl Iterator<Item = Vec<u8>>) {
+        let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(Self::MAX_PACKETS);
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let draining = queued_bytes.clone();
+        let packets = receiver.into_iter().inspect(move |packet| {
+            draining.fetch_sub(packet.len(), Ordering::Relaxed);
+        });
+        (Self { sender, queued_bytes }, packets)
+    }
+
+    fn try_send(&self, buffer: &[u8]) -> bool {
+        // Reserve before publishing. The channel synchronizes the PCM itself.
+        let before = self.queued_bytes.fetch_add(buffer.len(), Ordering::Relaxed);
+        if before + buffer.len() <= Self::MAX_BYTES && self.sender.try_send(buffer.to_vec()).is_ok() {
+            return true;
+        }
+        self.queued_bytes.fetch_sub(buffer.len(), Ordering::Relaxed);
+        false
+    }
+}
 
 struct AudioPipe {
     sender: std::sync::Weak<PcmSender>,
@@ -258,9 +291,7 @@ fn stream_audio(
     wav: AudioSink,
 ) -> io::Result<(AudioSink, AudioPipe)> {
     let (reader, pipe) = io::pipe()?;
-    // While sound plays, packets hold 10 ms: 12.8 seconds in 2.4 MiB. Silence and
-    // backlogs can come in packets of up to 100 ms, for at most 24 MiB.
-    let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(1_280);
+    let (sender, receiver) = LiveAudioQueue::new();
     let writer = thread::Builder::new()
         .name("lossless-ffmpeg-audio".to_string())
         .spawn(move || write_live_audio(pipe, receiver))?;
@@ -277,7 +308,7 @@ fn stream_audio(
         if matches!(result, AudioSinkResult::Sent | AudioSinkResult::Failed) {
             let mut sender = sender.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(tx) = sender.as_ref() {
-                if tx.try_send(buffer.to_vec()).is_ok() {
+                if tx.try_send(buffer) {
                     return AudioSinkResult::Sent;
                 }
                 // Keep a contiguous prefix for recovery at stop.
@@ -2911,6 +2942,61 @@ pub(crate) mod tests {
         assert_eq!(tail.take_error(), None);
         assert_eq!(tail.streamed_bytes, StreamedBytes::Exact(pcm.len() as u64));
         assert_eq!(decode_pcm(&tail.paths.video_path), pcm);
+    }
+
+    #[test]
+    fn live_audio_queue_limits_bytes_and_packet_count_and_releases_both_on_read() {
+        let (queue, mut packets) = LiveAudioQueue::new();
+        for _ in 0..1_279 {
+            assert!(queue.try_send(&[1; 19_200]));
+        }
+        for _ in 0..10 {
+            assert!(queue.try_send(&[2; 1_920]));
+        }
+        assert!(!queue.try_send(&[3; 4]));
+        assert_eq!(packets.next().unwrap(), [1; 19_200]);
+        assert!(queue.try_send(&[4; 19_200]));
+
+        let (queue, mut packets) = LiveAudioQueue::new();
+        for _ in 0..2_560 {
+            assert!(queue.try_send(&[5; 4]));
+        }
+        assert!(!queue.try_send(&[6; 4]));
+        assert_eq!(packets.next().unwrap(), [5; 4]);
+        assert!(queue.try_send(&[7; 4]));
+        drop(packets);
+        assert!(!queue.try_send(&[8; 4]));
+    }
+
+    #[test]
+    fn small_packets_survive_a_backlog_without_remuxing_the_video() {
+        let directory = TestDirectory::new();
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let mut tail = LosslessTail::start(
+            shared.clone(), Arc::new(AtomicBool::new(false)), directory.output(), true, 30,
+        ).unwrap();
+        let (wav, sink) = tail.create_wav(Arc::new(|e| panic!("{e}"))).unwrap();
+        let sink = tail.audio_sink(sink);
+        // Delay the reader until all 1,500 ten-millisecond packets are waiting.
+        let pcm: Vec<_> = (0..1_500_u16).flat_map(|value| [value as u8; 1_920]).collect();
+        for packet in pcm.chunks(1_920) {
+            assert!(sink(packet) == AudioSinkResult::Sent);
+        }
+        drop(sink);
+        wav.finalize().unwrap();
+        let end = shared.end.end(Instant::now(), None);
+        let rgb = publish_test_frame(&shared, end - Duration::from_millis(100));
+        tail.stop_writer();
+        assert_eq!(tail.take_error(), None);
+        let original = fs::read(&tail.paths.video_path).unwrap();
+        let Ok(saved) = tail.finalize_output() else { panic!("could not publish the MKV") };
+        assert!(saved.unmuxed_audio.is_none());
+        assert_eq!(decode_pcm(&tail.paths.final_path), pcm);
+        let (pixels, timestamps) = decode_rgb_and_timestamps(&tail.paths.final_path);
+        assert_eq!(timestamps.len(), 4);
+        assert_eq!(pixels, rgb.repeat(4));
+        assert_eq!(tail.streamed_bytes, StreamedBytes::Exact(pcm.len() as u64));
+        assert!(fs::read(&tail.paths.final_path).unwrap() == original, "the MKV was rewritten");
     }
 
     #[test]
