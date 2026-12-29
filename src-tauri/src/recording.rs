@@ -1437,6 +1437,7 @@ struct Closing {
 
 pub struct RecordingState {
     lifecycle: Mutex<RecordingLifecycle>,
+    gui_status: Mutex<RecordingStatusReply>,
     hotkey_target: Mutex<Option<StartTarget>>,
     hotkey_busy: AtomicBool,
     // Number of times a recording result has been retained, shared with RecordingLifecycle.
@@ -1451,6 +1452,7 @@ impl Default for RecordingState {
         Self {
             completions: Arc::clone(&lifecycle.completions),
             lifecycle: Mutex::new(lifecycle),
+            gui_status: Mutex::default(),
             hotkey_target: Mutex::default(),
             hotkey_busy: AtomicBool::new(false),
             closing_since: OnceLock::new(),
@@ -1552,6 +1554,37 @@ impl RecordingState {
         }
     }
 
+    fn gui_status(&self) -> MutexGuard<'_, RecordingStatusReply> {
+        self.gui_status.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn poll_gui_status(&self, collect: impl FnOnce(&mut RecordingLifecycle)) -> RecordingStatusReply {
+        let status = self.gui_status();
+        if status.finalizing {
+            return status.clone();
+        }
+        drop(status);
+
+        let mut lifecycle = self.lifecycle();
+        collect(&mut lifecycle);
+        let reply = RecordingStatusReply { snapshot: lifecycle.snapshot(), finalizing: false };
+        *self.gui_status() = reply.clone();
+        reply
+    }
+
+    fn finalize_recording(
+        &self,
+        lifecycle: &mut RecordingLifecycle,
+        cause: StopCause,
+        stop: impl FnOnce() -> Result<String, String>,
+    ) -> Result<String, String> {
+        self.gui_status().finalizing = true;
+        let _finalizing = Finalizing(self);
+        let result = stop();
+        lifecycle.retain_completion(&result, cause);
+        result
+    }
+
     fn lifecycle_for_cli_start(
         &self,
         origin: StartOrigin<'_>,
@@ -1613,6 +1646,14 @@ impl RecordingState {
             Err(poisoned) => poisoned.into_inner(),
         };
         *stored = target.map(|target| StartTarget::Selected(target, expected_monitor));
+    }
+}
+
+struct Finalizing<'a>(&'a RecordingState);
+
+impl Drop for Finalizing<'_> {
+    fn drop(&mut self) {
+        self.0.gui_status().finalizing = false;
     }
 }
 
@@ -2500,12 +2541,12 @@ fn stop_recording_internal(
     let minimized_on_start = session.minimized_on_start.clone();
     // Only a recording started in the GUI or by the hotkey restores the window on an unexpected end.
     let ended_by_itself = !lifecycle.from_cli && (session.capture.is_finished() || session.capture.ended_early());
-    let result = stop_session(session);
-    lifecycle.retain_completion(&result, cause);
+    let state = app.state::<RecordingState>();
+    let result = state.finalize_recording(lifecycle, cause, || stop_session(session));
     // A recording guide may have retired after a display change. Always
     // recreate the idle guide, even when the target coordinates still match.
     lifecycle.guide = None;
-    app.state::<RecordingState>().restore_region_guide(lifecycle, &app.state::<RegionState>());
+    state.restore_region_guide(lifecycle, &app.state::<RegionState>());
     // Queue this inside the lock as well: behind the minimize of this recording, which decides
     // whether there is anything to restore, and before the minimize of the next one.
     let handle = app.clone();
@@ -2526,7 +2567,7 @@ fn stop_recording_internal(
     result
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RecordingRevision {
     session_serial: u64,
     failure_serial: u64,
@@ -2534,7 +2575,7 @@ pub struct RecordingRevision {
 
 // GUI commands exchange the status and its revision under the same lock.
 // The CLI continues to serialize only RecordingStatus.
-#[derive(Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct StatusSnapshot {
     #[serde(flatten)]
     pub(crate) status: RecordingStatus,
@@ -2545,9 +2586,18 @@ pub struct StatusSnapshot {
     from_cli: bool,
 }
 
+#[derive(Clone, Default, Serialize)]
+pub struct RecordingStatusReply {
+    #[serde(flatten)]
+    snapshot: StatusSnapshot,
+    finalizing: bool,
+}
+
 #[tauri::command(async)]
-pub fn recording_status(app: AppHandle, state: State<'_, RecordingState>) -> StatusSnapshot {
-    status_snapshot(&app, &state, WindowRestore::Allowed)
+pub fn recording_status(app: AppHandle, state: State<'_, RecordingState>) -> RecordingStatusReply {
+    state.poll_gui_status(|lifecycle| {
+        finalize_finished_recording(lifecycle, &app, WindowRestore::Allowed);
+    })
 }
 
 #[tauri::command(async)]
@@ -3004,8 +3054,7 @@ pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
     lifecycle.guide = None;
     if let Some(session) = lifecycle.session.take() {
         let (cause, _) = session.stop_options(StopCause::Manual, WindowRestore::Skipped);
-        let result = stop_session(session);
-        lifecycle.retain_completion(&result, cause);
+        let result = state.finalize_recording(&mut lifecycle, cause, || stop_session(session));
         return result.map(|_| ());
     }
     // The close button and tray Exit can hide the window before it shows a failure.
@@ -3757,6 +3806,94 @@ pub(crate) mod tests {
     pub(crate) fn with_lifecycle_locked(state: &RecordingState, run: impl FnOnce()) {
         let _lifecycle = state.lifecycle();
         run();
+    }
+
+    #[test]
+    fn gui_status_returns_the_previous_poll_while_finalizing_then_the_result() {
+        let state = Arc::new(RecordingState::default());
+        let wait = Duration::from_secs(2);
+        {
+            let mut lifecycle = state.lifecycle();
+            lifecycle.mark_started(&AppSettings::default());
+            lifecycle.session_serial = 7;
+            lifecycle.from_cli = true;
+        }
+        let mut previous = serde_json::to_value(state.poll_gui_status(|_| {})).unwrap();
+        assert_eq!(previous["finalizing"], false);
+
+        let mut lifecycle = state.lifecycle();
+        lifecycle.record_start_error("Could not resolve the target".into());
+        previous["finalizing"] = serde_json::json!(true);
+        let result = state.finalize_recording(&mut lifecycle, StopCause::Hotkey, || {
+            let (send, receive) = mpsc::channel();
+            let poll_state = Arc::clone(&state);
+            let poll = std::thread::spawn(move || {
+                let status = poll_state.poll_gui_status(|_| {});
+                let _ = send.send(serde_json::to_value(status).unwrap());
+            });
+            assert_eq!(receive.recv_timeout(wait).unwrap(), previous);
+            poll.join().unwrap();
+            Ok("saved.mp4".to_string())
+        });
+        assert_eq!(result.as_deref(), Ok("saved.mp4"));
+        drop(lifecycle);
+
+        let status = state.poll_gui_status(|_| {});
+        assert!(!status.finalizing);
+        assert!(!status.snapshot.status.recording);
+        assert!(status.snapshot.status.saved_by_hotkey);
+        assert_eq!(status.snapshot.status.saved_path.as_deref(), Some("saved.mp4"));
+    }
+
+    #[test]
+    fn gui_status_waits_for_the_lifecycle_lock_without_finalization() {
+        let state = Arc::new(RecordingState::default());
+        let wait = Duration::from_secs(2);
+        let mut lifecycle = state.lifecycle();
+        let (started, polling) = mpsc::channel();
+        let (send, receive) = mpsc::channel();
+        let poll_state = Arc::clone(&state);
+        let poll = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let status = poll_state.poll_gui_status(|_| {});
+            let _ = send.send(status);
+        });
+        polling.recv_timeout(wait).unwrap();
+        assert!(matches!(receive.recv_timeout(Duration::from_millis(100)), Err(RecvTimeoutError::Timeout)));
+
+        lifecycle.session_serial = 7;
+        drop(lifecycle);
+        let status = receive.recv_timeout(wait).unwrap();
+        poll.join().unwrap();
+        assert!(!status.finalizing);
+        assert_eq!(status.snapshot.revision.session_serial, 7);
+    }
+
+    #[test]
+    fn gui_status_clears_finalizing_after_an_error() {
+        let state = RecordingState::default();
+        let mut lifecycle = state.lifecycle();
+        let result = state.finalize_recording(&mut lifecycle, StopCause::Manual, || {
+            assert!(state.gui_status().finalizing);
+            Err("Could not save the recording".into())
+        });
+        assert_eq!(result, Err("Could not save the recording".into()));
+        drop(lifecycle);
+
+        let status = state.poll_gui_status(|_| {});
+        assert!(!status.finalizing);
+        assert_eq!(status.snapshot.status.error.as_deref(), Some("Could not save the recording"));
+    }
+
+    #[test]
+    fn gui_status_clears_finalizing_after_a_panic() {
+        let state = RecordingState::default();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut lifecycle = state.lifecycle();
+            state.finalize_recording(&mut lifecycle, StopCause::Manual, || panic!("Could not save the recording"))
+        }));
+        assert!(panic.is_err());
+        assert!(!state.poll_gui_status(|_| {}).finalizing);
     }
 
     #[cfg(windows)]

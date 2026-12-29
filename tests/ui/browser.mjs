@@ -146,6 +146,41 @@ await test("stopping a recording returns focus to the record button", async () =
   assert(document.activeElement === find(".record-button"), "Stop lost keyboard focus");
 });
 
+for (const lastPollRecording of [false, true]) {
+  await test(`an external stop shows processing with a ${lastPollRecording ? "recording" : "idle"} snapshot`, async () => {
+    const idleSnapshot = mock.status;
+    const button = find(".record-button");
+    await click(button);
+    if (lastPollRecording) await poll();
+    assert(find(".elapsed") && find(".hotkey-hint")?.textContent.includes("to stop"), "Recording controls missing");
+
+    const snapshot = lastPollRecording ? mock.status : idleSnapshot;
+    mock.handlers.set("recording_status", () => ({ ...snapshot, finalizing: true }));
+    await poll();
+    assert(button.disabled && button.textContent.trim() === "Processing…", "External stop did not show processing");
+    assert(!find(".elapsed") && ![...timers.values()].some((timer) => timer.delay === 250),
+      "Elapsed time kept advancing during processing");
+    assert(!find(".hotkey-hint") && !find(".saved"), "Processing showed a stop hint or a saved result");
+
+    mock.handlers.delete("recording_status");
+    completeMockRecording({ saved_path: savedFile, saved_by_hotkey: true });
+    await poll();
+    assert(!button.disabled && button.textContent.includes("Start recording") && find(".saved")?.textContent.includes(savedFile),
+      "The finalized recording did not show its result");
+  });
+}
+
+await test("a status reply without finalizing keeps the recording display active", async () => {
+  const button = find(".record-button");
+  await click(button);
+  mock.handlers.set("recording_status", () => ({ ...mock.status, elapsed_ms: 6100 }));
+  await poll();
+  assert(!button.disabled && button.textContent.includes("Stop recording"), "A reply without finalizing disabled Stop");
+  assert(find(".elapsed")?.textContent === "00:06" && [...timers.values()].some((timer) => timer.delay === 250),
+    "A reply without finalizing stopped the elapsed timer");
+  assert(find(".hotkey-hint")?.textContent.trim() === "Ctrl+Shift+F9 to stop", "The stop hint disappeared");
+});
+
 await test("a stale Stop shows the successor before the next poll and the next Stop saves it", async () => {
   const button = find(".record-button");
   await click(button);

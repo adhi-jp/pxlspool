@@ -86,6 +86,7 @@
     from_cli: boolean;
     settings: RecordingTargets | null;
     recording: boolean;
+    finalizing?: boolean;
     saved_path: string | null;
     error: string | null;
     saved_by_hotkey: boolean;
@@ -171,9 +172,10 @@
   // The CLI can record another target than the one shown.
   let fromCli = $state(false);
   let recordingBusy = $state(false);
+  let recordingFinalizing = $state(false);
   let otherBusy = $state(false);
   let busy = $derived(recordingBusy || otherBusy);
-  let recordingControlBusy = $derived(recordingBusy || (!recording && otherBusy));
+  let recordingControlBusy = $derived(recordingBusy || recordingFinalizing || (!recording && otherBusy));
   let settingsDisabled = $derived(busy || recording || !settingsLoaded);
   let countdown = $state(0);
   let targetsLocked = $derived(busy || recording || selectingRegion || countdown > 0);
@@ -1089,6 +1091,13 @@
   }
 
   function applyRecordingStatus(status: RecordingStatus) {
+    if (status.finalizing) {
+      // The snapshot is from the last poll and may predate the recording shown here.
+      recordingFinalizing = recording;
+      if (recordingFinalizing) stopElapsedTimer();
+      return false;
+    }
+    recordingFinalizing = false;
     recordingStatusError = "";
     const changedSession = status.session_serial !== sessionSerial;
     sessionSerial = status.session_serial;
@@ -1990,14 +1999,14 @@
         <div class="action-status">
           {#if countdown}
             <p class="recording">{messages.countingDown(countdown)}</p>
-          {:else if recording && !recordingBusy}
+          {:else if recording && !recordingControlBusy}
             <p class="recording">
               <span class="dot" aria-hidden="true"></span>
               {messages.recording}
               <span class="elapsed">{formatElapsed(elapsedSeconds)}</span>
             </p>
           {/if}
-          {#if hotkeyWorks && !countdown && (recording || hotkeyTargetError !== null || targetIsSelected())}
+          {#if hotkeyWorks && !countdown && !recordingFinalizing && (recording || hotkeyTargetError !== null || targetIsSelected())}
             <p class="hotkey-hint">
               {recording ? messages.hotkeyStops(hotkeyDisplay)
                 : hotkeyTargetError !== null ? messages.hotkeyTargetUpdateFailed

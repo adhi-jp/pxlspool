@@ -78,7 +78,7 @@ export async function invoke(command, args) {
       ...(mock.platform.startsWith("Win") ? { devicePath: "" } : {}),
     }];
     case "list_windows": return [{ hwnd: 42, title: "Window" }];
-    case "recording_status": return { ...mock.status };
+    case "recording_status": return { finalizing: false, ...mock.status };
     case "acknowledge_recording_failure":
       mock.acknowledgedFailureSerials.push(args.failureSerial);
       return;
