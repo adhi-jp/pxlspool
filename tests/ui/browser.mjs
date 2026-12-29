@@ -158,6 +158,7 @@ for (const lastPollRecording of [false, true]) {
     mock.handlers.set("recording_status", () => ({ ...snapshot, finalizing: true }));
     await poll();
     assert(button.disabled && button.textContent.trim() === "Processing…", "External stop did not show processing");
+    assert(find('[role="status"]').textContent.trim() === "Processing…", "Still announcing recording");
     assert(!find(".elapsed") && ![...timers.values()].some((timer) => timer.delay === 250),
       "Elapsed time kept advancing during processing");
     assert(!find(".hotkey-hint") && !find(".saved"), "Processing showed a stop hint or a saved result");
@@ -295,6 +296,25 @@ await test("a failed stop returns from settings to show the recording error", as
   await poll();
   assert(same(alerts(), [revisedError]), "The changed error was not shown");
   assert(same(mock.acknowledgedFailureSerials, [failureSerial]), "Changed error text caused a second acknowledgement");
+});
+
+await test("a hidden recording failure waits for the window to be visible before acknowledgement", async () => {
+  await click(find(".record-button"));
+  Object.defineProperty(document, "hidden", { configurable: true, value: true });
+  try {
+    const failed = completeMockRecording({ error: "Recording failed: Device removed" });
+    await poll();
+    assert(alerts().includes(failed.error), "The recording failure never reached the page");
+    assert(!mock.acknowledgedFailureSerials.length, "A hidden failure was acknowledged");
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await settle();
+    assert(same(mock.acknowledgedFailureSerials, [failed.failure_serial]), "Showing the failure did not acknowledge it");
+    await poll();
+    assert(mock.acknowledgedFailureSerials.length === 1, "A later poll repeated the acknowledgement");
+  } finally {
+    delete document.hidden;
+  }
 });
 
 await test("a discarded poll does not acknowledge a recording failure before Stop shows it", async () => {
@@ -465,6 +485,41 @@ for (const listFirst of [true, false]) {
     ready: () => mock.calls.includes("list_windows"),
   });
 }
+
+await test("a pending folder reveal leaves the next recording usable", async () => {
+  const record = find(".record-button");
+  await click(record);
+  await click(record);
+  const reveal = deferred();
+  mock.handlers.set("reveal_in_folder", () => reveal.promise);
+  await click(revealButton());
+  assert(revealButton().disabled && !record.disabled, "Opening a folder blocked recording");
+  await click(record);
+  await click(record);
+  assert(!revealButton().disabled, "A previous reveal blocked the new result");
+  reveal.reject("Could not open the save folder: denied");
+  await settle();
+  assert(!alerts().length && document.activeElement === record, "An old reveal interfered with the next recording");
+});
+
+await test("a pending reveal leaves focus restoration to an ongoing refresh", async () => {
+  await click(find(".record-button"));
+  await click(find(".record-button"));
+  const reveal = deferred();
+  const refresh = deferred();
+  mock.handlers.set("reveal_in_folder", () => reveal.promise);
+  mock.handlers.set("list_monitors", () => refresh.promise);
+  await click(revealButton());
+  const button = find(".refresh");
+  await click(button);
+  await frame();
+  assert(button.matches(":disabled"), "Refresh was not pending");
+  reveal.resolve();
+  await settle();
+  refresh.resolve([{ index: 1, name: "Screen", width: 1920, height: 1080, primary: true }]);
+  await settle();
+  assert(document.activeElement === button, "A late reveal stole refresh focus");
+});
 
 await test("revealing the saved file returns focus to the reveal button", async () => {
   await click(find(".record-button"));
@@ -716,11 +771,12 @@ await test("a double-click on the record button keeps the countdown it started",
 }, { setup: () => { mock.settings.start_countdown = true; } });
 
 // Press the record button, then run the countdown past its deadline.
-async function expireCountdown() {
+async function expireCountdown(beforeExpiry = () => {}) {
   let now = 0;
   Object.defineProperty(performance, "now", { configurable: true, value: () => now });
   try {
     await click(find(".record-button"));
+    beforeExpiry();
     now = 3000;
     countdownTimer().callback();
     await settle();
@@ -819,6 +875,26 @@ await test("a failed status check at countdown expiry reports that recording did
   assert(same(alerts(), ["Could not start recording: IPC failed"]), "A recovered status kept the polling failure or hid the lost start");
   assert(find(".record-button").textContent.includes("Start in 3s"), "The start cannot be retried");
 }, withCountdown);
+
+for (const input of ["mouse", "Space"]) {
+  await test(`holding Cancel with ${input} across the final countdown check`, async () => {
+    const status = deferred();
+    mock.handlers.set("recording_status", () => status.promise);
+    const button = find(".record-button");
+    await expireCountdown(() => {
+      if (input === "Space") keyEvent(button, "keydown", " ");
+      else button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    });
+    if (input === "Space") {
+      if (!keyEvent(button, "keyup", " ").defaultPrevented) button.click();
+    } else {
+      button.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+    }
+    status.resolve({ ...idle });
+    await settle();
+    assert(!argsOf("start_recording").length && button.textContent.includes("Start in 3s"), "Cancel was ignored");
+  }, withCountdown);
+}
 
 for (const action of ["button", "Escape", "settings"]) {
   await test(`${action} still cancels while an expired countdown checks the status`, async () => {
@@ -2640,6 +2716,21 @@ const typeFolder = async (value) => {
   await settle();
   return input;
 };
+for (const reloadFails of [false, true]) {
+  await test("refused FPS change preserves other drafts when reload " + (reloadFails ? "fails" : "succeeds"), async () => {
+    await click(gear());
+    await typeFolder("D:\\New");
+    await editBitrate("30000");
+    mock.handlers.set("update_settings", () => Promise.reject("Save failed"));
+    if (reloadFails) mock.handlers.set("get_settings", () => Promise.reject("Reload failed"));
+    await changeSelect("#fps", "30");
+    assert(find("#fps").value === "60", "The refused FPS stayed selected");
+    assert(find("#save-dir").value === "D:\\New" && bitrate().value === "30000", "Unrelated drafts were lost");
+    const sent = updates()[0].settings;
+    assert(sent.save_dir === mock.settings.save_dir && sent.video_bitrate_kbps === 12000, "Draft sent with FPS");
+  }, { setup: () => { mock.settings.video_bitrate_kbps = 12000; } });
+}
+
 const folderError = "The save folder must be an absolute path";
 const refuseFolder = () => mock.handlers.set("update_settings", () => Promise.reject(folderError));
 
@@ -2770,6 +2861,48 @@ await test("a window that closed during a recording between two polls is deselec
   await poll();
   await settle();
   assert(find(".saved") && find(".record-button").disabled, "The closed window can still be recorded");
+});
+
+await test("the end of a recording refreshes windows once the open list closes", async () => {
+  await click(modeRadio("window"));
+  const list = find("#window");
+  const before = windowRequests();
+  const matches = list.matches.bind(list);
+  list.matches = (selector) => selector === ":open" || matches(selector);
+  showingWindows([43, "Other"]);
+  startMockRecording();
+  completeMockRecording({ saved_path: savedFile });
+  await poll();
+  assert(windowRequests() === before && list.value === "42", "The open list changed");
+  delete list.matches;
+  await poll();
+  await settle();
+  assert(windowRequests() === before + 1 && find(".record-button").disabled, "The closed window stayed selected");
+  await poll();
+  assert(windowRequests() === before + 1, "The deferred reload repeated");
+});
+
+await test("a focus reload inherits the pending post-recording refresh", async () => {
+  await click(modeRadio("window"));
+  const list = find("#window");
+  const first = deferred();
+  const next = deferred();
+  mock.handlers.set("list_windows", () => first.promise);
+  startMockRecording();
+  completeMockRecording({ saved_path: savedFile });
+  await poll();
+  mock.handlers.set("list_windows", () => next.promise);
+  await focusWindow();
+  const matches = list.matches.bind(list);
+  list.matches = (selector) => selector === ":open" || matches(selector);
+  next.resolve([]);
+  first.resolve([]);
+  await settle();
+  assert(list.value === "42", "An open list was updated");
+  delete list.matches;
+  showingWindows([43, "Other"]);
+  await poll();
+  assert(find(".record-button").disabled, "The new request dropped the refresh");
 });
 
 await test("switching to Window and focusing the app reload the window list without locking it", async () => {
@@ -3234,6 +3367,15 @@ await test("only text fields and selected text keep a context menu", async () =>
   assert(contextMenu(find("#input-log-hint")), "Selected text cannot be copied from its menu");
   getSelection().removeAllRanges();
 }, { setup: () => { mock.settings.video_bitrate_kbps = 12000; } });
+
+await test("an external start moves focus from a locked setting to Back", async () => {
+  await click(gear());
+  find("#save-dir").focus();
+  startMockRecording();
+  await poll();
+  await settle();
+  assert(document.activeElement === find(".page-header button"), "Disabling settings lost keyboard focus");
+});
 
 await test("a CLI recording is not shown as a recording of the selected target", async () => {
   const label = () => find(".target-label").textContent.trim();

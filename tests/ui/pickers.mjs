@@ -71,12 +71,37 @@ for (const [id, before, after] of [
   }]);
 }
 
+const interactionTests = pickerTests.map(([id, run]) => [`[picker] selecting ${id} by clicking an option`, run]);
+for (const input of ["mouse", "Space"]) {
+  interactionTests.push([`[record] releasing ${input} cannot act on a different session`, async (page) => {
+    const button = page.locator(".record-button");
+    await page.evaluate(() => Object.assign(window.pickerMock.status, { recording: true, session_serial: 1 }));
+    await page.locator(".record-button.stop").waitFor();
+    if (input === "mouse") {
+      await button.hover();
+      await page.mouse.down();
+      await page.evaluate(() => Object.assign(window.pickerMock.status, { recording: false }));
+      await page.locator(".record-button:not(.stop)").waitFor();
+      await page.mouse.up();
+    } else {
+      await button.focus();
+      await page.keyboard.down("Space");
+      await page.evaluate(() => Object.assign(window.pickerMock.status, { session_serial: 2, warning: "New session" }));
+      await page.getByText("New session", { exact: true }).waitFor();
+      await page.keyboard.up("Space");
+    }
+    assert.equal(await lastCall(page, "start_recording"), undefined);
+    assert.equal(await lastCall(page, "stop_recording"), undefined);
+    await button.press("Space");
+    assert.ok(await lastCall(page, input === "mouse" ? "start_recording" : "stop_recording"));
+  }]);
+}
+
 export async function runPickerTests(url, executablePath) {
   const browser = await chromium.launch({ executablePath, args: ["--disable-gpu", "--disable-background-networking"] });
   const tests = [];
   try {
-    for (const [id, run] of pickerTests) {
-      const name = `[picker] selecting ${id} by clicking an option`;
+    for (const [name, run] of interactionTests) {
       const page = await browser.newPage({ viewport: { width: 640, height: 336 } });
       page.setDefaultTimeout(5000);
       try {

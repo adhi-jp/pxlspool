@@ -245,6 +245,7 @@
   let recordButton = $state<HTMLButtonElement>();
   let refreshButton = $state<HTMLButtonElement>();
   let settingsHeading = $state<HTMLHeadingElement>();
+  let backButton = $state<HTMLButtonElement>();
   let settingsPage = $state<HTMLElement>();
   let contentArea = $state<HTMLElement>();
 
@@ -331,7 +332,8 @@
   // The elapsed time is not included. Errors are handled by role="alert".
   let announcement = $derived(
     [
-      countdown ? messages.countingDown(countdown)
+      recordingFinalizing ? messages.processing
+        : countdown ? messages.countingDown(countdown)
         : recording ? messages.recording
         : savedPath && !completionError ? `${savedPrefix} ${savedPath}` : "",
       displayedWarning,
@@ -379,18 +381,20 @@
   let updatesEnabled = false;
   let updateOperation = 0;
   let pendingReleasePage: number | undefined;
-  let recordingOperation = 0;
+  let recordingOperation = $state(0);
+  let revealingOperation = $state<number>();
   let sessionSerial = 0;
   let lastSavedSessionSerial: number | undefined;
   // A number for ignoring a window list that a newer request has replaced.
   let windowRequest = 0;
+  let postRecordingReload: "pending" | "loading" | undefined;
   let pendingHotkeyTargets = 0;
   let hotkeyTargetsOverlapped = false;
   // The backend retains recording failures across polls. The visible alert can
   // already belong to a newer action, such as a failed region selection.
   let lastStatusError: string | null = null;
   let lastFailureSerial = 0;
-  const acknowledgedFailureSerials = new Set<number>();
+  let acknowledgedFailureSerial: number | undefined;
   let enterDown = false;
 
   onMount(() => {
@@ -476,6 +480,7 @@
 
     try {
       replaceSettings(await invoke<AppSettings>("get_settings"), true);
+      saveDirDraft = settings.save_dir;
       settingsLoaded = true;
     } catch (error) {
       settingsError = formatError(error);
@@ -544,6 +549,16 @@
       failure_serial: status.failure_serial,
     });
   }
+
+  // A poll may change Stop into Start, or replace the recording under a held button.
+  function captureRecordPress() {
+    const operation = recordingOperation;
+    const timer = countdownTimer;
+    // The final status check changes the operation but still allows Cancel.
+    return () => timer === countdownTimer && (timer !== undefined || operation === recordingOperation);
+  }
+  let pointerPress: (() => boolean) | undefined;
+  let spacePress: (() => boolean) | undefined;
 
   async function toggleRecording() {
     if (recordingControlBusy || (selectingRegion && !recording)) return;
@@ -722,6 +737,7 @@
   }
 
   async function loadWindows() {
+    postRecordingReload = undefined;
     windowRequest++;
     showWindows(await invoke<WindowInfo[]>("list_windows"));
   }
@@ -729,13 +745,21 @@
   // Windows come and go while the page is open. Unlike the refresh button, this neither locks
   // the controls nor reports an error, and it leaves an open list alone.
   async function reloadWindows() {
-    const blocked = () => targetsLocked || openPickers().length > 0;
+    const blocked = () => disposed || targetsLocked || openPickers().length > 0;
     if (blocked()) return;
+    if (postRecordingReload) postRecordingReload = "loading";
     const request = ++windowRequest;
     try {
       const nextWindows = await invoke<WindowInfo[]>("list_windows");
-      if (request === windowRequest && !blocked()) showWindows(nextWindows);
+      if (request !== windowRequest) return;
+      if (blocked()) {
+        if (postRecordingReload) postRecordingReload = "pending";
+        return;
+      }
+      postRecordingReload = undefined;
+      showWindows(nextWindows);
     } catch {
+      if (request === windowRequest) postRecordingReload = undefined;
       // The refresh button reports it.
     }
   }
@@ -811,9 +835,8 @@
     }
   }
 
-  function replaceSettings(next: AppSettings, resetDrafts = false) {
-    if (resetDrafts) saveDirDraft = next.save_dir;
-    if (resetDrafts || next.video_bitrate_kbps !== settings.video_bitrate_kbps) {
+  function replaceSettings(next: AppSettings, resetBitrate = false) {
+    if (resetBitrate || next.video_bitrate_kbps !== settings.video_bitrate_kbps) {
       bitrateDraft = next.video_bitrate_kbps?.toString() ?? "";
       bitrateError = false;
     }
@@ -873,7 +896,9 @@
 
   async function persistSettings(next: AppSettings, changed?: keyof AppSettings) {
     const changingLanguage = changed === "language";
-    const keepDrafts = changingLanguage || changed === "save_dir";
+    // A failed save should not discard unrelated edits. A refused bitrate
+    // itself is restored by the value change in replaceSettings.
+    const resetBitrate = !changingLanguage && changed !== "save_dir" && !validBitrate;
     const previous = settings;
     const switchingHotkey = next.hotkey_enabled !== previous.hotkey_enabled;
     replaceSettings(next);
@@ -897,7 +922,7 @@
       showSettingsSaveErrorOnMain = page === "main";
       if (changed === "save_dir") focusTarget = saveDirInput;
       // Do not carry a refused change into a later save if reload also fails.
-      replaceSettings(previous, !keepDrafts);
+      replaceSettings(previous, resetBitrate);
       const status = hotkeyStatusFromError(error);
       if (status) applyHotkeyStatus(status);
       else if (switchingHotkey) registeredHotkey = null;
@@ -905,7 +930,8 @@
       try {
         const savedSettings = await invoke<AppSettings>("get_settings");
         if (!changingLanguage) {
-          replaceSettings(savedSettings, !keepDrafts);
+          if (saveDirDraft === previous.save_dir) saveDirDraft = savedSettings.save_dir;
+          replaceSettings(savedSettings, resetBitrate);
         } else {
           replaceSettings({ ...savedSettings, language: previous.language });
         }
@@ -929,16 +955,16 @@
   async function revealFile(path: string, button: HTMLButtonElement) {
     const operation = recordingOperation;
     const returnFocus = focusedOrNull(button);
-    otherBusy = true;
+    revealingOperation = operation;
     revealError = "";
     try {
       await invoke("reveal_in_folder", { path });
     } catch (error) {
       if (operation === recordingOperation && !recording) revealError = formatError(error);
     } finally {
-      otherBusy = false;
+      if (operation === revealingOperation) revealingOperation = undefined;
     }
-    await restoreOtherOperationFocus(() => button, returnFocus);
+    if (!otherBusy) await restoreOtherOperationFocus(() => button, returnFocus);
   }
 
   function closeUpdate() {
@@ -1011,6 +1037,7 @@
       statusTimer = setInterval(() => {
         void pollRecordingState();
         void pollUpdateStatus();
+        if (postRecordingReload === "pending" && captureMode === "window") void reloadWindows();
       }, 1000);
     }
   }
@@ -1096,10 +1123,20 @@
     }
   }
 
+  // A tray exit still needs to report failures the hidden page has received.
+  function acknowledgeVisibleFailure() {
+    if (disposed || document.hidden || page !== "main" || !lastStatusError ||
+        (lastStatusError !== completionError && lastStatusError !== errorMessage) ||
+        acknowledgedFailureSerial === lastFailureSerial) return;
+    acknowledgedFailureSerial = lastFailureSerial;
+    void invoke("acknowledge_recording_failure", { failureSerial: lastFailureSerial }).catch(() => {});
+  }
+
   function applyRecordingStatus(status: RecordingStatus) {
     if (status.finalizing) {
       // The snapshot is from the last poll and may predate the recording, so it is not applied.
       recordingFinalizing = true;
+      cancelCountdown();
       stopElapsedTimer();
       return false;
     }
@@ -1129,6 +1166,9 @@
 
     if (countdown && (status.recording || newSave || newFailure)) cancelCountdown();
     if (status.recording) {
+      if (!recording && document.activeElement?.closest("fieldset.settings")) {
+        void restoreFocus(() => backButton, document.activeElement);
+      }
       syncElapsedTimer(status.elapsed_ms);
       if (!recording || changedSession) {
         errorMessage = "";
@@ -1145,18 +1185,17 @@
     if (newFailure) {
       failureAnnouncement++;
       errorMessage = nextCompletionError ? "" : status.error ?? "";
-      const failureSerial = status.failure_serial;
-      if (status.error && !acknowledgedFailureSerials.has(failureSerial)) {
-        acknowledgedFailureSerials.add(failureSerial);
-        void tick().then(() => invoke("acknowledge_recording_failure", { failureSerial })).catch(() => {});
-      }
+      void tick().then(acknowledgeVisibleFailure);
     }
     warningMessage = status.warning ?? "";
     // A whole recording can happen between polls.
     if (!ended && !newSave && !newFailure) return false;
     // The recorded window may have closed, and the focus can return before the end is known here.
     // Wait for a pending Stop to unlock the list.
-    if (captureMode === "window") void tick().then(reloadWindows);
+    if (captureMode === "window") {
+      postRecordingReload = "pending";
+      void tick().then(reloadWindows);
+    }
     return showRecordingResult();
   }
 
@@ -1186,6 +1225,7 @@
   async function showMainPage(focusSettingsButton: boolean) {
     void cancelHotkeyCapture();
     page = "main";
+    void tick().then(acknowledgeVisibleFailure);
     if (focusSettingsButton) {
       await tick();
       settingsButton?.focus();
@@ -1454,6 +1494,7 @@
   }
 </script>
 
+<svelte:document onvisibilitychange={acknowledgeVisibleFailure} />
 <svelte:window
   onpointerdown={dismissOutsideUpdate}
   onfocusin={dismissOutsideUpdate}
@@ -1484,7 +1525,7 @@
   <button
     type="button"
     class="secondary"
-    disabled={busy || recording || countdown > 0}
+    disabled={busy || recording || countdown > 0 || revealingOperation === recordingOperation}
     onclick={(event) => void revealFile(path, event.currentTarget)}
   >
     <Icon name="folderOpen" />
@@ -1749,6 +1790,7 @@
             type="button"
             class="ghost icon-button"
             aria-label={messages.back}
+            bind:this={backButton}
             title={messages.back}
             onclick={() => void showMainPage(true)}
           >
@@ -2049,8 +2091,20 @@
         class:stop={recording}
         bind:this={recordButton}
         disabled={recordingControlBusy || (!recording && (selectingRegion || !targetIsSelected()))}
+        onpointerdown={(event) => {
+          if (event.button === 0) pointerPress = captureRecordPress();
+        }}
+        onkeydown={(event) => {
+          if (event.key === " " && !event.repeat) spacePress = captureRecordPress();
+        }}
+        onkeyup={(event) => {
+          if (event.key !== " ") return;
+          if (spacePress && !spacePress()) event.preventDefault();
+          spacePress = undefined;
+        }}
         onclick={(event) => {
-          if (!isRepeatedClick(event)) void toggleRecording();
+          if (isRepeatedClick(event) || (event.detail && pointerPress && !pointerPress())) return;
+          void toggleRecording();
         }}
       >
         <Icon name={countdown ? "close" : recording ? "stop" : "record"} />
