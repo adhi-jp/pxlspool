@@ -1,4 +1,4 @@
-// The GUI owns recording and handles local CLI operations and second-launch handoffs in order.
+// The GUI handles local CLI operations and second-launch handoffs in order until shutdown.
 
 use std::future::Future;
 use std::path::Path;
@@ -122,7 +122,7 @@ const EXIT_STEP_TIMEOUT: Duration = Duration::from_millis(200);
 const EXIT_ACCEPT_TIMEOUT: Duration = Duration::from_millis(50);
 
 trait Accept {
-    type Stream: AsyncRead + AsyncWrite + Unpin + Send;
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
 
     // Returns None if the listener failed. Canceling it loses no client.
     fn accept(&mut self) -> impl Future<Output = Option<Self::Stream>> + Send;
@@ -133,18 +133,36 @@ async fn answer_connected(
     listener: &mut impl Accept,
     handle: impl Fn(Request) -> Result<Action, String> + Clone + Send + 'static,
 ) {
-    let deadlines = Deadlines {
-        read_request: EXIT_STEP_TIMEOUT,
-        write_response: EXIT_STEP_TIMEOUT,
-        drain: EXIT_STEP_TIMEOUT,
-    };
+    // Only during shutdown, let a ready client pass a silent one. Three
+    // serial read timeouts would consume the entire budget. Bound both
+    // the simultaneous exchanges and the time to drain the last replies.
+    const MAX_REPLIES: usize = 8;
     let _ = tokio::time::timeout(EXIT_TOTAL_TIMEOUT, async {
-        while let Ok(Some(stream)) = tokio::time::timeout(EXIT_ACCEPT_TIMEOUT, listener.accept()).await {
-            if let Err(error) = exchange_with_exit(stream, &deadlines, handle.clone(), || {}).await
-            {
-                log_error!("Failed to communicate with the CLI: {error}");
+        let mut replies = tokio::task::JoinSet::new();
+        loop {
+            while replies.try_join_next().is_some() {}
+            if replies.len() == MAX_REPLIES {
+                let _ = replies.join_next().await;
+                continue;
             }
+            let stream = match tokio::time::timeout(EXIT_ACCEPT_TIMEOUT, listener.accept()).await {
+                Ok(Some(stream)) => stream,
+                Err(_) if !replies.is_empty() => continue,
+                _ => break,
+            };
+            let handle = handle.clone();
+            replies.spawn(async move {
+                let deadlines = Deadlines {
+                    read_request: EXIT_STEP_TIMEOUT,
+                    write_response: EXIT_STEP_TIMEOUT,
+                    drain: EXIT_STEP_TIMEOUT,
+                };
+                if let Err(error) = exchange_with_exit(stream, &deadlines, handle, || {}).await {
+                    log_error!("Failed to communicate with the CLI: {error}");
+                }
+            });
         }
+        while replies.join_next().await.is_some() {}
     })
     .await;
 }
@@ -697,10 +715,11 @@ mod tests {
     }
 
     #[test]
-    fn an_exit_answers_the_connected_clients_and_does_not_wait_for_a_silent_one() {
+    fn an_exit_answers_the_connected_clients_even_behind_several_silent_ones() {
         tauri::async_runtime::block_on(async {
-            let (silent, _silent_client) = duplex(1024);
-            let mut waiting = vec![silent];
+            // Three sequential read deadlines would exhaust the whole exit budget.
+            let (mut waiting, _silent_clients): (Vec<_>, Vec<_>) =
+                (0..3).map(|_| duplex(1024)).unzip();
             let mut clients = Vec::new();
             for _ in 0..2 {
                 let (server, mut client) = duplex(1024);
