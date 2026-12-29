@@ -70,6 +70,8 @@
   let loupeHeld = false;
   let loupeStatus = $state<"unavailable" | "ended">();
   let loupeRequest = 0;
+  let samplesInFlight = 0;
+  let samplePending = false;
   let loupeImage = $state.raw<ImageData>();
   let loupeSize = $derived(loupePixels * loupeZoom / dpr);
 
@@ -149,6 +151,7 @@
   });
   onDestroy(() => {
     disposed = true;
+    samplePending = false;
     loupeRequest++;
     clearTimeout(announceTimer);
   });
@@ -231,6 +234,7 @@
 
   function hideLoupe() {
     loupeHeld = false;
+    samplePending = false;
     loupeRequest++;
     loupeImage = undefined;
   }
@@ -249,10 +253,17 @@
 
   async function sampleLoupe() {
     const request = ++loupeRequest;
+    samplePending = false;
     if (!loupeHeld || !selection) {
       loupeImage = undefined;
       return;
     }
+    // Let a fresh sample overtake a slow one, but never queue a whole drag.
+    if (samplesInFlight >= 2) {
+      samplePending = true;
+      return;
+    }
+    samplesInFlight++;
     const { x, y } = selection;
     try {
       const pixels = await invoke<ArrayBuffer>("region_loupe", { x, y });
@@ -266,6 +277,9 @@
         loupeImage = undefined;
         loupeStatus = "unavailable";
       }
+    } finally {
+      samplesInFlight--;
+      if (samplePending) void sampleLoupe();
     }
   }
 
@@ -654,22 +668,26 @@
     cursor: move;
   }
 
+  /* Leave the center free for moving even on very small selections. */
   .handle {
     position: absolute;
+    width: min(18px, 50%);
+    height: min(18px, 50%);
+    transform: translate(-50%, -50%);
+    display: grid;
+    place-items: center;
+  }
+
+  /* Show a smaller square inside the hit area. */
+  .handle::before {
+    content: "";
     box-sizing: border-box;
-    width: 8px;
-    height: 8px;
+    width: min(8px, 100%);
+    height: min(8px, 100%);
     border: 1.5px solid var(--edge);
     border-radius: 2px;
     background: #ffffff;
-    transform: translate(-50%, -50%);
-  }
-
-  /* Give a hit area larger than the visible size for easier grabbing */
-  .handle::before {
-    position: absolute;
-    inset: -5px;
-    content: "";
+    pointer-events: none;
   }
 
   .handle.nw,

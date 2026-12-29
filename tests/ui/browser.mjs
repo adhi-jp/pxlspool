@@ -3925,6 +3925,13 @@ for (const [reason, rect] of [
   }, 1, () => `width=480&height=320&${rect}`);
 }
 
+await overlayTest("a small region can be moved from its center and resized from a corner", async () => {
+  await drag([104, 124], [124, 154]);
+  assertSelection({ x: 120, y: 150, width: 8, height: 8 }, "Move");
+  await drag([128, 158], [148, 178]);
+  assertSelection({ x: 120, y: 150, width: 28, height: 28 }, "Resize");
+}, 1, () => "x=100&y=120&w=8&h=8");
+
 function loupeFrame(red) {
   const rgba = new Uint8ClampedArray(20 * 20 * 4);
   rgba.set([red, 40, 60, 255], (10 * 20 + 10) * 4);
@@ -4001,6 +4008,28 @@ await overlayTest("the toolbar does not cover the magnifier", async () => {
   loupe.style.pointerEvents = "auto";
   assert(loupe.contains(document.elementFromPoint(...center)), "The toolbar covers the magnifier");
 }, 1, () => `x=100&y=100&w=${Math.floor((innerWidth - 108) / 2) * 2}&h=${Math.floor(innerHeight / 4) * 2 - 128}`);
+
+await overlayTest("slow magnifier replies coalesce moves and skip queued samples on release", async () => {
+  const first = deferred();
+  const second = deferred();
+  mock.handlers.set("region_loupe", ({ x }) => x === 100 ? first.promise : second.promise);
+  await hold("z");
+  for (let i = 0; i < 20; i++) await press("ArrowRight");
+  assert(argsOf("region_loupe").length === 2, `Sent ${argsOf("region_loupe").length} requests while blocked`);
+  mock.handlers.set("region_loupe", ({ x }) => loupeFrame(x));
+  second.resolve(loupeFrame(101));
+  await settle();
+  assert(argsOf("region_loupe").length === 3 && loupeCenterPixel()[0] === 120, "Latest corner not drawn");
+  const pending = deferred();
+  mock.handlers.set("region_loupe", () => pending.promise);
+  await press("ArrowRight");
+  await press("ArrowRight");
+  await release("z");
+  pending.resolve(loupeFrame(121));
+  first.resolve(loupeFrame(100));
+  await settle();
+  assert(!find(".loupe") && argsOf("region_loupe").length === 4, "Resampled after release");
+}, 1, () => "x=100&y=120&w=240&h=200");
 
 await overlayTest("the magnifier discards stale samples and stays usable after a failed sample", async () => {
   const old = deferred();
