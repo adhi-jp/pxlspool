@@ -1358,6 +1358,27 @@ await test("failed settings save restores saved value and focus", async () => {
   assert(document.activeElement === checkbox, "Failed save lost control focus");
 });
 
+await test("a failed input log save is shown after leaving settings", async () => {
+  await click(gear());
+  const save = deferred();
+  const error = "Could not save the settings: access denied";
+  mock.handlers.set("update_settings", () => save.promise);
+  const checkbox = find(".input-log input");
+  await click(checkbox);
+  assert(!checkbox.checked && find("fieldset.settings").disabled, "The change did not start a save");
+
+  await click(gear());
+  assert(find(".main-view") && !alerts().length, "The recorder showed an error before the save failed");
+  save.reject(error);
+  await settle();
+  assert(find(".main-view") && same(alerts(), [error]), "Save failure missing from the recorder");
+
+  await click(gear());
+  assert(same(settingsAlerts(), [error]) && find(".input-log input").checked, "Settings lost the error or the saved value");
+  await click(gear());
+  assert(!alerts().length, "The recorder still showed the error after opening Settings");
+}, { setup: () => { mock.settings.with_input_log = true; } });
+
 const modeRadio = (mode) => find(`input[name="capture-mode"][value="${mode}"]`);
 const regionButton = () => find(".region-button");
 const regionSummary = () => find("#region-summary")?.textContent.trim();

@@ -234,7 +234,10 @@
           localizeDiagnostic(settingsError.reloadError, locale),
         ),
   );
-  let displayedSettingsLoadError = $derived(settingsLoaded ? "" : displayedSettingsError);
+  let showSettingsSaveErrorOnMain = $state(false);
+  let displayedMainSettingsError = $derived(
+    !settingsLoaded || showSettingsSaveErrorOnMain ? displayedSettingsError : "",
+  );
 
   // The page being shown. The app always starts on the main page at launch.
   let page = $state<"main" | "settings">("main");
@@ -416,7 +419,7 @@
     // The order of the rows in resultArea.
     const results = [
       failure(displayedCompletionError) || savedPath, displayedWarning, failure(displayedError), displayedHotkeyTargetError,
-      displayedTargetListError, displayedSettingsLoadError, displayedRevealError, displayedRecordingStatusError,
+      displayedTargetListError, displayedMainSettingsError, displayedRevealError, displayedRecordingStatusError,
     ];
     const changed = results.findIndex((result, index) => result && result !== shownResults[index]);
     shownResults = results;
@@ -889,6 +892,7 @@
     } catch (error) {
       const saveError = formatError(error);
       settingsError = saveError;
+      showSettingsSaveErrorOnMain = page === "main";
       if (changed === "save_dir") focusTarget = saveDirInput;
       // Do not carry a refused change into a later save if reload also fails.
       replaceSettings(previous, !keepDrafts);
@@ -1170,6 +1174,7 @@
   async function openSettingsPage() {
     cancelCountdown();
     updateOpen = false;
+    showSettingsSaveErrorOnMain = false;
     page = "settings";
     refreshHotkeyLabel();
     await tick();
@@ -1657,7 +1662,7 @@
         </fieldset>
 
         {#if savedPath || displayedCompletionError || displayedWarning || displayedError ||
-          displayedHotkeyTargetError || displayedTargetListError || displayedSettingsLoadError ||
+          displayedHotkeyTargetError || displayedTargetListError || displayedMainSettingsError ||
           displayedRevealError || displayedRecordingStatusError || displayedUpdateError}
           <div class="status" bind:this={resultArea}>
             {#if displayedCompletionError}
@@ -1697,8 +1702,8 @@
               <p class="error" role="alert">{displayedTargetListError}</p>
             {/if}
 
-            {#if displayedSettingsLoadError}
-              <p class="error" role="alert">{displayedSettingsLoadError}</p>
+            {#if displayedMainSettingsError}
+              <p class="error" role="alert">{displayedMainSettingsError}</p>
             {/if}
 
             {#if displayedRevealError}
