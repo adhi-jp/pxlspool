@@ -3927,6 +3927,47 @@ await overlayTest("snapshot invalidation removes the magnifier before acknowledg
   assert(same(finishes(), [null]) && !alerts().length, "Acknowledgment failure prevented cancellation");
 }, 1, () => "x=100&y=120&w=240&h=200");
 
+for (const ratio of [1, 1.5, 2]) {
+  // Fit an even physical display inside the test viewport at each scale.
+  const cssWidth = Math.floor(innerWidth / 4) * 4;
+  const cssHeight = Math.floor(innerHeight / 4) * 4;
+  const width = cssWidth * ratio;
+  const height = cssHeight * ratio;
+  const first = [0, 0];
+  const last = [cssWidth - 1, cssHeight - 1];
+  const bounds = `width=${width}&height=${height}`;
+
+  for (const [corner, start, end] of [
+    ["top left", first, last],
+    ["bottom right", last, first],
+  ]) {
+    await overlayTest(`region drag from the ${corner} covers the display at ${ratio * 100}% scale`, async () => {
+      await drag(start, end);
+      const expected = { x: 0, y: 0, width, height };
+      assertSelection(expected, "whole display");
+      assert(same(await confirmed(), expected), "Confirmation did not cover the display");
+    }, ratio, () => bounds);
+  }
+
+  for (const [handle, end, offset, expected] of [
+    ["se", last, 3, { x: 102, y: 122, width: width - 102, height: height - 122 }],
+    ["nw", first, -3, { x: 0, y: 0, width: 300, height: 280 }],
+  ]) {
+    await overlayTest(`region handle ${handle} reaches the display edge at ${ratio * 100}% scale`, async () => {
+      const box = find(`[data-handle="${handle}"]`).getBoundingClientRect();
+      const start = [box.left + box.width / 2 + offset, box.top + box.height / 2 + offset];
+      const target = await drag(start, end);
+      assert(target.dataset.handle === handle, `Drag missed the ${handle} handle`);
+      assertSelection(expected, "edge");
+    }, ratio, () => `${bounds}&x=101&y=121&w=200&h=160`);
+  }
+}
+
+await overlayTest("region drag within the display rounds the size down to even", async () => {
+  await drag([101, 121], [300, 280]);
+  assertSelection({ x: 101, y: 121, width: 198, height: 158 }, "interior drag");
+});
+
 await overlayTest("region drag selects even physical pixels at 150% scale", async () => {
   const maxX = Math.round(innerWidth * 1.5);
   const maxY = Math.round(innerHeight * 1.5);
@@ -3952,7 +3993,10 @@ await overlayTest("region bounds use the passed physical display size at 150% sc
   const region = await confirmed();
   const [maxX, maxY] = [passedWidth(), passedHeight()];
   assertEvenWithin(region, maxX, maxY, "edge");
-  const expected = { x: 600, y: 450, width: Math.floor((maxX - 600) / 2) * 2, height: Math.floor((maxY - 450) / 2) * 2 };
+  // The region stays flush with the edge it was dragged to, so an odd distance moves its start.
+  const width = Math.floor((maxX - 600) / 2) * 2;
+  const height = Math.floor((maxY - 450) / 2) * 2;
+  const expected = { x: maxX - width, y: maxY - height, width, height };
   assert(same(region, expected), `Wrong payload: ${JSON.stringify(region)} expected ${JSON.stringify(expected)}`);
 }, 1.5, () => `width=${passedWidth()}&height=${passedHeight()}`);
 

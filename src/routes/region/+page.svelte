@@ -194,20 +194,36 @@
     return [to < from ? from - size : from, size];
   }
 
-  function resized(origin: Rect, handle: string, dx: number, dy: number): Rect {
+  // The last position that a pointer reaches before the far edge. At 200% scale it is two pixels away.
+  function lastPosition(limit: number) {
+    return Math.min(limit, Math.round((Math.ceil(limit / dpr) - 1) * dpr));
+  }
+
+  function drawnSpan(start: number, end: number, limit: number) {
+    const from = clamp(start, 0, limit);
+    // Keep the moving edge flush even when the distance is odd.
+    if (end <= 0) return span(0, from >= lastPosition(limit) ? limit : from);
+    if (end >= lastPosition(limit)) return span(limit, from);
+    return span(from, clamp(end, 0, limit));
+  }
+
+  function resized(origin: Rect, handle: string, point: Point, dx: number, dy: number): Rect {
     let { x, y, width, height } = origin;
     const right = x + width;
     const bottom = y + height;
+    // Ignore the grab offset at the screen edge.
     if (handle.includes("w")) {
-      width = even(right - clamp(x + dx, 0, right - 2));
-      x = right - width;
+      [x, width] = point.x <= 0 ? span(0, right) : span(right, clamp(x + dx, 0, right - 2));
     }
-    if (handle.includes("e")) width = even(clamp(right + dx, x + 2, maxX) - x);
+    if (handle.includes("e")) {
+      [x, width] = point.x >= lastPosition(maxX) ? span(maxX, x) : span(x, clamp(right + dx, x + 2, maxX));
+    }
     if (handle.includes("n")) {
-      height = even(bottom - clamp(y + dy, 0, bottom - 2));
-      y = bottom - height;
+      [y, height] = point.y <= 0 ? span(0, bottom) : span(bottom, clamp(y + dy, 0, bottom - 2));
     }
-    if (handle.includes("s")) height = even(clamp(bottom + dy, y + 2, maxY) - y);
+    if (handle.includes("s")) {
+      [y, height] = point.y >= lastPosition(maxY) ? span(maxY, y) : span(y, clamp(bottom + dy, y + 2, maxY));
+    }
     return { x, y, width, height };
   }
 
@@ -305,8 +321,8 @@
     const dx = point.x - start.x;
     const dy = point.y - start.y;
     if (mode === "draw") {
-      const [x, width] = span(clamp(start.x, 0, maxX), clamp(point.x, 0, maxX));
-      const [y, height] = span(clamp(start.y, 0, maxY), clamp(point.y, 0, maxY));
+      const [x, width] = drawnSpan(start.x, point.x, maxX);
+      const [y, height] = drawnSpan(start.y, point.y, maxY);
       updateSelection(width >= 2 && height >= 2 ? { x, y, width, height } : null);
     } else if (origin && mode === "move") {
       updateSelection({
@@ -315,7 +331,7 @@
         y: clamp(origin.y + dy, 0, maxY - origin.height),
       });
     } else if (origin) {
-      updateSelection(resized(origin, mode, dx, dy));
+      updateSelection(resized(origin, mode, point, dx, dy));
     }
   }
 
