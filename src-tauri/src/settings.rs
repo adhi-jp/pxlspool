@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
@@ -334,33 +334,43 @@ fn save_settings(path: &Path, settings: &Settings, keep_original: bool) -> Resul
         .map_err(convert_error)?;
     fields.extend(known);
     let contents = serde_json::to_vec_pretty(&fields).map_err(convert_error)?;
-    let mut temporary_path = path.as_os_str().to_os_string();
-    temporary_path.push(".tmp");
-    let temporary_path = PathBuf::from(temporary_path);
-    let replace = |destination: &Path, contents: &[u8]| {
-        fs::write(&temporary_path, contents)
-            .and_then(|()| fs::rename(&temporary_path, destination))
-            .inspect_err(|_| {
-                let _ = fs::remove_file(&temporary_path);
-            })
-            .map_err(save_error)
-    };
-    match backup {
-        // Put the backup in place before replacing the settings file.
-        Some(Ok(backup)) => replace(&broken_path(path), &backup)?,
-        // Its bytes cannot be copied, so move the file itself once the new one is written.
-        Some(Err(())) => {
-            return fs::write(&temporary_path, &contents)
-                .and_then(|()| fs::rename(path, broken_path(path)))
-                .and_then(|()| fs::rename(&temporary_path, path))
-                .inspect_err(|_| {
-                    let _ = fs::remove_file(&temporary_path);
-                })
-                .map_err(save_error);
-        }
-        None => {}
+    // Copy a readable original before replacing it. If it cannot be read,
+    // move it aside only after writing the new settings successfully.
+    if let Some(Ok(original)) = &backup {
+        replace_file(&broken_path(path), original, false).map_err(save_error)?;
     }
-    replace(path, &contents)
+    replace_file(path, &contents, matches!(backup, Some(Err(())))).map_err(save_error)
+}
+
+fn replace_file(path: &Path, contents: &[u8], move_original: bool) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // A previous save may have left a temporary file behind. Only clean up our own.
+    let mut temporary = path.with_added_extension("tmp");
+    let mut file = match options.open(&temporary) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            temporary = temporary.with_added_extension(std::process::id().to_string());
+            options.open(&temporary)?
+        }
+        result => result?,
+    };
+    let written = file.write_all(contents);
+    drop(file);
+    let publish = || {
+        written?;
+        if move_original {
+            fs::rename(path, broken_path(path))?;
+        }
+        fs::rename(&temporary, path)
+    };
+    publish().inspect_err(|_| {
+        let _ = fs::remove_file(&temporary);
+    })
 }
 
 fn broken_path(path: &Path) -> PathBuf {
@@ -1257,6 +1267,36 @@ mod tests {
         assert_eq!(saved_lossless.with_overrides(&explicit(4000, None)), lossless);
         // The range is checked before the codec.
         assert_eq!(saved_lossless.with_overrides(&explicit(499, None)), out_of_range);
+    }
+
+    #[test]
+    fn saving_leaves_an_existing_temporary_file_alone() {
+        let path = temporary_settings_path("existing-temporary");
+        let temporary = path.with_extension("json.tmp");
+        fs::write(&temporary, b"previous save").unwrap();
+        fs::write(&path, b"{").unwrap();
+        let settings = Settings { fps: 30, ..Settings::default() };
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path), settings);
+        assert_eq!(fs::read(broken_path(&path)).unwrap(), b"{");
+        assert_eq!(fs::read(&temporary).unwrap(), b"previous save");
+        fs::remove_file(temporary).unwrap();
+        fs::remove_file(broken_path(&path)).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn saving_keeps_settings_and_the_backup_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temporary_settings_path("private");
+        fs::write(&path, b"{").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        save(&path, &Settings::default()).unwrap();
+        for file in [broken_path(&path), path] {
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o077, 0);
+            fs::remove_file(file).unwrap();
+        }
     }
 
     #[test]
