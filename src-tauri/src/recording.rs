@@ -224,6 +224,19 @@ pub(crate) fn pack_bgra_rows(
     bottom_up: bool,
     output: &mut Vec<u8>,
 ) -> Result<(), String> {
+    copy_bgra_rows(pixels, row_pitch, source_size, target_size, bottom_up, output, false)
+}
+
+#[cfg(windows)]
+fn copy_bgra_rows(
+    pixels: &[u8],
+    row_pitch: usize,
+    source_size: (u32, u32),
+    target_size: (u32, u32),
+    bottom_up: bool,
+    output: &mut Vec<u8>,
+    margins_black: bool,
+) -> Result<(), String> {
     let (width, height) = source_size;
     let (target_width, target_height) = target_size;
     if width == 0 || height == 0 || target_width == 0 || target_height == 0 {
@@ -246,11 +259,12 @@ pub(crate) fn pack_bgra_rows(
         output.extend_from_slice(&pixels[..target_bytes]);
         return Ok(());
     }
+    let margins_black = margins_black && output.len() == target_bytes;
     if output.len() != target_bytes {
         output.resize(target_bytes, 0);
     }
     // Only clear exposed margins. The copied rectangle overwrites the rest.
-    if height < target_height {
+    if !margins_black && height < target_height {
         let missing = (target_height - height) as usize * target_row_bytes;
         let start = if bottom_up { 0 } else { target_bytes - missing };
         output[start..start + missing].fill(0);
@@ -263,7 +277,7 @@ pub(crate) fn pack_bgra_rows(
         let target_start = target_y * target_row_bytes;
         output[target_start..target_start + copy_bytes]
             .copy_from_slice(&pixels[source_start..source_start + copy_bytes]);
-        if copy_bytes < target_row_bytes {
+        if !margins_black && copy_bytes < target_row_bytes {
             output[target_start + copy_bytes..target_start + target_row_bytes].fill(0);
         }
     }
@@ -665,9 +679,17 @@ enum EncoderSlot {
 
 #[cfg(windows)]
 #[derive(Default)]
+struct VideoBuffer {
+    pixels: Arc<Vec<u8>>,
+    // Each buffer can return from the encoder with a different image size.
+    layout: Option<((u32, u32), (u32, u32))>,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
 struct VideoBuffers {
-    current: Arc<Vec<u8>>,
-    previous: Vec<Arc<Vec<u8>>>,
+    current: VideoBuffer,
+    previous: Vec<VideoBuffer>,
     // The last image sent, once a newer one waits in `current`. Nothing changes its pixels
     // until that one is sent as well.
     last_sent: Option<usize>,
@@ -684,15 +706,15 @@ impl VideoBuffers {
         // At the limit, defer submission until another buffer is free.
         self.previous.len() < Self::MAX_PREVIOUS
             || self.previous.iter().enumerate().any(|(index, frame)| {
-                Some(index) != self.last_sent && Arc::strong_count(frame) == 1
+                Some(index) != self.last_sent && Arc::strong_count(&frame.pixels) == 1
             })
     }
 
-    fn writable(&mut self) -> &mut Vec<u8> {
+    fn writable_buffer(&mut self) -> &mut VideoBuffer {
         // Only the handler creates new references. The consumer releases its
         // reference after copying the sample into a WinRT buffer.
-        if Arc::get_mut(&mut self.current).is_none() {
-            if let Some(spare) = self.previous.iter().position(|frame| Arc::strong_count(frame) == 1) {
+        if Arc::get_mut(&mut self.current.pixels).is_none() {
+            if let Some(spare) = self.previous.iter().position(|frame| Arc::strong_count(&frame.pixels) == 1) {
                 std::mem::swap(&mut self.previous[spare], &mut self.current);
                 self.last_sent = Some(spare);
             } else {
@@ -701,7 +723,23 @@ impl VideoBuffers {
                 self.last_sent = Some(self.previous.len() - 1);
             }
         }
-        Arc::get_mut(&mut self.current).expect("exclusive frame for packing")
+        &mut self.current
+    }
+
+    fn pack(&mut self, pixels: &[u8], pitch: usize, valid: (u32, u32), target: (u32, u32)) -> Result<(), String> {
+        let buffer = self.writable_buffer();
+        let output = Arc::get_mut(&mut buffer.pixels).expect("exclusive frame for packing");
+        let margins_black = buffer.layout == Some((valid, target));
+        copy_bgra_rows(pixels, pitch, valid, target, true, output, margins_black)?;
+        buffer.layout = Some((valid, target));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn writable(&mut self) -> &mut Vec<u8> {
+        let buffer = self.writable_buffer();
+        buffer.layout = None;
+        Arc::get_mut(&mut buffer.pixels).unwrap()
     }
 }
 
@@ -774,8 +812,8 @@ impl RecordingHandler {
         });
         let old = self.send_buffer.last_sent
             .filter(|_| moved)
-            .map(|index| (slot - 1, self.send_buffer.previous[index].clone()));
-        old.into_iter().chain([(slot, self.send_buffer.current.clone())])
+            .map(|index| (slot - 1, self.send_buffer.previous[index].pixels.clone()));
+        old.into_iter().chain([(slot, self.send_buffer.current.pixels.clone())])
     }
 
     // Send send_buffer and record the slot only on success, for real and synthetic frames alike.
@@ -934,10 +972,7 @@ impl RecordingHandler {
             .map_err(|error| format!("Could not read the frame back to the CPU: {error}"))?;
         let row_pitch = frame_buffer.row_pitch() as usize;
         // The BGRA bytes of this VideoEncoder are bottom-up. Margins left after a dimension change are black.
-        pack_bgra_rows(
-            frame_buffer.as_raw_buffer(), row_pitch, valid,
-            target_size, true, self.send_buffer.writable(),
-        )?;
+        self.send_buffer.pack(frame_buffer.as_raw_buffer(), row_pitch, valid, target_size)?;
         drop(frame_buffer);
         // Include first-time staging allocation and readback in startup.
         if self.timeline.is_none() {
@@ -6266,7 +6301,7 @@ pub(crate) mod tests {
         handler.send_buffer.writable().push(1);
         handler.timeline = Some(timeline);
         assert_eq!(handler.encoder_works(), None, "nothing was sent");
-        let sent = handler.send_buffer.current.clone();
+        let sent = handler.send_buffer.current.pixels.clone();
         timeline.record_submission(0, Instant::now());
         handler.timeline = Some(timeline);
         assert_eq!(handler.encoder_works(), None, "the encoder has not read the image");
@@ -7118,7 +7153,7 @@ pub(crate) mod tests {
     fn retained_mp4_audio_callbacks_release_the_video_buffer() {
         let mut handler = idle_handler(EndBoundary::default());
         handler.send_buffer.writable().extend_from_slice(&[0; 4]);
-        let buffer = Arc::downgrade(&handler.send_buffer.current);
+        let buffer = Arc::downgrade(&handler.send_buffer.current.pixels);
         let capture = std::thread::spawn(|| Ok(()));
         let control = CaptureControl::new(capture, Arc::default(), Arc::new(handler.into()));
         let (sink, error_sink) = mp4_audio_callbacks(&control);
@@ -7142,13 +7177,39 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn mp4_margins_stay_black_when_different_sized_frames_return_out_of_order() {
+        let mut buffers = VideoBuffers::default();
+        let mut held = Vec::new();
+        let mut expected = Vec::new();
+        let target = (8, 6);
+        // Recycle full and padded frames out of order. A single remembered
+        // size for the whole pool would leave old pixels in the margins.
+        let sizes = [(8, 6), (4, 3), (4, 3), (4, 3), (8, 6), (8, 3), (4, 6), (4, 6)];
+        for (i, valid) in sizes.into_iter().enumerate() {
+            if i == 2 || i == 4 {
+                held.remove(0);
+            } else if i >= 3 {
+                held.pop();
+            }
+            let source = vec![i as u8 + 1; 40 * 6];
+            pack_bgra_rows(&source, 40, valid, target, true, &mut expected).unwrap();
+            buffers.pack(&source, 40, valid, target).unwrap();
+            held.push((buffers.current.pixels.clone(), expected.clone()));
+            for (frame, reference) in &held {
+                assert_eq!(frame.as_slice(), reference, "frame {i}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn queued_video_is_immutable_and_only_released_storage_is_recycled() {
         let mut buffers = VideoBuffers::default();
         let mut consumer = Vec::new();
         for i in 0..VideoBuffers::MAX_PREVIOUS {
             assert!(buffers.has_spare());
             buffers.writable().resize(4, i as u8);
-            consumer.push(buffers.current.clone());
+            consumer.push(buffers.current.pixels.clone());
             buffers.writable();
         }
         assert!(!buffers.has_spare());
@@ -7163,7 +7224,7 @@ pub(crate) mod tests {
         assert!(!buffers.has_spare());
         drop(repeat);
         assert!(buffers.has_spare());
-        let pending = buffers.current.clone();
+        let pending = buffers.current.pixels.clone();
         assert_eq!(pending.as_slice(), [99; 4]);
         assert_eq!(buffers.writable().as_ptr(), released);
         assert!(!buffers.has_spare());
@@ -7178,7 +7239,7 @@ pub(crate) mod tests {
         let mut consumer = Vec::new();
         for slot in 0..VideoBuffers::MAX_PREVIOUS {
             handler.send_buffer.writable().push(slot as u8);
-            consumer.push(handler.send_buffer.current.clone());
+            consumer.push(handler.send_buffer.current.pixels.clone());
             handler.send_buffer.writable();
             timeline.record_submission(slot as u128, base);
         }
@@ -7200,7 +7261,7 @@ pub(crate) mod tests {
         }
         let state = running(handler.timeline.unwrap());
         assert_eq!(state.final_slots(base + Duration::from_secs(1)), [Some(59), None]);
-        assert_eq!(handler.send_buffer.current.as_slice(), [59]);
+        assert_eq!(handler.send_buffer.current.pixels.as_slice(), [59]);
         let released = consumer.remove(2).as_ptr();
         assert!(handler.send_buffer.has_spare());
 
