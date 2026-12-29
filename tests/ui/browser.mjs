@@ -992,6 +992,52 @@ for (const [name, key, init, stored] of [
   });
 }
 
+const hotkeyKeyA = { key: "a", code: "KeyA", keyCode: 65, ctrlKey: true };
+for (const [platform, moment] of [["Win32", "down"], ["Linux x86_64", "release"]]) {
+  await test(`a new hotkey is registered on key ${moment} on ${platform}`, async () => {
+    await click(gear());
+    const button = find(".hotkey-capture");
+    await click(button);
+    keyEvent(button, "keydown", "a", hotkeyKeyA);
+    // A key that is still down repeats on X11 and would start a recording through the new hotkey.
+    keyEvent(button, "keydown", "a", { ...hotkeyKeyA, repeat: true });
+    await settle();
+    assert(mock.calls.includes("apply_hotkey") === (moment === "down"),
+      `The hotkey was ${moment === "down" ? "not registered" : "registered"} while its key was down`);
+    keyEvent(button, "keyup", "a", hotkeyKeyA);
+    await settle();
+    assert(mock.calls.filter((call) => call === "apply_hotkey").length === 1 && mock.settings.hotkey === "Ctrl+KeyA",
+      `Stored ${mock.settings.hotkey}`);
+  }, { setup: () => { mock.platform = platform; } });
+}
+
+await test("a second combination pressed before the first key is released is ignored on Linux", async () => {
+  await click(gear());
+  const button = find(".hotkey-capture");
+  await click(button);
+  keyEvent(button, "keydown", "a", hotkeyKeyA);
+  keyEvent(button, "keydown", "b", { key: "b", code: "KeyB", keyCode: 66, ctrlKey: true });
+  keyEvent(button, "keyup", "b", { key: "b", code: "KeyB", keyCode: 66, ctrlKey: true });
+  await settle();
+  assert(!mock.calls.includes("apply_hotkey"), "A hotkey was registered while the first key was down");
+  keyEvent(button, "keyup", "a", hotkeyKeyA);
+  await settle();
+  assert(mock.calls.filter((call) => call === "apply_hotkey").length === 1 && mock.settings.hotkey === "Ctrl+KeyA",
+    `Stored ${mock.settings.hotkey}`);
+}, { setup: () => { mock.platform = "Linux x86_64"; } });
+
+await test("a hotkey capture cancelled while the key is down registers nothing on Linux", async () => {
+  await click(gear());
+  const button = find(".hotkey-capture");
+  await click(button);
+  keyEvent(button, "keydown", "a", hotkeyKeyA);
+  keyEvent(button, "keydown", "Escape", { code: "Escape" });
+  keyEvent(button, "keyup", "a", hotkeyKeyA);
+  await settle();
+  assert(!mock.calls.includes("apply_hotkey") && mock.calls.includes("end_hotkey_capture"),
+    "A cancelled capture registered its hotkey");
+}, { setup: () => { mock.platform = "Linux x86_64"; } });
+
 await test("a virtual key without a hotkey name is refused and capturing goes on", async () => {
   await click(gear());
   await click(find(".hotkey-capture"));

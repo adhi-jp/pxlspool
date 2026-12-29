@@ -253,6 +253,8 @@
   let hotkeyCapture = $state<"idle" | "starting" | "capturing" | "applying">("idle");
   let hotkeyRuleError = $state<"" | "invalidHotkey" | "hotkeyModifierRule">("");
   let hotkeyButton = $state<HTMLButtonElement>();
+  // On Linux a captured hotkey waits here until its key is released.
+  let pendingHotkey: { hotkey: string; code: string } | null = null;
   // Have the backend process capture start, end, and apply in the order they were issued.
   let hotkeyQueue: Promise<unknown> = Promise.resolve();
   // A number for ignoring a stale start result that arrives after a cancel.
@@ -1331,6 +1333,7 @@
 
   // Canceling a pending start also queues an end request behind it, so the backend always reverts.
   async function cancelHotkeyCapture() {
+    pendingHotkey = null;
     if (hotkeyCapture !== "starting" && hotkeyCapture !== "capturing") return;
     const attempt = ++hotkeyAttempt;
     hotkeyCapture = "idle";
@@ -1343,6 +1346,7 @@
   }
 
   async function applyHotkey(hotkey: string, returnFocus: HTMLElement | undefined) {
+    pendingHotkey = null;
     hotkeyAttempt++;
     hotkeyCapture = "applying";
     hotkeyRuleError = "";
@@ -1392,6 +1396,8 @@
       void cancelHotkeyCapture();
       return;
     }
+    // The first combination stands until its key is released, as it does where it is registered at once.
+    if (pendingHotkey) return;
 
     const modifiers: string[] = [];
     if (event.ctrlKey) modifiers.push("Ctrl");
@@ -1417,7 +1423,19 @@
       hotkeyRuleError = "hotkeyModifierRule";
       return;
     }
-    void applyHotkey([...modifiers, code].join("+"), hotkeyButton);
+    const hotkey = [...modifiers, code].join("+");
+    if (linux) {
+      // X11 repeats a key that is still down into a hotkey registered meanwhile, which would
+      // start a recording. Register once the key is up.
+      pendingHotkey = { hotkey, code: event.code };
+      return;
+    }
+    void applyHotkey(hotkey, hotkeyButton);
+  }
+
+  function handleHotkeyKeyup(event: KeyboardEvent) {
+    if (hotkeyCapture !== "capturing" || pendingHotkey?.code !== event.code) return;
+    void applyHotkey(pendingHotkey.hotkey, hotkeyButton);
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
@@ -1964,6 +1982,7 @@
                 bind:this={hotkeyButton}
                 onclick={() => void beginHotkeyCapture()}
                 onkeydown={handleHotkeyKeydown}
+                onkeyup={handleHotkeyKeyup}
                 onblur={() => void cancelHotkeyCapture()}
               >
                 <span id="hotkey-value">
