@@ -224,9 +224,10 @@ is `pxlspool` under the configured videos folder or `~/Videos`.
 If the app cannot read `settings.json`, it starts with the default settings and
 renames the file to `settings.json.broken` when it next saves the settings.
 Settings from v0.3.0 and earlier are moved from `jp.adhi.pxlspool` to
-`app.adhi.pxlspool` at the first start. If you return to v0.3.0 by hand, it may
-use its defaults again, including system audio on. Check the settings before
-recording.
+`app.adhi.pxlspool` at the first start. If settings already exist under the
+new name, the app keeps them even if you later change settings in an older
+version. If you return to v0.3.0 by hand, it may use its defaults again,
+including system audio on. Check the settings before recording.
 
 Recordings can also be started and stopped from the command line (for AI agents and scripts;
 see "CLI" below). Open the app during a CLI recording to stop it with
@@ -359,12 +360,17 @@ recording on Windows might look like this.
   at `end`. In a window recording, a logged key's `key_up` is kept even
   after focus moves away. If Windows does not report a release, for example
   because an elevated window took the focus, the `key_up` is written at the
-  next press of that key. It is missing if there is no such press or if a
-  window recording does not log it.
+  next press of that key if it comes more than 2.5 seconds after the last
+  press or repeat the recorder received for that key. A press at or before
+  that limit is treated as a repeat of the old hold. The `key_up` can be
+  missing if there is no such press or if focus is outside the recorded
+  window and its dialogs at that press.
 - `focus` appears only in window recordings, at 0 ms and on each change.
-  Keys typed while it is `false` are not logged. If the recorder falls more
-  than 50 ms behind, a window recording also skips the delayed keys, because
-  it can no longer tell which app they were typed in.
+  Keys typed while it is `false` are not logged. A press just as the window
+  gets focus back can be missing because the logger must have seen the
+  window focused before the press. If the recorder falls more than 50 ms
+  behind, a window recording also skips the delayed keys, because it can no
+  longer tell which app they were typed in.
 - Only keys are logged, not the text they produce. Text composed with an
   input method (IME) is not recorded.
 
@@ -730,6 +736,10 @@ $r.saved_path
   it is longer or if a pipe error prevents the app from ruling that out.
   In either case it keeps the original WAV and reports its path. Keep it for
   recovery even if the video plays with sound.
+  `Temporary files kept` lists one to three paths when the app cannot move
+  the finished recording to the output path. Keep those files. They may
+  hold the only copy of the recording. The video is in the listed
+  `.tmp.mkv` file or files, and a listed `.tmp.wav` file holds the sound.
   If lossless encoding fails, `Check for temporary files` lists possible
   recovery paths. The app tries to remove an empty video or a WAV with only
   a header. A failure on the first frame can leave just the recorded audio.
@@ -812,6 +822,11 @@ and `ffmpeg -hide_banner -encoders`.
   On earlier builds, starting an H.264 / HEVC recording fails with an error.
   Lossless recording does not need that version.
 - The Windows installers include `ffmpeg.exe` for lossless recording.
+- "Record system audio" is on by default. With it on, a recording needs a
+  default audio output device at startup. Without one, the start fails with
+  `Could not start recording: Could not get the default audio output device`
+  followed by the device error. Disable "Record system audio" or pass
+  `--audio off` to record video alone.
 
 ## Known constraints
 
