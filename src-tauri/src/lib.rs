@@ -9,6 +9,8 @@ macro_rules! log_error {
 #[cfg(windows)]
 mod audio;
 mod disk;
+#[cfg(target_os = "linux")]
+mod ffmpeg_keeper;
 mod hotkey;
 mod i18n;
 mod identifier_migration;
@@ -392,6 +394,10 @@ fn end_before_ffmpeg() {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if ffmpeg_keeper::selected(&arguments) {
+        ffmpeg_keeper::run(&arguments[1..]);
+    }
     if let Some(text) = startup_text(&arguments) {
         let _ = writeln!(std::io::stdout(), "{text}");
         return;
@@ -550,6 +556,14 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn keeper_argument_is_only_recognised_in_first_position() {
+        assert!(ffmpeg_keeper::selected(&["--ffmpeg-keeper".into(), "program".into()]));
+        assert!(!ffmpeg_keeper::selected(&["--version".into(), "--ffmpeg-keeper".into()]));
+        assert!(!ffmpeg_keeper::selected(&[]));
+    }
 
     #[test]
     fn only_help_and_version_print_text_instead_of_launching() {

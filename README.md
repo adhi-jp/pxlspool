@@ -879,9 +879,12 @@ the frames. Check the path reported in the error and try playing the file
 before relying on it, even if the message says `Video saved`.
 
 Closing the GUI waits for FFmpeg to finish. A failed recording can also leave
-a partial file. With FFmpeg 7.1 or later, an MP4 that FFmpeg could not
-finish, for example because the app crashed or was killed, normally stays playable
-except for about the last second. Some players show only its first second.
+a partial file. If the app crashes, is killed or loses the X server, a second
+process named `pxl-keeper`, which runs during each recording, still gives
+FFmpeg up to 10 seconds to finish the file. If that process or FFmpeg is killed
+as well, FFmpeg does not respond, or the power fails, the file stays unfinished.
+With FFmpeg 7.1 or later, an unfinished MP4 normally stays playable except for
+about the last second. Some players show only its first second.
 `ffmpeg -i <file> -c copy <new file>.mp4` turns it into a regular MP4.
 With an older FFmpeg the unfinished file is unplayable.
 

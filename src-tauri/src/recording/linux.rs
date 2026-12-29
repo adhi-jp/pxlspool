@@ -1,11 +1,12 @@
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Seek, Write};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
@@ -19,10 +20,12 @@ use super::{
     StartOrigin,
 };
 use crate::disk;
+use crate::ffmpeg_keeper;
 use crate::x11::{self, Source, TargetWatch};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(20);
+const KEEPER_KILL_WAIT: Duration = Duration::from_millis(500);
 const STALL: Duration = Duration::from_secs(30);
 // A step of the wall clock from this size up interrupts recording. Keep it below the
 // threshold in ffmpeg_command(), where FFmpeg starts to invent timestamps.
@@ -429,7 +432,10 @@ fn start(
                     conclude(&mut child, &mut progress, timeout);
                 }
                 // Also covers pipe failures, an abandoned start and every deadline.
-                let status = kill_and_wait(&mut child);
+                let status = kill_recording(&mut child);
+                let could_not_start = status.as_ref().is_ok_and(|status| {
+                    status.code() == Some(ffmpeg_keeper::START_FAILED)
+                });
                 let saved = progress.active && if codec == Codec::Lossless {
                     lossless_saved(status, &claim.file, Command::new("ffmpeg")).unwrap_or(false)
                 } else {
@@ -438,7 +444,12 @@ fn start(
                 if saved && only_lost_image && !progress.output_failed() {
                     return Ok(());
                 }
-                let detail = if external {
+                let detail = if could_not_start {
+                    if let Some(stderr) = &mut child.stderr {
+                        let _ = progress.drain(stderr);
+                    }
+                    progress.failure(ffmpeg_keeper::START_ERROR)
+                } else if external {
                     detail
                 } else if window && progress.lost_area() {
                     WINDOW_MOVED.into()
@@ -470,33 +481,127 @@ fn spawn_ffmpeg(command: &mut Command, output: &OutputClaim) -> Result<Child, St
         .file
         .try_clone()
         .map_err(|error| format!("Could not create the output file: {error}"))?;
+    let mut keeper;
+    let (command, stdin, error) = if cfg!(test) {
+        // The unit tests check the stand-in encoder as a direct child of this thread.
+        kill_with_this_thread(command);
+        command.stdin(Stdio::piped());
+        (command, None, ffmpeg_keeper::START_ERROR)
+    } else {
+        let error = "Could not run the FFmpeg keeper";
+        let (reader, writer) = io::pipe().map_err(|detail| format!("{error}: {detail}"))?;
+        let stop = writer.try_clone().map_err(|detail| format!("{error}: {detail}"))?;
+        keeper = Command::new("/proc/self/exe");
+        // Only the program and its arguments are passed on to the keeper.
+        keeper.arg0("pxl-keeper").arg(ffmpeg_keeper::ARG).arg(stop.as_raw_fd().to_string())
+            .arg(command.get_program()).args(command.get_args()).stdin(reader);
+        // SAFETY: these calls change only the forked child's signal mask and descriptor flags.
+        unsafe {
+            keeper.pre_exec(move || {
+                ffmpeg_keeper::block_signals()?;
+                if libc::fcntl(stop.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        signal_with_this_thread(&mut keeper, process::Signal::USR2);
+        (&mut keeper, Some(ChildStdin::from(OwnedFd::from(writer))), error)
+    };
     command
         .stdout(stdout)
-        .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         // Ctrl+C in a terminal must reach only the app, which then ends FFmpeg in order.
         .process_group(0);
-    kill_with_this_thread(command);
-    command
-        .spawn()
-        .map_err(|detail| format!("Could not run FFmpeg. Install ffmpeg on PATH: {detail}"))
+    let mut child = command.spawn().map_err(|detail| format!("{error}: {detail}"))?;
+    if stdin.is_some() {
+        child.stdin = stdin;
+    }
+    Ok(child)
 }
 
 // PR_SET_PDEATHSIG tracks the spawning thread. Keep it alive through wait().
-// Nobody is left to end a child that cannot act on SIGTERM, such as an FFmpeg waiting for a
-// stalled audio server, so only SIGKILL is safe.
+// The keeper takes SIGUSR2 so it can finish the file or kill a stalled FFmpeg. Its child and
+// the short probes take SIGKILL because nobody is left to stop them if they stall.
 pub(crate) fn kill_with_this_thread(command: &mut Command) {
+    signal_with_this_thread(command, process::Signal::KILL);
+}
+
+fn signal_with_this_thread(command: &mut Command, signal: process::Signal) {
     let parent = process::getpid();
     // SAFETY: after fork the closure uses only Linux syscalls and allocation-free errors.
     unsafe {
         command.pre_exec(move || {
-            process::set_parent_process_death_signal(Some(process::Signal::KILL))?;
+            process::set_parent_process_death_signal(Some(signal))?;
             if process::getppid() != Some(parent) {
                 return Err(io::Error::from_raw_os_error(libc::ECHILD));
             }
             Ok(())
         });
     }
+}
+
+fn kill_recording(child: &mut Child) -> io::Result<ExitStatus> {
+    if cfg!(test) {
+        return kill_and_wait(child);
+    }
+    let status = stop_keeper(child)?;
+    if let Some(stderr) = child.stderr.as_mut().filter(|_| status.signal().is_some()) {
+        // If the keeper itself was killed, give FFmpeg time to close its output.
+        drain_stderr(stderr, TIMEOUT);
+    }
+    Ok(status)
+}
+
+fn drain_stderr(stderr: &mut (impl Read + AsFd), limit: Duration) {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    use rustix::io::Errno;
+
+    if rustix::io::ioctl_fionbio(&*stderr, true).is_err() {
+        return;
+    }
+    let start = Instant::now();
+    let mut buffer = [0; 8192];
+    while start.elapsed() < limit {
+        match stderr.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = limit.saturating_sub(start.elapsed());
+                let timeout = Timespec {
+                    tv_sec: remaining.as_secs() as i64,
+                    tv_nsec: remaining.subsec_nanos().into(),
+                };
+                let mut fds = [PollFd::new(&*stderr, PollFlags::IN)];
+                match poll(&mut fds, Some(&timeout)) {
+                    Ok(_) | Err(Errno::INTR) => {}
+                    Err(_) => return,
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn stop_keeper(child: &mut Child) -> io::Result<ExitStatus> {
+    if let Some(status) = child.try_wait()? {
+        return Ok(status);
+    }
+    let pid = process::Pid::from_child(child);
+    let _ = process::kill_process(pid, process::Signal::USR1);
+    let deadline = Instant::now() + KEEPER_KILL_WAIT;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(POLL);
+    }
+    let _ = process::kill_process_group(pid, process::Signal::KILL);
+    child.wait()
 }
 
 fn ffmpeg_error(detail: &str, with_audio: bool) -> String {
@@ -521,11 +626,12 @@ fn output_ready(claim: &OutputClaim) -> Result<bool, String> {
     Err(invalid_output(claim))
 }
 
-// Before FFmpeg 7.1 an MP4 is unreadable without the trailer that FFmpeg writes on SIGTERM.
+// Before FFmpeg 7.1 an MP4 needs a trailer. Ask the keeper to end FFmpeg in order.
 // The caller still has to kill and reap the child.
 fn conclude(child: &mut Child, progress: &mut Progress, timeout: Duration) {
     if matches!(child.try_wait(), Ok(None)) {
-        let _ = process::kill_process(process::Pid::from_child(child), process::Signal::TERM);
+        let signal = if cfg!(test) { process::Signal::TERM } else { process::Signal::USR2 };
+        let _ = process::kill_process(process::Pid::from_child(child), signal);
     }
     let deadline = Instant::now() + timeout;
     while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
@@ -757,8 +863,13 @@ impl Progress {
     }
 
     fn diagnostic(&mut self) {
-        if let Some(clock) = &self.clock {
-            let line = String::from_utf8_lossy(&self.pending);
+        let line = String::from_utf8_lossy(&self.pending);
+        if let Some(detail) = line.strip_prefix(ffmpeg_keeper::START_ERROR)
+            .and_then(|line| line.strip_prefix(": "))
+        {
+            // The keeper reports spawn errors before FFmpeg can emit any of its log levels.
+            self.errors.extend_from_slice(detail.as_bytes());
+        } else if let Some(clock) = &self.clock {
             // Zero or more component prefixes come before the level.
             let mut rest = &*line;
             let (level, body) = loop {
@@ -877,6 +988,7 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
     use crate::recording::tests::{claim_output_file, temporary_directory};
     use crate::recording::{time_limit_stop, StopCause};
     use crate::settings::{Audio, Preset, Quality, RecordingOverrides};
@@ -1189,6 +1301,96 @@ mod tests {
         capture.finish().unwrap();
         assert!(clock.end.get().is_some());
         assert_eq!(fs::read(&fixture.0.path).unwrap(), b"videotrailer");
+    }
+
+    #[test]
+    fn a_keeper_spawn_error_is_reported_with_input_logging_enabled() {
+        let fixture = Fixture::new();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", &format!(
+            "printf '%s\\n' '{}: No such file or directory' >&2; exit {}",
+            ffmpeg_keeper::START_ERROR, ffmpeg_keeper::START_FAILED,
+        )]);
+        let result = start(command, &fixture.0, (320, 240), None, Codec::H264, false, Timing {
+            start_deadline: None, timeout: Duration::from_secs(1), stall: STALL, wall_time: SystemTime::now,
+            clock: Some(Clock::default()), low_space: Arc::default(),
+        }, || Ok(()));
+        assert_eq!(result.err().unwrap(),
+            "Could not run FFmpeg. Install ffmpeg on PATH: No such file or directory");
+    }
+
+    #[test]
+    fn draining_stderr_waits_only_until_the_limit_if_a_writer_stays_open() {
+        let (mut reader, writer) = io::pipe().unwrap();
+        let (release, released) = mpsc::channel::<()>();
+        let writer = thread::spawn(move || {
+            // Close the pipe even if a blocking read prevents the test from releasing it.
+            let _ = released.recv_timeout(Duration::from_secs(3));
+            drop(writer);
+        });
+        let limit = Duration::from_millis(50);
+        let start = Instant::now();
+        drain_stderr(&mut reader, limit);
+        let elapsed = start.elapsed();
+        let read = reader.read(&mut [0]);
+        drop(release);
+        writer.join().unwrap();
+        assert!(elapsed >= limit);
+        assert!(elapsed < Duration::from_secs(2));
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn draining_stderr_discards_pending_data_and_returns_at_eof() {
+        let (mut reader, mut writer) = io::pipe().unwrap();
+        writer.write_all(b"pending diagnostic").unwrap();
+        drop(writer);
+        let start = Instant::now();
+        drain_stderr(&mut reader, TIMEOUT);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+    }
+
+    fn keeper_stand_in(script: &str) -> Child {
+        Command::new("/bin/sh").args(["-c", script])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).process_group(0)
+            .spawn().unwrap()
+    }
+
+    #[test]
+    fn stop_keeper_returns_the_status_from_the_usr1_handler() {
+        let mut keeper = keeper_stand_in("trap 'exit 37' USR1; printf 'ready\\n'; read -r _");
+        let mut ready = String::new();
+        BufReader::new(keeper.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+        assert_eq!(ready, "ready\n");
+        assert_eq!(stop_keeper(&mut keeper).unwrap().code(), Some(37));
+    }
+
+    #[test]
+    fn stop_keeper_kills_the_group_after_waiting_for_an_unresponsive_keeper() {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+        let mut keeper = keeper_stand_in(r#"
+            trap '' USR1
+            exec 3<&0
+            (read -r _ <&3) &
+            printf '%s\n' "$!"
+            wait
+        "#);
+        // Hold stdin open so the background child can only exit when signaled.
+        let _stdin = keeper.stdin.take().unwrap();
+        let mut pid = String::new();
+        BufReader::new(keeper.stdout.take().unwrap()).read_line(&mut pid).unwrap();
+        let pid = process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+        let background = process::pidfd_open(pid, process::PidfdFlags::empty()).unwrap();
+
+        let start = Instant::now();
+        let status = stop_keeper(&mut keeper).unwrap();
+        assert!(start.elapsed() >= KEEPER_KILL_WAIT);
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        let mut fds = [PollFd::new(&background, PollFlags::IN)];
+        assert_eq!(poll(&mut fds, Some(&Timespec { tv_sec: 3, tv_nsec: 0 })).unwrap(), 1);
+        assert!(fds[0].revents().contains(PollFlags::IN));
     }
 
     // Stand-ins use the same pipes, descriptor, cancellation and supervisor as FFmpeg.

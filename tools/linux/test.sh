@@ -30,14 +30,17 @@ fi
 
 xmessage -title 'Recording fixture' -geometry 320x180+800+400 'Test frame' &
 fixture=$!
-"$dir/pxlspool" &
-gui=$!
-for _ in {1..100}; do
-  kill -0 "$gui"
-  if cli status | jq -e '.ok and .recording == false' >/dev/null; then break; fi
-  sleep 0.1
-done
-cli status | jq -e '.ok and .recording == false'
+start_gui() {
+  "$dir/pxlspool" &
+  gui=$!
+  for _ in {1..100}; do
+    kill -0 "$gui"
+    if cli status | jq -e '.ok and .recording == false' >/dev/null; then break; fi
+    sleep 0.1
+  done
+  cli status | jq -e '.ok and .recording == false'
+}
+start_gui
 # The fixture window can appear after the app answers.
 for _ in {1..100}; do
   kill -0 "$fixture"
@@ -49,6 +52,28 @@ cli start --max-duration 15 --window-title 'Recording fixture' --codec h264 \
   --fps 30 --audio off --cursor off --output "$work/test.mp4" | jq -e '.ok'
 cli stop | jq -e --arg path "$work/test.mp4" '.ok and .saved_path == $path'
 check_video test.mp4 h264
+
+# When the app is killed, the keeper process still lets FFmpeg finish the file.
+cli start --max-duration 15 --window-title 'Recording fixture' --codec h264 \
+  --fps 30 --audio off --cursor off --output "$work/killed.mp4" | jq -e '.ok'
+sleep 1
+keeper=$(pgrep -P "$gui" -x pxl-keeper)
+encoder=$(pgrep -P "$keeper" -x ffmpeg)
+kill -KILL "$gui"
+wait "$gui" || true
+gui=
+# An ended process can stay listed as a zombie until its new parent collects it.
+alive() { [[ $(ps -o stat= -p "$1") == [!Z]* ]]; }
+for _ in {1..150}; do
+  if ! alive "$keeper" && ! alive "$encoder"; then break; fi
+  sleep 0.1
+done
+if alive "$keeper" || alive "$encoder"; then
+  echo "The recording processes outlived the app" >&2
+  exit 1
+fi
+check_video killed.mp4 h264
+start_gui
 
 # Losing the target ends the recording with an error and keeps the captured video.
 cli start --max-duration 20 --window-title 'Recording fixture' --codec lossless \

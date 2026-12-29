@@ -1,5 +1,6 @@
 import audio from "../../src-tauri/src/audio.rs?raw";
 import disk from "../../src-tauri/src/disk.rs?raw";
+import keeper from "../../src-tauri/src/ffmpeg_keeper.rs?raw";
 import hotkey from "../../src-tauri/src/hotkey.rs?raw";
 import inputLog from "../../src-tauri/src/input_log.rs?raw";
 import inputLogLinux from "../../src-tauri/src/input_log/linux.rs?raw";
@@ -143,7 +144,8 @@ export function checkDiagnostics(assert) {
     translated.includes(errorDetail) && translated.endsWith(linuxPath), "Input log translation lost detail or path");
   assert(localizeDiagnostic(logFailure, "en") === logFailure, "English input log failure changed");
   const launchDetail = `${errorDetail} / ${badMp4}`;
-  const startFfmpegError = fromRust(linux, "Could not run FFmpeg. Install ffmpeg on PATH: {detail}", launchDetail);
+  // The keeper process names the reason and the app appends the detail.
+  const startFfmpegError = `${fromRust(keeper, "Could not run FFmpeg. Install ffmpeg on PATH")}: ${launchDetail}`;
   const linuxRecordingFailure = fromRust(linux, "Recording failed: {detail} / Output reserved. Check the file and retry with another name: {path}", startFfmpegError, linuxPath);
   const linuxAudioError = fromRust(
     linux,
