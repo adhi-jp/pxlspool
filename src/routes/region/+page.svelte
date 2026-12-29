@@ -200,10 +200,12 @@
   }
 
   function drawnSpan(start: number, end: number, limit: number) {
-    const from = clamp(start, 0, limit);
+    const last = lastPosition(limit);
+    // A drag that starts at the last position belongs to the edge as well.
+    const from = start >= last ? limit : clamp(start, 0, limit);
     // Keep the moving edge flush even when the distance is odd.
-    if (end <= 0) return span(0, from >= lastPosition(limit) ? limit : from);
-    if (end >= lastPosition(limit)) return span(limit, from);
+    if (end <= 0) return span(0, from);
+    if (end >= last) return span(limit, from);
     return span(from, clamp(end, 0, limit));
   }
 

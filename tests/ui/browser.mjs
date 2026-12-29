@@ -4038,6 +4038,13 @@ for (const ratio of [1, 1.5, 2]) {
     }, ratio, () => bounds);
   }
 
+  await overlayTest(`region drag that starts at the far corner stays flush with it at ${ratio * 100}% scale`, async () => {
+    // (100, 80) is an even physical point at every tested scale.
+    await drag(last, [100, 80]);
+    const [x, y] = [100 * ratio, 80 * ratio];
+    assertSelection({ x, y, width: width - x, height: height - y }, "from the far corner");
+  }, ratio, () => bounds);
+
   for (const [handle, end, offset, expected] of [
     ["se", last, 3, { x: 102, y: 122, width: width - 102, height: height - 122 }],
     ["nw", first, -3, { x: 0, y: 0, width: 300, height: 280 }],
