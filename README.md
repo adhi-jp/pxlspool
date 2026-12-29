@@ -53,8 +53,8 @@ to open the app window.
 ### Linux x64
 
 The Linux x64 build is tested on Ubuntu 24.04. Download
-`pxlspool-0.5.0-linux-x64.tar.gz` and `SHA256SUMS` from the
-[same release](https://github.com/adhi-jp/pxlspool/releases/tag/v0.5.0).
+`pxlspool-0.5.1-linux-x64.tar.gz` and `SHA256SUMS` from the
+[same release](https://github.com/adhi-jp/pxlspool/releases/tag/v0.5.1).
 In the download directory, install the runtime dependencies and check the archive.
 
 ```sh
@@ -65,8 +65,8 @@ sha256sum --check --ignore-missing SHA256SUMS
 Once the Linux archive reports `OK`, extract it and start the app.
 
 ```sh
-tar -xzf pxlspool-0.5.0-linux-x64.tar.gz
-cd pxlspool-0.5.0-linux-x64
+tar -xzf pxlspool-0.5.1-linux-x64.tar.gz
+cd pxlspool-0.5.1-linux-x64
 ./pxlspool
 ```
 
@@ -213,8 +213,8 @@ On Windows, a lossless recording cannot start if the drive reports less than
 Audio is 48 kHz stereo, recorded as AAC in MP4 and as FLAC (lossless) in MKV.
 On Windows, lossless recording normally writes both tracks into the MKV as
 it records. It also keeps a temporary WAV for recovery. If the live audio
-pipe falls more than about 12 seconds behind, "Processing…" can take longer
-while the app combines the saved video with the WAV.
+queue fills up, "Processing…" can take longer while the app combines the
+saved video with the WAV.
 
 Settings changes are saved immediately, except for the video bitrate and the
 save folder, which are saved with "Apply" or Enter. The Linux edition keeps its own settings in
@@ -222,7 +222,7 @@ save folder, which are saved with "Apply" or Enter. The Linux edition keeps its 
 `~/.config/app.adhi.pxlspool/settings.json`). Its default output directory
 is `pxlspool` under the configured videos folder or `~/Videos`.
 If the app cannot read `settings.json`, it starts with the default settings and
-renames the file to `settings.json.broken` when it next saves the settings.
+keeps the original contents in `settings.json.broken` when it next saves the settings.
 Settings from v0.3.0 and earlier are moved from `jp.adhi.pxlspool` to
 `app.adhi.pxlspool` at the first start. If the move and the fallback copy
 both fail, the app reads the old file when it can and saves changes under
