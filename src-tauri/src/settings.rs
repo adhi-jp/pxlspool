@@ -215,7 +215,7 @@ pub struct SettingsState {
 
 impl SettingsState {
     pub fn new(path: PathBuf) -> Self {
-        Self::with_reader(path, |path| fs::read(path))
+        Self::with_reader(path, crate::identifier_migration::read_settings)
     }
 
     fn with_reader(path: PathBuf, mut read: impl FnMut(&Path) -> io::Result<Vec<u8>>) -> Self {
@@ -255,7 +255,7 @@ enum LoadError {
 }
 
 pub fn load(path: &Path) -> Settings {
-    load_from(|| fs::read(path)).unwrap_or_default()
+    load_from(|| crate::identifier_migration::read_settings(path)).unwrap_or_default()
 }
 
 fn load_from(mut read: impl FnMut() -> io::Result<Vec<u8>>) -> Result<Settings, LoadError> {

@@ -224,7 +224,9 @@ is `pxlspool` under the configured videos folder or `~/Videos`.
 If the app cannot read `settings.json`, it starts with the default settings and
 renames the file to `settings.json.broken` when it next saves the settings.
 Settings from v0.3.0 and earlier are moved from `jp.adhi.pxlspool` to
-`app.adhi.pxlspool` at the first start. If settings already exist under the
+`app.adhi.pxlspool` at the first start. If the move and the fallback copy
+both fail, the app reads the old file when it can and saves changes under
+the new name. If settings already exist under the
 new name, the app keeps them even if you later change settings in an older
 version. If you return to v0.3.0 by hand, it may use its defaults again,
 including system audio on. Check the settings before recording.

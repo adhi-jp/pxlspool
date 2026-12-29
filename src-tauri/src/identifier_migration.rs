@@ -10,6 +10,21 @@ use crate::settings::SETTINGS_FILE_NAME;
 
 const OLD_IDENTIFIER: &str = "jp.adhi.pxlspool";
 
+// The update check runs before migration. Even afterwards a move and
+// its fallback copy can both fail while the old file is still readable.
+pub(crate) fn read_settings(path: &Path) -> io::Result<Vec<u8>> {
+    match fs::read(path) {
+        Err(error) if path.ends_with(SETTINGS_FILE_NAME)
+            && matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+            let Some(base) = path.parent().and_then(Path::parent) else {
+                return Err(error);
+            };
+            fs::read(base.join(OLD_IDENTIFIER).join(SETTINGS_FILE_NAME))
+        }
+        result => result,
+    }
+}
+
 // Only what the web engine created is listed, because the user can save recordings in this folder.
 #[cfg(windows)]
 const WEBVIEW_ENTRIES: &[&str] = &["EBWebView"];
@@ -105,7 +120,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     const IDENTIFIER: &str = "test.pxlspool";
-    const OLD_SETTINGS: &[u8] = br#"{"fps":30}"#;
+    const OLD_SETTINGS: &[u8] = br#"{"fps":30,"with_audio":false,"auto_update":false}"#;
     const NEW_SETTINGS: &[u8] = br#"{"fps":60}"#;
 
     fn temporary_base(label: &str) -> PathBuf {
@@ -239,6 +254,34 @@ mod tests {
     }
 
     #[test]
+    fn failed_migration_keeps_old_choices_until_the_first_save_to_the_new_path() {
+        let base = temporary_base("migration-fallback");
+        let old = settings_path(&base, OLD_IDENTIFIER);
+        let new = settings_path(&base, IDENTIFIER);
+        write_file(&old, OLD_SETTINGS);
+        // The update check reads the settings before migration.
+        let before = crate::settings::load(&new);
+        let temporary = base.join(IDENTIFIER).join(format!("{SETTINGS_FILE_NAME}.tmp"));
+        fs::create_dir_all(&temporary).unwrap();
+        let refused = refuse_moving(&old);
+        move_settings(&base, IDENTIFIER);
+        assert!(!new.exists());
+        let state = crate::settings::SettingsState::new(new.clone());
+        let mut settings = state.get();
+        assert!(!settings.with_audio && !before.auto_update);
+        drop(refused);
+        fs::remove_dir(temporary).unwrap();
+        settings.fps = 60;
+        state.persist(&settings).unwrap();
+        assert_eq!(fs::read(&old).unwrap(), OLD_SETTINGS);
+        assert_eq!(crate::settings::load(&new), settings);
+        // A present but malformed file follows normal recovery, not the old version.
+        fs::write(&new, b"{").unwrap();
+        assert_eq!(crate::settings::load(&new), crate::settings::Settings::default());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn old_settings_stay_when_the_new_folder_cannot_be_created() {
         let base = temporary_base("migration-blocked");
         write_file(&settings_path(&base, OLD_IDENTIFIER), OLD_SETTINGS);
@@ -249,6 +292,7 @@ mod tests {
         let old = settings_path(&base, OLD_IDENTIFIER);
         assert_eq!(fs::read(old).unwrap(), OLD_SETTINGS);
         assert!(base.join(IDENTIFIER).is_file());
+        assert!(!crate::settings::load(&settings_path(&base, IDENTIFIER)).with_audio);
         fs::remove_dir_all(base).unwrap();
     }
 
