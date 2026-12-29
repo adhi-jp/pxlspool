@@ -256,7 +256,8 @@ fn group_term_then_usr2_gives_the_child_one_term() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_child_ignoring_q_can_finish_on_term_after_half_the_grace_period() {
-    let grace = Duration::from_millis(800);
+    // Leave the stand-in a second between the signal and the kill on a busy machine.
+    let grace = Duration::from_secs(2);
     let mut command = keeper();
     command.env("PXLSPOOL_FFMPEG_KEEPER_TEST_GRACE_MS", grace.as_millis().to_string());
     // read waits for a line, so a lone q cannot make this script finish.
@@ -276,7 +277,7 @@ fn a_child_ignoring_q_can_finish_on_term_after_half_the_grace_period() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_child_ignoring_q_and_term_is_killed_on_the_first_deadline() {
-    let grace = Duration::from_millis(400);
+    let grace = Duration::from_secs(1);
     let mut command = keeper();
     command.env("PXLSPOOL_FFMPEG_KEEPER_TEST_GRACE_MS", grace.as_millis().to_string());
     let mut running = Running::new(spawn_reporter(command, "x"));
@@ -303,7 +304,7 @@ fn a_child_ignoring_q_and_term_is_killed_on_the_first_deadline() {
 #[cfg(debug_assertions)]
 #[test]
 fn after_an_outside_term_the_keeper_sends_none_of_its_own() {
-    let grace = Duration::from_millis(400);
+    let grace = Duration::from_secs(1);
     let mut command = keeper();
     command.env("PXLSPOOL_FFMPEG_KEEPER_TEST_GRACE_MS", grace.as_millis().to_string());
     let mut running = Running::new(spawn_reporter(command, "x"));

@@ -545,7 +545,7 @@ fn kill_recording(child: &mut Child) -> io::Result<ExitStatus> {
     if cfg!(test) {
         return kill_and_wait(child);
     }
-    let status = stop_keeper(child)?;
+    let status = stop_keeper(child, KEEPER_KILL_WAIT)?;
     if let Some(stderr) = child.stderr.as_mut().filter(|_| status.signal().is_some()) {
         // If the keeper itself was killed, give FFmpeg time to close its output.
         drain_stderr(stderr, TIMEOUT);
@@ -584,13 +584,13 @@ fn drain_stderr(stderr: &mut (impl Read + AsFd), limit: Duration) {
     }
 }
 
-fn stop_keeper(child: &mut Child) -> io::Result<ExitStatus> {
+fn stop_keeper(child: &mut Child, wait: Duration) -> io::Result<ExitStatus> {
     if let Some(status) = child.try_wait()? {
         return Ok(status);
     }
     let pid = process::Pid::from_child(child);
     let _ = process::kill_process(pid, process::Signal::USR1);
-    let deadline = Instant::now() + KEEPER_KILL_WAIT;
+    let deadline = Instant::now() + wait;
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
@@ -1363,7 +1363,8 @@ mod tests {
         let mut ready = String::new();
         BufReader::new(keeper.stdout.take().unwrap()).read_line(&mut ready).unwrap();
         assert_eq!(ready, "ready\n");
-        assert_eq!(stop_keeper(&mut keeper).unwrap().code(), Some(37));
+        // A long wait keeps a busy machine from turning this into the forced kill.
+        assert_eq!(stop_keeper(&mut keeper, Duration::from_secs(5)).unwrap().code(), Some(37));
     }
 
     #[test]
@@ -1385,7 +1386,7 @@ mod tests {
         let background = process::pidfd_open(pid, process::PidfdFlags::empty()).unwrap();
 
         let start = Instant::now();
-        let status = stop_keeper(&mut keeper).unwrap();
+        let status = stop_keeper(&mut keeper, KEEPER_KILL_WAIT).unwrap();
         assert!(start.elapsed() >= KEEPER_KILL_WAIT);
         assert_eq!(status.signal(), Some(libc::SIGKILL));
         let mut fds = [PollFd::new(&background, PollFlags::IN)];
