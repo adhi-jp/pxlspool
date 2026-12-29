@@ -435,7 +435,7 @@ fn start(
                 } else {
                     has_index_and_media(&claim.file).unwrap_or(false)
                 };
-                if saved && only_lost_image {
+                if saved && only_lost_image && !progress.output_failed() {
                     return Ok(());
                 }
                 let detail = if external {
@@ -855,6 +855,13 @@ impl Progress {
             .any(|line| line.contains("Cannot get the image data") && line.contains(" error_code:8 "))
     }
 
+    fn output_failed(&self) -> bool {
+        let errors = String::from_utf8_lossy(&self.errors);
+        ["Error writing trailer", "Error closing file", "Error muxing a packet"]
+            .iter()
+            .any(|error| errors.contains(error))
+    }
+
     fn failure(&mut self, reason: &str) -> String {
         if !self.pending.is_empty() {
             self.consume(b"\n");
@@ -1144,6 +1151,23 @@ mod tests {
         assert!(clock.failure.get().is_none());
         assert_eq!(progress.frames, 7);
         assert_eq!(progress.failure("exit"), "exit: short probe\nfailed\nclosed");
+    }
+
+    #[test]
+    fn output_failure_requires_a_write_or_close_diagnostic() {
+        for (diagnostic, failed) in [
+            ("Error writing trailer: File too large", true),
+            ("Error closing file: Input/output error", true),
+            ("Error muxing a packet", true),
+            ("Input/output error", false),
+            ("No space left on device", false),
+            ("Cannot get the image data event_error: response_type:0 error_code:8 ", false),
+            ("Failed to query xcb pointer", false),
+        ] {
+            let mut progress = Progress { clock: Some(Clock::default()), ..Progress::default() };
+            progress.consume(format!("[error] {diagnostic}\n").as_bytes());
+            assert_eq!(progress.output_failed(), failed, "{diagnostic}");
+        }
     }
 
     #[test]
@@ -1680,16 +1704,20 @@ mod tests {
     fn a_window_that_closes_before_ffmpeg_reads_the_stop_request_does_not_fail_the_recording() {
         const LOST: &str = "Failed to query xcb pointer";
         const TRAILER: &str = r"printf '\000\000\000\011moovX'";
-        for (name, after_stop, window_closed, message, trailer, fails) in [
-            ("pointer", true, true, LOST, TRAILER, false),
-            ("geometry", true, true, "Failed to get xcb geometry", TRAILER, false),
-            ("without a cursor", true, true, "Failed to translate xcb geometry", TRAILER, false),
-            ("image", true, true, "Cannot get the image data event_error: response_type:0 error_code:9 ", TRAILER, false),
-            ("minimized", true, false, "Cannot get the image data event_error: response_type:0 error_code:8 ", TRAILER, false),
-            ("no stop request", false, true, LOST, TRAILER, true),
-            ("window still there", true, false, LOST, TRAILER, true),
-            ("other error", true, true, "malloc failed", TRAILER, true),
-            ("no trailer", true, true, LOST, ":", true),
+        for (name, after_stop, window_closed, message, trailer, fails, assert_saved) in [
+            ("pointer", true, true, LOST, TRAILER, false, false),
+            ("geometry", true, true, "Failed to get xcb geometry", TRAILER, false, false),
+            ("without a cursor", true, true, "Failed to translate xcb geometry", TRAILER, false, false),
+            ("image", true, true, "Cannot get the image data event_error: response_type:0 error_code:9 ", TRAILER, false, false),
+            ("minimized", true, false, "Cannot get the image data event_error: response_type:0 error_code:8 ", TRAILER, false, false),
+            ("no stop request", false, true, LOST, TRAILER, true, false),
+            ("window still there", true, false, LOST, TRAILER, true, false),
+            ("other error", true, true, "malloc failed", TRAILER, true, false),
+            ("no trailer", true, true, LOST, ":", true, false),
+            ("trailer write failed", true, true, "Failed to query xcb pointer\n\
+                [out#0/mp4 @ 0x6f] [error] Error writing trailer: File too large", TRAILER, true, true),
+            ("file close failed", true, true, "Failed to query xcb pointer\n\
+                [out#0/mp4 @ 0x6f] [error] Error closing file: File too large", TRAILER, true, true),
         ] {
             let fixture = Fixture::new();
             let clock = Clock::default();
@@ -1727,8 +1755,11 @@ mod tests {
             while !after_stop && !capture.supervision_ended.load(Ordering::Acquire) {
                 thread::sleep(POLL);
             }
-            let result = capture.finish().map_err(|failure| failure.detail);
+            let result = capture.finish();
             assert_eq!(result.is_err(), fails, "{name}: {result:?}");
+            if assert_saved {
+                assert!(result.unwrap_err().saved, "{name}");
+            }
             drop(peer);
         }
     }
