@@ -170,6 +170,22 @@ for (const lastPollRecording of [false, true]) {
   });
 }
 
+await test("a finalization of a recording the window never saw shows processing", async () => {
+  const button = find(".record-button");
+  startMockRecording();
+  const result = completeMockRecording({ saved_path: savedFile, saved_by_hotkey: true });
+  mock.handlers.set("recording_status", () => ({ ...idle, finalizing: true }));
+  await poll();
+  assert(button.disabled && button.textContent.trim() === "Processing…", "An unseen finalization did not show processing");
+  assert(!find(".elapsed") && !find(".hotkey-hint") && !find(".saved"), "Processing showed a timer, a hint or a result");
+
+  mock.handlers.delete("recording_status");
+  assert(same(mock.status, result), "The mock lost the finished recording");
+  await poll();
+  assert(!button.disabled && button.textContent.includes("Start recording") && find(".saved")?.textContent.includes(savedFile),
+    "The finalized recording did not show its result");
+});
+
 await test("a status reply without finalizing keeps the recording display active", async () => {
   const button = find(".record-button");
   await click(button);

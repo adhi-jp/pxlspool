@@ -1559,13 +1559,18 @@ impl RecordingState {
     }
 
     fn poll_gui_status(&self, collect: impl FnOnce(&mut RecordingLifecycle)) -> RecordingStatusReply {
-        let status = self.gui_status();
-        if status.finalizing {
-            return status.clone();
-        }
-        drop(status);
-
-        let mut lifecycle = self.lifecycle();
+        let mut lifecycle = loop {
+            let status = self.gui_status();
+            if status.finalizing {
+                return status.clone();
+            }
+            drop(status);
+            if let Some(lifecycle) = self.try_lifecycle() {
+                break lifecycle;
+            }
+            // The holder of the lock may begin to finalize a recording while we wait.
+            std::thread::sleep(GUI_STATUS_RETRY);
+        };
         collect(&mut lifecycle);
         let reply = RecordingStatusReply { snapshot: lifecycle.snapshot(), finalizing: false };
         *self.gui_status() = reply.clone();
@@ -1648,6 +1653,9 @@ impl RecordingState {
         *stored = target.map(|target| StartTarget::Selected(target, expected_monitor));
     }
 }
+
+// How often a status poll of the window looks again while the life-cycle lock is busy.
+const GUI_STATUS_RETRY: Duration = Duration::from_millis(20);
 
 struct Finalizing<'a>(&'a RecordingState);
 
@@ -3843,6 +3851,33 @@ pub(crate) mod tests {
         assert!(!status.snapshot.status.recording);
         assert!(status.snapshot.status.saved_by_hotkey);
         assert_eq!(status.snapshot.status.saved_path.as_deref(), Some("saved.mp4"));
+    }
+
+    #[test]
+    fn gui_status_waiting_for_the_lock_answers_when_a_finalization_begins() {
+        let state = Arc::new(RecordingState::default());
+        let mut lifecycle = state.lifecycle();
+        let (started, polling) = mpsc::channel();
+        let (send, receive) = mpsc::channel();
+        let poll_state = Arc::clone(&state);
+        let poll = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let _ = send.send(poll_state.poll_gui_status(|_| {}).finalizing);
+        });
+        polling.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            receive.recv_timeout(Duration::from_millis(100)), Err(RecvTimeoutError::Timeout),
+            "expected the poll to wait while the lock is busy without a finalization"
+        );
+        let result = state.finalize_recording(&mut lifecycle, StopCause::Hotkey, || {
+            // Keep the finalization open until the waiting poll has answered.
+            let finalizing = receive.recv_timeout(Duration::from_secs(2));
+            assert_eq!(finalizing, Ok(true), "expected the waiting poll to answer during the finalization");
+            Ok("saved.mp4".to_string())
+        });
+        assert_eq!(result.as_deref(), Ok("saved.mp4"));
+        drop(lifecycle);
+        poll.join().unwrap();
     }
 
     #[test]

@@ -1096,9 +1096,9 @@
 
   function applyRecordingStatus(status: RecordingStatus) {
     if (status.finalizing) {
-      // The snapshot is from the last poll and may predate the recording shown here.
-      recordingFinalizing = recording;
-      if (recordingFinalizing) stopElapsedTimer();
+      // The snapshot is from the last poll and may predate the recording, so it is not applied.
+      recordingFinalizing = true;
+      stopElapsedTimer();
       return false;
     }
     recordingFinalizing = false;
