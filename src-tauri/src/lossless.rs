@@ -1328,11 +1328,37 @@ fn run_writer(
         }
     };
 
+    let write_error = write_video_frames(&shared, &halt_handle, t0, fps, |pixels| stdin.write_all(pixels));
+
+    drop(stdin);
+    let process_error = wait_for_child_timeout(&mut child, "lossless video encode")
+        .and_then(|report| video.check_result(report, Operation::Video))
+        .err();
+    let error = match (write_error, process_error) {
+        (Some(write_error), Some(process_error)) => {
+            Some(format!("{write_error} / {process_error}"))
+        }
+        (Some(error), None) | (None, Some(error)) => Some(error),
+        (None, None) => None,
+    };
+    if let Some(error) = error {
+        report_writer_error(&shared, &halt_handle, error);
+    }
+    Some(video)
+}
+
+fn write_video_frames(
+    shared: &LosslessShared,
+    halt_handle: &AtomicBool,
+    t0: Instant,
+    fps: u32,
+    mut write_frame: impl FnMut(&[u8]) -> io::Result<()>,
+) -> Option<String> {
     let mut frame = WriterFrame::new(t0, fps);
     let mut frame_index = 0_u64;
     let mut stop_at = shared.writer_stop_instant();
     let mut stop_catch_up_frames = 0_u32;
-    let mut catch_up_until = None;
+    let mut catch_up_limit = None;
     // How far the next frame to write was behind the stop time when the stop was first seen.
     // Lag that was made up along the way, such as the lag from waiting for ffmpeg to start, is not included.
     let mut backlog_at_stop = None;
@@ -1358,8 +1384,16 @@ fn run_writer(
             }
             // A slow encoder must leave time to close the file before the stop gives up on it.
             let now = Instant::now();
-            let catch_up_until = *catch_up_until.get_or_insert(now + shared.pace.catch_up);
-            if stop_catch_up_frames >= MAX_STOP_CATCH_UP_FRAMES || now >= catch_up_until {
+            let (max_frames, catch_up_until) = *catch_up_limit.get_or_insert_with(|| {
+                let (frames, time) = if shared.end.reason() == Some(crate::disk::ALMOST_FULL) {
+                    // Leave space for FFmpeg to finish the file.
+                    (fps, Duration::from_secs(1))
+                } else {
+                    (MAX_STOP_CATCH_UP_FRAMES, shared.pace.catch_up)
+                };
+                (frames, now + time)
+            });
+            if stop_catch_up_frames >= max_frames || now >= catch_up_until {
                 uncovered_tail = Some(stop_at.saturating_duration_since(deadline));
                 break;
             }
@@ -1374,8 +1408,8 @@ fn run_writer(
             // image. Later callbacks see the stop and publish nothing.
             drop(shared.publishing());
         }
-        frame.read(&shared, frame_index, deadline, last);
-        if let Err(error) = stdin.write_all(&frame.pixels) {
+        frame.read(shared, frame_index, deadline, last);
+        if let Err(error) = write_frame(&frame.pixels) {
             write_error = Some(format!(
                 "Could not send rawvideo to ffmpeg: {error}"
             ));
@@ -1397,21 +1431,7 @@ fn run_writer(
         shared.record_writer_note(note);
     }
 
-    drop(stdin);
-    let process_error = wait_for_child_timeout(&mut child, "lossless video encode")
-        .and_then(|report| video.check_result(report, Operation::Video))
-        .err();
-    let error = match (write_error, process_error) {
-        (Some(write_error), Some(process_error)) => {
-            Some(format!("{write_error} / {process_error}"))
-        }
-        (Some(error), None) | (None, Some(error)) => Some(error),
-        (None, None) => None,
-    };
-    if let Some(error) = error {
-        report_writer_error(&shared, &halt_handle, error);
-    }
-    Some(video)
+    write_error
 }
 
 // While ffmpeg is behind, late frames carry later screen content, even if the writer catches up before
@@ -3367,6 +3387,83 @@ pub(crate) mod tests {
         );
         let (_, timestamps) = decode_rgb_and_timestamps(&tail.paths.video_path);
         assert_eq!(timestamps.len(), MAX_STOP_CATCH_UP_FRAMES as usize);
+    }
+
+    #[test]
+    fn an_almost_full_stop_caps_catch_up_and_reports_the_unsaved_tail() {
+        const FPS: u32 = 25;
+        for (write_time, expected_catch_up) in [(Duration::ZERO, FPS), (Duration::from_secs(1), 1)] {
+            let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+            let started_at = Instant::now() - Duration::from_secs(4);
+            publish_test_frame(&shared, started_at);
+            let mut written = 0;
+            let error = write_video_frames(&shared, &AtomicBool::new(false), started_at, FPS, |_| {
+                written += 1;
+                if written == 1 {
+                    // Request the stop while the first write is in flight.
+                    let stop_at = shared.end.end(Instant::now(), Some(crate::disk::ALMOST_FULL));
+                    shared.end.end(stop_at, None);
+                } else if written == 2 && !write_time.is_zero() {
+                    thread::sleep(write_time);
+                }
+                Ok(())
+            });
+            assert_eq!(error, None, "expected all attempted writes to finish");
+            let stop_at = shared.writer_stop_instant().expect("expected the first write to latch the stop");
+            assert_eq!(
+                written - 1, expected_catch_up,
+                "unexpected number of catch-up frames with a first catch-up write of {write_time:?}"
+            );
+            let skipped = stop_at - frame_deadline(started_at, u64::from(written), FPS);
+            let expected = format!("the last {:.1} seconds were not saved", skipped.as_secs_f64());
+            let note = shared.take_writer_note();
+            assert!(
+                note.as_deref().is_some_and(|note| note.contains(&expected)),
+                "expected the writer note to contain {expected:?}, got {note:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_almost_full_stop_saves_a_small_backlog_without_a_note() {
+        const FPS: u32 = 25;
+        let directory = TestDirectory::new();
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let stop_at = Instant::now();
+        let rgb = publish_test_frame(&shared, stop_at - Duration::from_millis(80));
+        shared.end.end(stop_at, Some(crate::disk::ALMOST_FULL));
+        let mut tail = LosslessTail::start(
+            shared, Arc::new(AtomicBool::new(false)), directory.output(), false, FPS,
+        ).unwrap_or_else(|error| panic!("expected the writer to start, got {error}"));
+        let finished = wait_for_writer(&tail);
+        tail.stop_writer();
+        assert!(finished, "expected the writer to finish, but it was still running");
+        assert_eq!(tail.take_error(), None, "expected FFmpeg to save all due frames");
+        assert_eq!(tail.take_writer_note(), None, "expected no writer note for a small backlog");
+        let (pixels, timestamps) = decode_rgb_and_timestamps(&tail.paths.video_path);
+        assert_eq!(timestamps.len(), 3, "expected all three due frames");
+        assert_eq!(pixels, rgb.repeat(3), "expected the published picture in each frame");
+    }
+
+    #[test]
+    fn an_ordinary_stop_keeps_its_catch_up_budget_when_space_runs_low_later() {
+        const FPS: u32 = 25;
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let started_at = Instant::now() - Duration::from_secs(4);
+        publish_test_frame(&shared, started_at);
+        let mut written = 0;
+        let error = write_video_frames(&shared, &AtomicBool::new(false), started_at, FPS, |_| {
+            written += 1;
+            if written == 1 {
+                let stop_at = shared.end.end(Instant::now(), None);
+                shared.end.end(stop_at, Some(crate::disk::ALMOST_FULL));
+            }
+            Ok(())
+        });
+        assert_eq!(error, None, "expected all attempted writes to finish");
+        let stop_at = shared.writer_stop_instant().expect("expected the first write to latch the stop");
+        let due = (stop_at - started_at).as_millis() / 40 + 1;
+        assert_eq!(written, due, "expected every due frame when the ordinary stop came first");
     }
 
     #[test]
