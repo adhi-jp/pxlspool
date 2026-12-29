@@ -194,6 +194,8 @@ export function checkDiagnostics(assert) {
       `ウィンドウの一覧を取得できませんでした: Connection reset by peer (os error 104): ${x11Timeout}`],
     [linuxRecordingFailure, `録画に失敗しました: FFmpeg を実行できませんでした。ffmpeg をインストールして PATH に追加してください: ${launchDetail} / 出力ファイルを確保しました。ファイルを確認し、別のファイル名でやり直してください: ${linuxPath}`],
     [clockJump, "システムかアプリが一時停止したか、時計が変更されたため、録画を終了しました。"],
+    [fromRust(linux, "Recording failed: {detail} / Video saved: {path}", `${clockJump}: Error closing file: File too large`, linuxPath),
+      `録画に失敗しました: システムかアプリが一時停止したか、時計が変更されたため、録画を終了しました。 ファイルを閉じられませんでした: File too large / 動画の保存先: ${linuxPath}`],
     [fromRust(linux, "Recording failed: {detail} / Video saved: {path}", clockJump, linuxPath), `録画に失敗しました: システムかアプリが一時停止したか、時計が変更されたため、録画を終了しました。 / 動画の保存先: ${linuxPath}`],
     [linuxFailure(stall), "FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください: FFmpeg による映像の記録が止まりました。システムの時計が戻されたか、音声の入力元が停止した可能性があります"],
     [linuxFailure(`${stall}: ${ffmpegDetail}`), `FFmpeg が失敗しました。X11 キャプチャー、fd 出力、選択したコーデックを確認してください: FFmpeg による映像の記録が止まりました。システムの時計が戻されたか、音声の入力元が停止した可能性があります: ${ffmpegDetail}`],

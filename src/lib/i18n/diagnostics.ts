@@ -90,6 +90,9 @@ const exactMessages = new Map([
 
 // These prefixes introduce opaque OS, library, or path details.
 const detailLabels = new Map([
+  ["Error writing trailer", "ファイルの末尾情報を書き込めませんでした"],
+  ["Error closing file", "ファイルを閉じられませんでした"],
+  ["Error muxing a packet", "パケットを多重化できませんでした"],
   ["Could not create the settings folder", "設定フォルダーを作成できませんでした"],
   ["Could not convert the settings to JSON", "設定を JSON に変換できませんでした"],
   ["Could not save the settings", "設定を保存できませんでした"],
@@ -188,6 +191,12 @@ function localizeMessage(message: string, unwrap = true): string {
   const boundary = message.indexOf(": ");
   if (boundary >= 0) {
     const prefix = message.slice(0, boundary);
+    // A target or clock failure can be followed by FFmpeg's output error.
+    const cause = exactMessages.get(prefix);
+    const detail = message.slice(boundary + 2);
+    if (unwrap && cause && /^Error (?:writing trailer|closing file|muxing a packet)(?::|$)/.test(detail)) {
+      return `${cause} ${localizeMessage(detail, false)}`;
+    }
     const label = detailLabels.get(prefix);
     if (label !== undefined) return label + message.slice(boundary);
     const wrapper = unwrap ? wrapperLabels.get(prefix) : undefined;

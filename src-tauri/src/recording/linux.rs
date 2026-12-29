@@ -60,7 +60,7 @@ impl ActiveCapture {
         self.worker.is_finished()
     }
 
-    // For the stop cause only. Status polling still waits for the worker to finish recovery.
+    // Recovery may still be running. Only collect the result after is_finished().
     pub(super) fn supervision_ended(&self) -> bool {
         self.supervision_ended.load(Ordering::Acquire)
     }
@@ -432,7 +432,14 @@ fn start(
                     conclude(&mut child, &mut progress, timeout);
                 }
                 // Also covers pipe failures, an abandoned start and every deadline.
-                let status = kill_recording(&mut child);
+                let status = kill_recording(&mut child, &mut progress);
+                // The encoder can report a trailer error between the last poll and exit.
+                if let Some(stderr) = &mut child.stderr {
+                    if rustix::io::ioctl_fionbio(&*stderr, true).is_ok() {
+                        let _ = progress.drain(stderr);
+                    }
+                }
+                progress.finish_line();
                 let could_not_start = status.as_ref().is_ok_and(|status| {
                     status.code() == Some(ffmpeg_keeper::START_FAILED)
                 });
@@ -441,13 +448,11 @@ fn start(
                 } else {
                     has_index_and_media(&claim.file).unwrap_or(false)
                 };
-                if saved && only_lost_image && !progress.output_failed() {
+                let output_error = progress.output_error();
+                if saved && only_lost_image && output_error.is_none() {
                     return Ok(());
                 }
                 let detail = if could_not_start {
-                    if let Some(stderr) = &mut child.stderr {
-                        let _ = progress.drain(stderr);
-                    }
                     progress.failure(ffmpeg_keeper::START_ERROR)
                 } else if external {
                     detail
@@ -455,6 +460,10 @@ fn start(
                     WINDOW_MOVED.into()
                 } else {
                     ffmpeg_error(&detail, with_audio)
+                };
+                let detail = match output_error {
+                    Some(error) if !detail.contains(&error) => format!("{detail}: {error}"),
+                    _ => detail,
                 };
                 return Err(Failure { detail, saved });
             }
@@ -541,19 +550,19 @@ fn signal_with_this_thread(command: &mut Command, signal: process::Signal) {
     }
 }
 
-fn kill_recording(child: &mut Child) -> io::Result<ExitStatus> {
+fn kill_recording(child: &mut Child, progress: &mut Progress) -> io::Result<ExitStatus> {
     if cfg!(test) {
         return kill_and_wait(child);
     }
     let status = stop_keeper(child, KEEPER_KILL_WAIT)?;
     if let Some(stderr) = child.stderr.as_mut().filter(|_| status.signal().is_some()) {
         // If the keeper itself was killed, give FFmpeg time to close its output.
-        drain_stderr(stderr, TIMEOUT);
+        drain_stderr(stderr, TIMEOUT, progress);
     }
     Ok(status)
 }
 
-fn drain_stderr(stderr: &mut (impl Read + AsFd), limit: Duration) {
+fn drain_stderr(stderr: &mut (impl Read + AsFd), limit: Duration, progress: &mut Progress) {
     use rustix::event::{poll, PollFd, PollFlags, Timespec};
     use rustix::io::Errno;
 
@@ -565,7 +574,7 @@ fn drain_stderr(stderr: &mut (impl Read + AsFd), limit: Duration) {
     while start.elapsed() < limit {
         match stderr.read(&mut buffer) {
             Ok(0) => return,
-            Ok(_) => {}
+            Ok(n) => progress.consume(&buffer[..n]),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 let remaining = limit.saturating_sub(start.elapsed());
@@ -966,17 +975,22 @@ impl Progress {
             .any(|line| line.contains("Cannot get the image data") && line.contains(" error_code:8 "))
     }
 
-    fn output_failed(&self) -> bool {
-        let errors = String::from_utf8_lossy(&self.errors);
-        ["Error writing trailer", "Error closing file", "Error muxing a packet"]
-            .iter()
-            .any(|error| errors.contains(error))
+    fn output_error(&self) -> Option<String> {
+        String::from_utf8_lossy(&self.errors).lines().find_map(|line| {
+            ["Error writing trailer", "Error closing file", "Error muxing a packet"]
+                .iter()
+                .find_map(|error| line.find(error).map(|start| line[start..].trim().to_string()))
+        })
     }
 
-    fn failure(&mut self, reason: &str) -> String {
+    fn finish_line(&mut self) {
         if !self.pending.is_empty() {
             self.consume(b"\n");
         }
+    }
+
+    fn failure(&mut self, reason: &str) -> String {
+        self.finish_line();
         let details = String::from_utf8_lossy(&self.errors);
         if details.trim().is_empty() {
             return reason.into();
@@ -1278,7 +1292,7 @@ mod tests {
         ] {
             let mut progress = Progress { clock: Some(Clock::default()), ..Progress::default() };
             progress.consume(format!("[error] {diagnostic}\n").as_bytes());
-            assert_eq!(progress.output_failed(), failed, "{diagnostic}");
+            assert_eq!(progress.output_error().is_some(), failed, "{diagnostic}");
         }
     }
 
@@ -1330,7 +1344,7 @@ mod tests {
         });
         let limit = Duration::from_millis(50);
         let start = Instant::now();
-        drain_stderr(&mut reader, limit);
+        drain_stderr(&mut reader, limit, &mut Progress::default());
         let elapsed = start.elapsed();
         let read = reader.read(&mut [0]);
         drop(release);
@@ -1341,12 +1355,14 @@ mod tests {
     }
 
     #[test]
-    fn draining_stderr_discards_pending_data_and_returns_at_eof() {
+    fn draining_stderr_keeps_pending_data_and_returns_at_eof() {
         let (mut reader, mut writer) = io::pipe().unwrap();
         writer.write_all(b"pending diagnostic").unwrap();
         drop(writer);
         let start = Instant::now();
-        drain_stderr(&mut reader, TIMEOUT);
+        let mut progress = Progress::default();
+        drain_stderr(&mut reader, TIMEOUT, &mut progress);
+        assert_eq!(progress.failure("exit"), "exit: pending diagnostic");
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(reader.read(&mut [0]).unwrap(), 0);
     }
@@ -1459,6 +1475,41 @@ mod tests {
         done
         test "$action" = q && printf trailer
     "#;
+
+    #[test]
+    fn gui_polls_show_processing_until_recovery_finishes_and_keep_collecting() {
+        let fixture = Fixture::new();
+        let recording = crate::recording::RecordingState::default();
+        let (stop, release) = mpsc::channel();
+        let capture = ActiveCapture {
+            dimensions: (320, 240),
+            stop,
+            worker: thread::spawn(move || {
+                let _ = release.recv();
+                Err("Recovery failed".into())
+            }),
+            supervision_ended: Arc::new(AtomicBool::new(true)),
+            output: Arc::clone(&fixture.0),
+        };
+        recording.lifecycle().session = Some(ActiveSession {
+            input_log: None,
+            capture,
+            started_at: Instant::now(),
+            minimized_on_start: Arc::default(),
+            time_limit: None,
+        });
+        let mut polls = 0;
+        for _ in 0..2 {
+            assert!(recording.poll_gui_status(|_| polls += 1).finalizing);
+        }
+        assert_eq!(polls, 2);
+        let reply = recording.poll_gui_status(|lifecycle| {
+            let result = stop_session(lifecycle.session.take().unwrap());
+            lifecycle.retain_completion(&result, StopCause::Manual);
+        });
+        assert!(!reply.finalizing);
+        assert!(reply.snapshot.status.error.unwrap().contains("Recovery failed"));
+    }
 
     #[test]
     fn a_recording_that_started_before_the_next_poll_blocks_the_region_picker() {
@@ -1934,6 +1985,7 @@ mod tests {
             ("image", true, true, "Cannot get the image data event_error: response_type:0 error_code:9 ", TRAILER, false, false),
             ("minimized", true, false, "Cannot get the image data event_error: response_type:0 error_code:8 ", TRAILER, false, false),
             ("no stop request", false, true, LOST, TRAILER, true, false),
+            ("target and write failure", false, true, "Error writing trailer: File too large", TRAILER, true, true),
             ("window still there", true, false, LOST, TRAILER, true, false),
             ("other error", true, true, "malloc failed", TRAILER, true, false),
             ("no trailer", true, true, LOST, ":", true, false),
@@ -1981,7 +2033,12 @@ mod tests {
             let result = capture.finish();
             assert_eq!(result.is_err(), fails, "{name}: {result:?}");
             if assert_saved {
-                assert!(result.unwrap_err().saved, "{name}");
+                let failure = result.unwrap_err();
+                assert!(failure.saved, "{name}");
+                assert_eq!(failure.detail.matches("File too large").count(), 1, "{name}: {failure:?}");
+                if !after_stop {
+                    assert!(failure.detail.contains(x11::WINDOW_UNAVAILABLE));
+                }
             }
             drop(peer);
         }
@@ -2000,6 +2057,24 @@ mod tests {
         drop(peer);
         let error = failure(&fixture, capture);
         assert!(error.contains(x11::WINDOW_UNAVAILABLE), "{error}");
+    }
+
+    #[test]
+    fn recovery_preserves_a_final_write_error_without_a_newline() {
+        let fixture = Fixture::new();
+        let jumped = Arc::new(AtomicBool::new(false));
+        let changed = Arc::clone(&jumped);
+        let capture = fixture.run_with_clock(Codec::H264, r#"
+            trap 'printf "[error] Error closing file: File too large" >&2; exit 255' TERM
+            printf video; printf 'frame=1\n' >&2
+            while :; do sleep 0.05 & wait; done"#, STALL, move || {
+                UNIX_EPOCH + Duration::from_secs(if changed.load(Ordering::Acquire) { 31 } else { 0 })
+            }).unwrap();
+        jumped.store(true, Ordering::Release);
+        let error = failure(&fixture, capture);
+        assert!(error.contains(CLOCK_JUMPED), "{error}");
+        assert_eq!(error.matches("Error closing file: File too large").count(), 1, "{error}");
+        assert!(error.contains("Output reserved"), "{error}");
     }
 
     #[test]

@@ -1574,6 +1574,12 @@ impl RecordingState {
         collect(&mut lifecycle);
         let reply = RecordingStatusReply { snapshot: lifecycle.snapshot(), finalizing: false };
         *self.gui_status() = reply.clone();
+        // Recovery runs on the Linux capture worker. Keep the cached flag clear
+        // for the next poll to collect the result once the worker exits.
+        #[cfg(target_os = "linux")]
+        if lifecycle.session.as_ref().is_some_and(|s| s.capture.supervision_ended()) {
+            return RecordingStatusReply { finalizing: true, ..reply };
+        }
         reply
     }
 
