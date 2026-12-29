@@ -1461,6 +1461,26 @@ mod tests {
     "#;
 
     #[test]
+    fn a_recording_that_started_before_the_next_poll_blocks_the_region_picker() {
+        let fixture = Fixture::new();
+        let recording = crate::recording::RecordingState::default();
+        let region = crate::region::RegionState::default();
+        recording.lifecycle().session = Some(ActiveSession {
+            input_log: None,
+            capture: fixture.run(UNTIL_STOP).unwrap(),
+            started_at: Instant::now(),
+            minimized_on_start: Arc::default(),
+            time_limit: None,
+        });
+        let refused = recording.begin_region_selection(&region).is_err();
+        stop_session(recording.lifecycle().session.take().unwrap()).unwrap();
+        assert!(refused);
+        assert!(!region.is_selecting());
+        let _selection = recording.begin_region_selection(&region).unwrap();
+        assert!(region.is_selecting());
+    }
+
+    #[test]
     fn expired_cli_deadline_prevents_spawning_the_encoder() {
         let fixture = Fixture::new();
         let result = start(

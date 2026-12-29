@@ -1623,6 +1623,23 @@ impl RecordingState {
         crate::region::Guide::update_idle(&mut lifecycle.guide, target.as_ref().and_then(StartTarget::selection));
     }
 
+    pub(crate) fn begin_region_selection(
+        &self,
+        region: &RegionState,
+    ) -> Result<crate::region::Selection, String> {
+        // The window may not know about a hotkey start yet. Publish the
+        // picker under the same lock that the hotkey checks before starting.
+        let mut lifecycle = self.lifecycle();
+        if lifecycle.session.is_some() {
+            return Err("Already recording".into());
+        }
+        self.refuse_start_while_closing()?;
+        let selection = region.begin()?;
+        // Give the compositor time to repaint before taking the snapshot.
+        lifecycle.guide = None;
+        Ok(selection)
+    }
+
     pub(crate) fn refresh_region_guide(&self, region: &RegionState) {
         self.restore_region_guide(&mut self.lifecycle(), region);
     }

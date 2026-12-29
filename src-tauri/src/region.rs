@@ -266,6 +266,8 @@ pub struct RegionState {
     redraw_waiting: AtomicBool,
 }
 
+pub(crate) type Selection = (String, oneshot::Receiver<Option<CaptureRegion>>);
+
 impl RegionState {
     fn session(&self) -> MutexGuard<'_, Option<Session>> {
         match self.session.lock() {
@@ -274,7 +276,7 @@ impl RegionState {
         }
     }
 
-    fn begin(&self) -> Result<(String, oneshot::Receiver<Option<CaptureRegion>>), String> {
+    pub(crate) fn begin(&self) -> Result<Selection, String> {
         let mut session = self.session();
         if session.is_some() {
             return Err("The region selection overlay is already open".to_string());
@@ -414,11 +416,8 @@ pub async fn select_region(
     expected_monitor: Option<ExpectedMonitor>,
 ) -> Result<Option<SelectedRegion>, String> {
     let state = app.state::<RegionState>();
-    let (label, receiver) = state.begin()?;
-    // Remove the confirmed outline before building the picker. In particular,
-    // X11 compositors need time to repaint the pixels beneath the old lines.
     let recording = app.state::<RecordingState>();
-    recording.refresh_region_guide(&state);
+    let (label, receiver) = recording.begin_region_selection(&state)?;
     let monitor = monitor_rect(monitor_index, expected_monitor.as_ref());
     let restore = monitor.is_ok();
     let result = match monitor {
@@ -434,7 +433,11 @@ pub async fn select_region(
                     log_error!("Could not close the region selection window: {error}");
                 }
             }
-            result
+            result.and_then(|rect| {
+                confirm_region(rect, || {
+                    monitor_rect(monitor_index, expected_monitor.as_ref()).map(|(_, size)| size)
+                })
+            })
         }
         Err(error) => Err(error),
     };
@@ -465,6 +468,18 @@ pub async fn select_region(
         width: region.width,
         height: region.height,
     }))
+}
+
+fn confirm_region(
+    rect: Option<CaptureRegion>,
+    current_size: impl FnOnce() -> Result<PhysicalSize<u32>, String>,
+) -> Result<Option<CaptureRegion>, String> {
+    // The overlay still uses the dimensions from when it opened.
+    if let Some(region) = rect {
+        let size = current_size()?;
+        region.check_on_monitor(size.width, size.height)?;
+    }
+    Ok(rect)
 }
 
 // Called by the overlay when the selection ends. A null region means canceled.
@@ -724,6 +739,15 @@ pub(crate) mod tests {
         assert!(state.wait_for_loupe(&next, Duration::ZERO).is_err());
         state.end();
         assert!(state.wait_for_loupe(&next, Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn confirmation_checks_the_current_screen_and_cancel_needs_no_screen() {
+        let rect = CaptureRegion { x: 20, y: 10, width: 80, height: 70 };
+        assert_eq!(confirm_region(Some(rect), || Ok(PhysicalSize::new(100, 80))), Ok(Some(rect)));
+        assert!(confirm_region(Some(rect), || Ok(PhysicalSize::new(99, 80))).is_err());
+        assert!(confirm_region(Some(rect), || Err("disconnected".into())).is_err());
+        assert_eq!(confirm_region(None, || panic!("cancel queried the screen")), Ok(None));
     }
 
     #[test]
