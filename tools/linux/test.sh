@@ -89,6 +89,13 @@ cli status | jq -e --arg path "$work/test.mkv" \
   '.ok and .recording == false and (.error | endswith("Video saved: " + $path))'
 check_video test.mkv utvideo
 
+# Closing before the GUI has shown the target-loss error opens a dialog.
+# Quit through the CLI and test the Close button in a fresh instance.
+cli quit | jq -e '.ok'
+wait "$gui"
+gui=
+start_gui
+
 # The undecorated window's Close button is rendered by the embedded client.
 window=$(timeout 10 xdotool search --sync --onlyvisible --all --pid "$gui" --name '^pxlspool$')
 width=$(xdotool getwindowgeometry --shell "$window" | sed -n 's/^WIDTH=//p')
