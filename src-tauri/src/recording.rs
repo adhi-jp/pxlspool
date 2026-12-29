@@ -1072,7 +1072,10 @@ impl ActiveCapture {
 
     // Whether the recording ended before anyone asked it to. Looks at the clock first.
     fn ended_early(&self) -> bool {
-        self.end_boundary().observe(Instant::now()).is_some()
+        match self {
+            Self::Lossy { .. } => self.end_boundary().observe(Instant::now()).is_some(),
+            Self::Lossless { tail, .. } => tail.ended_early(),
+        }
     }
 
     // The first MP4 frame holds the lock while the encoder is set up.

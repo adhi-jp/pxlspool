@@ -714,7 +714,8 @@ $r.saved_path
   A CLI-only instance forgets them when it exits after 60 idle seconds, but the file
   remains at the `output` path that `start` returned.
   A suspend of 30 seconds or more and an almost full drive also end a recording,
-  with an error. On Linux, losing the capture target is an error too, and so is a
+  with an error. On Windows, so does a lossless encoder that takes no frame for
+  90 seconds. On Linux, losing the capture target is an error too, and so is a
   recording that gets no new video frames for about 30 seconds. Check `status.error`
   before using the file.
 - **When ok:false still leaves a file** on Windows, check `error` in the
@@ -922,6 +923,9 @@ With an older FFmpeg the unfinished file is unplayable.
   If the app paused briefly, the message mentions it. The app also reports
   possible missing screen changes if it had to repeat an image after
   discarding a frame captured at least 2 seconds before the pause.
+  If the encoder takes no frame for 90 seconds, for example because the drive or
+  the audio device stopped responding, the recording ends with an error. The
+  video up to that point is kept if the file can still be finished.
   See "When ok:false still leaves a file" above.
 - **Long lossless recordings with audio** use a temporary 48 kHz, 16-bit stereo
   PCM WAV. Allow about 691 MB per hour for this file in addition to the video.

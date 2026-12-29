@@ -156,6 +156,7 @@ export function checkDiagnostics(assert) {
   const earlyEnds = [
     [fromRust(audio, "The system or the app was suspended"), "システムかアプリが一時停止したため、録画を終了しました。"],
     [fromRust(disk, "The drive for the recording is almost full"), "録画を保存するドライブの空き容量が残りわずかになったため、録画を終了しました。"],
+    [fromRust(lossless, "The video encoder stopped taking frames. The drive or the audio device may have stopped responding"), "映像エンコーダーがフレームを受け取らなくなったため、録画を終了しました。ドライブまたは音声デバイスが応答しなくなった可能性があります。"],
     [fromRust(linux, "The window was moved off the screen, minimized, hidden or made smaller"), "ウィンドウが画面の外に移動したか、最小化、非表示または縮小されたため、録画を終了しました。"],
   ];
   const startLog = (cause) => fromRust(inputLog, "Could not start the input log: {error}", cause);

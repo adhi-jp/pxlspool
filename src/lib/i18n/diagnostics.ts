@@ -36,6 +36,7 @@ const exactMessages = new Map([
   ["The system or the app was suspended, or the clock was changed", "システムかアプリが一時停止したか、時計が変更されたため、録画を終了しました。"],
   ["The system or the app was suspended", "システムかアプリが一時停止したため、録画を終了しました。"],
   ["The drive for the recording is almost full", "録画を保存するドライブの空き容量が残りわずかになったため、録画を終了しました。"],
+  ["The video encoder stopped taking frames. The drive or the audio device may have stopped responding", "映像エンコーダーがフレームを受け取らなくなったため、録画を終了しました。ドライブまたは音声デバイスが応答しなくなった可能性があります。"],
   ["Cannot start lossless recording because the destination drive has less than 64 MB free", "保存先ドライブの空き容量が 64 MB 未満のため、ロスレス録画を開始できません。"],
   ["The window was moved off the screen, minimized, hidden or made smaller", "ウィンドウが画面の外に移動したか、最小化、非表示または縮小されたため、録画を終了しました。"],
   ["H.264 and HEVC recording needs Windows 11 24H2 or later. Choose Lossless instead", "H.264 と HEVC の録画には Windows 11 24H2 以降が必要です。代わりにロスレスを選んでください。"],

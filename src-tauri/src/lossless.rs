@@ -23,6 +23,10 @@ use windows_capture::graphics_capture_api::InternalCaptureControl;
 // If the audio device hangs at stop, FFmpeg gets the end of the sound only after DEVICE_TIMEOUT.
 const FFMPEG_WAIT_TIMEOUT: Duration = DEVICE_TIMEOUT.saturating_add(Duration::from_secs(10));
 const MAX_STOP_CATCH_UP_FRAMES: u32 = 300;
+// Longer than the system usually waits for a drive or a network share before it reports an error,
+// so a destination that answers again in that time does not cost the rest of the recording.
+const ENCODER_STALL_LIMIT: Duration = Duration::from_secs(90);
+const ENCODER_STALLED: &str = "The video encoder stopped taking frames. The drive or the audio device may have stopped responding";
 // If the writer lag at stop, or the lead of an image over its own time, reaches this,
 // the recording is still completed and the user is told.
 const WRITER_LAG_NOTE_THRESHOLD: Duration = Duration::from_secs(2);
@@ -82,6 +86,7 @@ struct LosslessSharedInner {
     frame_received: AtomicBool,
     // FFmpeg has taken the first image.
     frame_written: AtomicBool,
+    write_started: Mutex<Option<Instant>>,
     mailbox: Mutex<FrameMailbox>,
     // Held by a capture callback from its stop check until it has published.
     // Lock order: capture handler, then this, then the short leaf locks below and
@@ -521,6 +526,7 @@ impl LosslessShared {
                 writer_ready: OnceLock::new(),
                 frame_received: AtomicBool::new(false),
                 frame_written: AtomicBool::new(false),
+                write_started: Mutex::new(None),
                 mailbox: Mutex::new(FrameMailbox::default()),
                 publishing: Mutex::new(()),
                 pipeline_error: Mutex::new(None),
@@ -609,6 +615,33 @@ impl LosslessShared {
 
     fn writer_stop_instant(&self) -> Option<Instant> {
         self.end.get().copied()
+    }
+
+    fn ended_early(&self, now: Instant, limit: Duration) -> bool {
+        if self.end.observe(now).is_some() {
+            return true;
+        }
+        // Keep the write current until the decision is latched.
+        let write_started = self.write_started();
+        if write_started.is_some_and(|started| {
+            // Give the writer a fresh interval after a shared pause.
+            let since = self.end.latest_pause().map_or(started, |(_, resume)| started.max(resume));
+            now.saturating_duration_since(since) >= limit
+        }) {
+            self.end.end(now, Some(ENCODER_STALLED));
+        }
+        self.end.get().is_some()
+    }
+
+    fn write_frame(&self, started: Instant, write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        *self.write_started() = Some(started);
+        let result = write();
+        *self.write_started() = None;
+        result
+    }
+
+    fn write_started(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.inner.write_started.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     // For a caller that must not keep the images of an ended recording in memory.
@@ -874,6 +907,10 @@ impl LosslessTail {
 
     pub fn end_boundary(&self) -> &EndBoundary {
         &self.shared.end
+    }
+
+    pub(crate) fn ended_early(&self) -> bool {
+        self.shared.ended_early(Instant::now(), ENCODER_STALL_LIMIT)
     }
 
     // Whether FFmpeg has taken an image, or None while that is still open.
@@ -1415,7 +1452,7 @@ fn write_video_frames(
             drop(shared.publishing());
         }
         frame.read(shared, frame_index, deadline, last);
-        if let Err(error) = write_frame(&frame.pixels) {
+        if let Err(error) = shared.write_frame(Instant::now(), || write_frame(&frame.pixels)) {
             write_error = Some(format!(
                 "Could not send rawvideo to ffmpeg: {error}"
             ));
@@ -3432,6 +3469,128 @@ pub(crate) mod tests {
         assert_eq!(shared.take_error().as_deref(), Some("first callback error"));
         assert_eq!(shared.writer_stop_instant(), Some(first_stop));
         assert!(shared.inner.writer_ready.get().is_some());
+    }
+
+    #[test]
+    fn a_blocked_frame_write_latches_one_encoder_stall() {
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let started_at = Instant::now() - Duration::from_millis(100);
+        publish_test_frame(&shared, started_at);
+        let limit = Duration::from_millis(10);
+        thread::scope(|scope| {
+            let (entered, arrival) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let writer_shared = &shared;
+            let writer = scope.spawn(move || {
+                let mut first = true;
+                write_video_frames(writer_shared, &AtomicBool::new(false), started_at, 30, |_| {
+                    if first {
+                        first = false;
+                        entered.send(()).map_err(io::Error::other)?;
+                        wait.recv_timeout(Duration::from_secs(5)).map_err(io::Error::other)?;
+                    }
+                    Ok(())
+                })
+            });
+            arrival.recv_timeout(Duration::from_secs(5))
+                .expect("expected the writer to enter its first write");
+            let started = shared.write_started().expect("expected an in-flight write, found none");
+            let expired = started + limit + Duration::from_millis(1);
+            assert!(shared.ended_early(expired, limit), "expected an encoder stall, found the recording still active");
+            assert_eq!(shared.end.reason(), Some(ENCODER_STALLED), "expected the encoder stall reason");
+            assert!(shared.ended_early(expired + limit, limit), "expected the stall to remain latched, found the recording active");
+            assert_eq!(shared.end.get(), Some(&expired), "expected the first stall time to remain latched");
+            assert_eq!(shared.end.reason(), Some(ENCODER_STALLED), "expected the first stall reason to remain latched");
+            release.send(()).expect("expected a writer waiting to be released");
+            assert_eq!(writer.join().expect("expected the writer to return"), None, "expected successful frame writes");
+        });
+    }
+
+    #[test]
+    fn a_frame_write_that_finishes_just_before_the_limit_does_not_stall() {
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let started = Instant::now();
+        let limit = Duration::from_millis(10);
+        let result = shared.write_frame(started, || {
+            let before = started + limit - Duration::from_millis(1);
+            assert!(!shared.ended_early(before, limit), "expected an active recording before the limit, found an early end");
+            Ok(())
+        });
+        assert!(result.is_ok(), "expected the frame write to succeed, got {result:?}");
+        shared.ended_early(started + limit, limit);
+        assert_eq!(shared.end.get(), None, "expected no early end after the write completed");
+    }
+
+    #[test]
+    fn slow_writes_that_keep_completing_do_not_stall() {
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let started = Instant::now();
+        publish_test_frame(&shared, started);
+        let limit = Duration::from_millis(10);
+        let write_time = Duration::from_millis(9);
+        for index in 0..3 {
+            let at = started + write_time * index;
+            let result = shared.write_frame(at, || {
+                let ended = shared.ended_early(at + write_time, limit);
+                assert!(!ended, "expected the recording to be active on write {index}, got {:?}", shared.end.reason());
+                Ok(())
+            });
+            assert!(result.is_ok(), "expected frame write {index} to succeed, got {result:?}");
+        }
+    }
+
+    #[test]
+    fn an_encoder_stall_leaves_an_ordinary_stop_alone() {
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let started = Instant::now();
+        let limit = Duration::from_millis(10);
+        let result = shared.write_frame(started, || {
+            let stop_at = shared.end.end(started, None);
+            assert!(shared.ended_early(started + limit, limit), "expected the ordinary stop to be seen, found the recording active");
+            assert_eq!(shared.end.get(), Some(&stop_at), "expected the ordinary stop time to remain latched");
+            assert_eq!(shared.end.reason(), None, "expected the ordinary stop to have no failure reason");
+            Ok(())
+        });
+        assert!(result.is_ok(), "expected the frame write to succeed, got {result:?}");
+    }
+
+    #[test]
+    fn a_shared_pause_is_not_an_encoder_stall() {
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let started = Instant::now();
+        shared.end.observe(started);
+        let limit = Duration::from_millis(10);
+        let result = shared.write_frame(started, || {
+            let resumed = started + Duration::from_secs(1);
+            let ended = shared.ended_early(resumed, limit);
+            assert!(!ended, "expected the recording to resume after the pause, got {:?}", shared.end.reason());
+
+            let woke = resumed + Duration::from_secs(30);
+            assert!(shared.ended_early(woke, limit), "expected a suspend to end the recording, found it active");
+            assert_eq!(shared.end.get(), Some(&resumed), "expected the end before the suspend");
+            assert_eq!(shared.end.reason(), Some("The system or the app was suspended"), "expected the suspend reason");
+            Ok(())
+        });
+        assert!(result.is_ok(), "expected the frame write to succeed, got {result:?}");
+    }
+
+    #[test]
+    fn a_stall_that_goes_on_after_a_pause_is_still_latched() {
+        let shared = LosslessShared::new(Arc::new(OnceLock::new()));
+        let started = Instant::now();
+        shared.end.observe(started);
+        let limit = Duration::from_millis(10);
+        let result = shared.write_frame(started, || {
+            let resumed = started + Duration::from_secs(1);
+            let before = resumed + limit - Duration::from_millis(1);
+            for now in [resumed, before] {
+                assert!(!shared.ended_early(now, limit), "expected a fresh interval after the pause, got {:?}", shared.end.reason());
+            }
+            assert!(shared.ended_early(resumed + limit, limit), "expected a stall one limit after the pause, found the recording active");
+            assert_eq!(shared.end.reason(), Some(ENCODER_STALLED), "expected the encoder stall reason");
+            Ok(())
+        });
+        assert!(result.is_ok(), "expected the frame write to succeed, got {result:?}");
     }
 
     #[test]
