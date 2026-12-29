@@ -205,7 +205,8 @@ await test("a successful stop returns from settings to show the result just once
   await click(gear());
   await poll();
   assert(find(".settings-page"), "A retained save closed settings again");
-});
+  assert(!mock.acknowledgedFailureSerials.length, "A successful recording was acknowledged as a failure");
+}, { setup: () => { mock.status.failure_serial = 1; } });
 
 await test("a stop result preserves focus deliberately moved to the caption", async () => {
   await click(find(".record-button"));
@@ -233,6 +234,38 @@ await test("a failed stop returns from settings to show the recording error", as
   assert(find(".main-view"), "Stop error was hidden in settings");
   assert(find('[role="alert"]')?.textContent === error, "Stop error missing");
   assert(document.activeElement === gear(), "Stop error did not restore navigation focus");
+  const failureSerial = mock.status.failure_serial;
+  assert(same(mock.acknowledgedFailureSerials, [failureSerial]), "Stop did not acknowledge the displayed failure");
+  await poll();
+  assert(same(mock.acknowledgedFailureSerials, [failureSerial]), "A retained failure was acknowledged again");
+
+  const revisedError = "Recording failed: Device disconnected";
+  mock.status = { ...mock.status, error: revisedError };
+  await poll();
+  assert(same(alerts(), [revisedError]), "The changed error was not shown");
+  assert(same(mock.acknowledgedFailureSerials, [failureSerial]), "Changed error text caused a second acknowledgement");
+});
+
+await test("a discarded poll does not acknowledge a recording failure before Stop shows it", async () => {
+  await click(find(".record-button"));
+  const status = deferred();
+  mock.handlers.set("recording_status", () => status.promise);
+  await poll();
+
+  const stop = deferred();
+  mock.handlers.set("stop_recording", () => stop.promise);
+  await click(find(".record-button"));
+  const error = "Recording failed: Device removed";
+  const failed = completeMockRecording({ error });
+  status.resolve(failed);
+  await settle();
+  assert(!alerts().length, "A discarded poll showed a failure during Stop");
+  assert(!mock.acknowledgedFailureSerials.length, "A discarded poll acknowledged a failure");
+
+  stop.resolve(failed);
+  await settle();
+  assert(same(alerts(), [error]), "Stop did not show the failure");
+  assert(same(mock.acknowledgedFailureSerials, [failed.failure_serial]), "Stop did not acknowledge the displayed failure");
 });
 
 await test("a rejected stop keeps the recording stoppable and resumes its timer", async () => {

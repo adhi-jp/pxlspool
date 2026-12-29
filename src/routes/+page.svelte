@@ -383,6 +383,7 @@
   // already belong to a newer action, such as a failed region selection.
   let lastStatusError: string | null = null;
   let lastFailureSerial = 0;
+  const acknowledgedFailureSerials = new Set<number>();
   let enterDown = false;
 
   onMount(() => {
@@ -1129,6 +1130,11 @@
     if (newFailure) {
       failureAnnouncement++;
       errorMessage = nextCompletionError ? "" : status.error ?? "";
+      const failureSerial = status.failure_serial;
+      if (status.error && !acknowledgedFailureSerials.has(failureSerial)) {
+        acknowledgedFailureSerials.add(failureSerial);
+        void tick().then(() => invoke("acknowledge_recording_failure", { failureSerial })).catch(() => {});
+      }
     }
     warningMessage = status.warning ?? "";
     // A whole recording can happen between polls.

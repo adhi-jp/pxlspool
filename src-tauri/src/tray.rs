@@ -295,7 +295,7 @@ pub(crate) fn icon_event(app: &AppHandle, event: TrayIconEvent) {
 pub(crate) fn menu_event(app: &AppHandle, event: MenuEvent) {
     if event.id().0 == SHOW_ITEM {
         restore_unless_closing(app);
-    } else if event.id().0 == EXIT_ITEM && app.state::<RecordingState>().begin_closing().is_some() {
+    } else if event.id().0 == EXIT_ITEM && app.state::<RecordingState>().begin_closing_from_window().is_some() {
         crate::close_app(app, true);
     }
 }

@@ -13,11 +13,13 @@ export const savedFile = "C:\\Videos\\out.mp4";
 // calls keeps command names; invocations also keeps each call's arguments.
 export const mock = {
   calls: [], invocations: [], handlers: new Map(), settings: { ...defaults }, status: { ...idle },
+  acknowledgedFailureSerials: [],
   platform: "Win32", update: null, hotkeyRegistered: false, hotkeyKeyLabel: null,
 };
 export function reset() {
   mock.calls.length = 0;
   mock.invocations.length = 0;
+  mock.acknowledgedFailureSerials.length = 0;
   mock.handlers.clear();
   mock.settings = { ...defaults };
   mock.status = { ...idle };
@@ -77,6 +79,9 @@ export async function invoke(command, args) {
     }];
     case "list_windows": return [{ hwnd: 42, title: "Window" }];
     case "recording_status": return { ...mock.status };
+    case "acknowledge_recording_failure":
+      mock.acknowledgedFailureSerials.push(args.failureSerial);
+      return;
     case "start_recording": return startMockRecording(args.expected);
     case "stop_recording":
       if (args.sessionSerial === mock.status.session_serial && mock.status.recording) {

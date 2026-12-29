@@ -1271,6 +1271,8 @@ pub struct RecordingStatus {
     saved_by_hotkey: bool,
     stopped_by_time_limit: bool,
     warning: Option<String>,
+    #[serde(skip)]
+    completed: bool,
 }
 
 // What ended the recording. Held with the latest result and used to show the status.
@@ -1292,9 +1294,9 @@ struct RecordingLifecycle {
     session_serial: u64,
     // Identical hotkey failures can recur between two GUI polls.
     failure_serial: u64,
+    acknowledged_failure_serial: u64,
     from_cli: bool,
-    // Incremented each time a recording result is retained. Identifies recordings that ended after the app began closing.
-    // Shared with RecordingState so it can be read at the start of closing without waiting for the lock.
+    // Shared with RecordingState so hotkey presses and closing can read it without waiting for the lock.
     completions: Arc<AtomicU64>,
 }
 
@@ -1406,6 +1408,7 @@ impl RecordingLifecycle {
             saved_by_hotkey: cause == StopCause::Hotkey,
             stopped_by_time_limit: cause == StopCause::TimeLimit,
             warning: None,
+            completed: true,
         };
     }
 
@@ -1424,14 +1427,19 @@ impl RecordingLifecycle {
     }
 }
 
+struct Closing {
+    completions: u64,
+    from_window: bool,
+}
+
 pub struct RecordingState {
     lifecycle: Mutex<RecordingLifecycle>,
     hotkey_target: Mutex<Option<StartTarget>>,
     hotkey_busy: AtomicBool,
     // Number of times a recording result has been retained, shared with RecordingLifecycle.
     completions: Arc<AtomicU64>,
-    // Completions at the start of closing. Checked before setup and again before capture.
-    closing_since: OnceLock<u64>,
+    // Set by the first close. Checked before setup and again before capture.
+    closing_since: OnceLock<Closing>,
 }
 
 impl Default for RecordingState {
@@ -1451,12 +1459,20 @@ impl RecordingState {
     // Begin closing the app. Only the first call returns the completions value at that moment.
     // The UI thread also calls this, so it does not wait for the lock held by a stop.
     pub fn begin_closing(&self) -> Option<u64> {
+        self.begin_closing_with_source(false)
+    }
+
+    pub(crate) fn begin_closing_from_window(&self) -> Option<u64> {
+        self.begin_closing_with_source(true)
+    }
+
+    fn begin_closing_with_source(&self, from_window: bool) -> Option<u64> {
         let mut began = false;
-        let since = *self.closing_since.get_or_init(|| {
+        let closing = self.closing_since.get_or_init(|| {
             began = true;
-            self.completions.load(Ordering::SeqCst)
+            Closing { completions: self.completions.load(Ordering::SeqCst), from_window }
         });
-        began.then_some(since)
+        began.then_some(closing.completions)
     }
 
     // Hold the lock through begin_closing so a start cannot slip in after the idle check.
@@ -1503,6 +1519,13 @@ impl RecordingState {
     // The UI can begin closing without the recording lock, including during setup.
     pub(crate) fn is_closing(&self) -> bool {
         self.closing_since.get().is_some()
+    }
+
+    fn acknowledge_failure(&self, failure_serial: u64) {
+        let mut lifecycle = self.lifecycle();
+        if !self.is_closing() {
+            lifecycle.acknowledged_failure_serial = lifecycle.acknowledged_failure_serial.max(failure_serial);
+        }
     }
 
     fn refuse_start_while_closing(&self) -> Result<(), String> {
@@ -2514,6 +2537,11 @@ pub fn recording_status(app: AppHandle, state: State<'_, RecordingState>) -> Sta
     status_snapshot(&app, &state, WindowRestore::Allowed)
 }
 
+#[tauri::command(async)]
+pub fn acknowledge_recording_failure(state: State<'_, RecordingState>, failure_serial: u64) {
+    state.acknowledge_failure(failure_serial);
+}
+
 // When an ended recording is finalized here, the caller decides whether the window may be restored.
 pub(crate) fn status_snapshot(
     app: &AppHandle,
@@ -2955,9 +2983,7 @@ fn toggle_after_press(
     }
 }
 
-// Finalize the recording when the app exits. Both closing the main window and, on sign-out and the like,
-// the event loop ending call this after begin_closing. However many times it is called,
-// only the first call stops the recording.
+// Finalize the recording when the app exits. Only the first call stops the recording.
 pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
     // Taking the lock waits for an ongoing stop_recording to complete finalize before
     // the exit check (so the process does not end during finalize and corrupt the recording).
@@ -2969,14 +2995,18 @@ pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
         lifecycle.retain_completion(&result, cause);
         return result.map(|_| ());
     }
-    // If another stop (button, hotkey, CLI, time limit, and so on) ended the recording after closing
-    // began, return its failure. The window is already hidden, so unless it is returned here,
-    // the failure is not reported. The result of a recording that ended before closing began has
-    // already reached whoever requested the stop, or the window.
-    let Some(&completions_at_close) = state.closing_since.get() else {
+    // The close button and tray Exit can hide the window before it shows a failure.
+    // Report that failure unless the window acknowledged it. Other closes report only
+    // failures from recordings that completed after closing began.
+    let Some(closing) = state.closing_since.get() else {
         return Ok(());
     };
-    if lifecycle.completions.load(Ordering::SeqCst) == completions_at_close {
+    let report_failure = if closing.from_window {
+        lifecycle.failure_serial > lifecycle.acknowledged_failure_serial
+    } else {
+        lifecycle.completions.load(Ordering::SeqCst) != closing.completions
+    };
+    if !lifecycle.status.completed || !report_failure {
         return Ok(());
     }
     match &lifecycle.status.error {
@@ -4112,7 +4142,7 @@ pub(crate) mod tests {
 
         // Quit saw an open app, then the GUI began closing while a start held the lock.
         assert!(!state.is_closing());
-        assert_eq!(state.begin_closing(), Some(0));
+        assert_eq!(state.begin_closing_from_window(), Some(0));
         assert_eq!(state.begin_closing_if_idle_locked(lifecycle), Ok(false));
         assert_eq!(state.begin_closing_if_idle(), Ok(false));
         assert!(state.lifecycle().session.is_some());
@@ -4147,13 +4177,37 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn exit_reports_only_a_failure_from_a_stop_that_ended_after_closing_began() {
+    fn exit_without_a_window_close_reports_only_failures_completed_after_closing_began() {
+        for acknowledged in [false, true] {
+            let state = RecordingState::default();
+            let earlier = Err("Failure before closing".to_string());
+            retain_completion_in(&state, &earlier, StopCause::Manual);
+            if acknowledged {
+                let failure_serial = state.lifecycle().failure_serial;
+                state.acknowledge_failure(failure_serial);
+            }
+            assert_eq!(state.begin_closing(), Some(1));
+            assert_eq!(state.begin_closing_from_window(), None);
+            for _ in 0..2 {
+                assert_eq!(finalize_on_exit(&state), Ok(()));
+            }
+
+            let later = Err("Failure after closing began".to_string());
+            retain_completion_in(&state, &later, StopCause::TimeLimit);
+            for _ in 0..2 {
+                assert_eq!(finalize_on_exit(&state), later.clone().map(|_| ()));
+            }
+        }
+    }
+
+    #[test]
+    fn exit_reports_unacknowledged_failures_before_and_after_closing_began() {
         let state = RecordingState::default();
         let earlier = Err("Failure before closing".to_string());
         retain_completion_in(&state, &earlier, StopCause::Hotkey);
-        state.begin_closing();
-        // The failure of a recording that ended before closing is not an exit failure, even when retained.
-        assert_eq!(finalize_on_exit(&state), Ok(()));
+        assert_eq!(state.begin_closing_from_window(), Some(1));
+        assert_eq!(state.begin_closing(), None);
+        assert_eq!(finalize_on_exit(&state), earlier.map(|_| ()));
 
         let failure = "Recording failed: Failed to mux the audio / Temporary files kept";
         let stopped = Err(failure.to_string());
@@ -4168,10 +4222,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn exit_ignores_a_failure_acknowledged_before_closing() {
+        let state = RecordingState::default();
+        let failure = Err("Recording failed".to_string());
+        retain_completion_in(&state, &failure, StopCause::Manual);
+        let earlier_serial = state.lifecycle().failure_serial;
+        retain_completion_in(&state, &failure, StopCause::Hotkey);
+        let latest_serial = state.lifecycle().failure_serial;
+        state.acknowledge_failure(latest_serial);
+        state.acknowledge_failure(earlier_serial);
+        state.begin_closing_from_window();
+        assert_eq!(finalize_on_exit(&state), Ok(()));
+    }
+
+    #[test]
+    fn exit_reports_a_failure_even_if_acknowledged_after_closing_began() {
+        let state = RecordingState::default();
+        let failure = Err("Recording failed".to_string());
+        retain_completion_in(&state, &failure, StopCause::TimeLimit);
+        let failure_serial = state.lifecycle().failure_serial;
+        state.begin_closing_from_window();
+        state.acknowledge_failure(failure_serial);
+        assert_eq!(finalize_on_exit(&state), failure.map(|_| ()));
+    }
+
+    #[test]
     fn exit_ignores_a_start_error_without_a_stopped_session() {
         let state = RecordingState::default();
-        assert_eq!(state.begin_closing(), Some(0));
+        assert_eq!(state.begin_closing_from_window(), Some(0));
         state.lifecycle().record_start_error("Could not resolve the target".into());
+        assert_eq!(finalize_on_exit(&state), Ok(()));
+    }
+
+    #[test]
+    fn exit_ignores_a_recording_failure_replaced_by_a_start_error() {
+        let state = RecordingState::default();
+        retain_completion_in(&state, &Err("Recording failed".into()), StopCause::Hotkey);
+        state.lifecycle().record_start_error("Could not resolve the target".into());
+        state.begin_closing_from_window();
         assert_eq!(finalize_on_exit(&state), Ok(()));
     }
 
@@ -5622,8 +5710,11 @@ pub(crate) mod tests {
         start_failure.record_start_error(error.into());
         let expected_status = serde_json::to_value(start_failure.snapshot()).unwrap();
 
-        for closing_first in [true, false] {
+        for (from_window, closing_first) in [(false, true), (false, false), (true, false)] {
             let state = RecordingState::default();
+            let begin_closing = || {
+                if from_window { state.begin_closing_from_window() } else { state.begin_closing() }
+            };
             let mut handler = idle_handler(EndBoundary::default());
             handler.record_pipeline_error("encoder rejected startup".into());
             let session = stand_in_session(handler, Path::new("encoder-start-close.mp4"), false);
@@ -5634,7 +5725,7 @@ pub(crate) mod tests {
             lifecycle.session = Some(session);
             let before = HotkeyPress::now(&state, false);
             if closing_first {
-                assert_eq!(state.begin_closing(), Some(0));
+                assert_eq!(begin_closing(), Some(0));
             }
             assert_eq!(lifecycle.confirm_encoder(None), Err(error.to_string()));
             assert!(lifecycle.session.is_none());
@@ -5647,9 +5738,9 @@ pub(crate) mod tests {
             drop(lifecycle);
 
             if !closing_first {
-                assert_eq!(state.begin_closing(), Some(1));
+                assert_eq!(begin_closing(), Some(1));
             }
-            let exit_result = if closing_first { Err(error.to_string()) } else { Ok(()) };
+            let exit_result = if closing_first || from_window { Err(error.to_string()) } else { Ok(()) };
             for _ in 0..2 {
                 assert_eq!(finalize_on_exit(&state), exit_result);
                 assert_eq!(state.completions.load(Ordering::SeqCst), 1);

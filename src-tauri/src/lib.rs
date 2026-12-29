@@ -476,6 +476,7 @@ pub fn run() {
             recording::start_recording,
             recording::stop_recording,
             recording::recording_status,
+            recording::acknowledge_recording_failure,
             recording::set_hotkey_target,
             recording::reveal_in_folder,
             region::select_region,
@@ -506,7 +507,7 @@ pub fn run() {
                 // Even if the region selection window is open, closing the main window exits the app.
                 api.prevent_close();
                 // Only the first close starts the exit. A close during finalization does nothing.
-                if window.state::<RecordingState>().begin_closing().is_some() {
+                if window.state::<RecordingState>().begin_closing_from_window().is_some() {
                     close_app(window.app_handle(), true);
                 }
             }
