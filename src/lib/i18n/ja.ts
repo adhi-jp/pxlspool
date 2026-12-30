@@ -78,9 +78,9 @@ export const ja: Messages = {
   preparingHotkey: "準備中…",
   pressKeys: "キーを入力…",
   resetHotkey: "既定値に戻す",
-  pressKeyCombination: "キーの組み合わせを入力してください（Esc でキャンセル）。反応がない場合は、その組み合わせをほかのアプリが使用している可能性があります。",
+  pressKeyCombination: "キーを単独または組み合わせて押してください（Esc でキャンセル）。反応がない場合は、ほかのアプリが使用している可能性があります。",
   invalidHotkey: "このキーはホットキーに使用できません",
-  hotkeyModifierRule: "Ctrl、Alt、Shift、Win のいずれかが必要です（F13～F24 は単独で使用できます）",
+  hotkeyModifierRule: "このキーは Ctrl、Alt、Shift、Win のいずれかと一緒に押してください",
   autoUpdate: "自動的に更新する",
   autoUpdateHint: (linux) => linux
     ? "GitHub で更新を確認し、次回の起動に向けて準備します。インストール先を更新できない場合はダウンロード先を表示します。"

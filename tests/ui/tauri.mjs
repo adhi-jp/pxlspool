@@ -35,7 +35,10 @@ export function hotkeyStatus() {
 }
 
 // Windows virtual keys that the tests press.
-const keyNames = { 35: "End", 65: "KeyA", 82: "KeyR", 124: "F13", 187: "Equal" };
+const keyNames = {
+  33: "PageUp", 34: "PageDown", 35: "End", 36: "Home", 65: "KeyA", 82: "KeyR",
+  116: "F5", 124: "F13", 187: "Equal",
+};
 
 export function startMockRecording(expected) {
   const { session_serial, failure_serial } = mock.status;

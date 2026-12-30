@@ -1070,6 +1070,25 @@ for (const [name, key, init, stored] of [
 
 const hotkeyKeyA = { key: "a", code: "KeyA", keyCode: 65, ctrlKey: true };
 for (const [platform, moment] of [["Win32", "down"], ["Linux x86_64", "release"]]) {
+  await test(`a bare letter leaves hotkey capture open for F5 on ${platform}`, async () => {
+    await click(gear());
+    await click(find(".hotkey-capture"));
+    await press("r", { code: "KeyR", keyCode: 82 });
+    assert(!mock.calls.includes("apply_hotkey") && find("#hotkey-status").textContent.includes("Ctrl"),
+      "A bare letter should leave capture active with a modifier hint");
+    await press("F5", { code: "F5", keyCode: 116 });
+    assert(mock.settings.hotkey === "F5", `Stored ${mock.settings.hotkey}`);
+  }, { setup: () => { mock.platform = platform; } });
+
+  await test(`navigation keys work alone on ${platform}`, async () => {
+    await click(gear());
+    for (const [code, keyCode] of [["PageUp", 33], ["PageDown", 34], ["Home", 36], ["End", 35]]) {
+      await click(find(".hotkey-capture"));
+      await press(code, { code, keyCode });
+      assert(mock.settings.hotkey === code, `${code} saved as ${mock.settings.hotkey}`);
+    }
+  }, { setup: () => { mock.platform = platform; } });
+
   await test(`a new hotkey is registered on key ${moment} on ${platform}`, async () => {
     await click(gear());
     const button = find(".hotkey-capture");

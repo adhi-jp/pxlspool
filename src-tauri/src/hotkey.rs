@@ -28,7 +28,19 @@ pub(crate) fn parse(value: &str) -> Result<Shortcut, String> {
     if shortcut.mods.is_empty()
         && !matches!(
             shortcut.key,
-            Code::F13
+            Code::F1
+                | Code::F2
+                | Code::F3
+                | Code::F4
+                | Code::F5
+                | Code::F6
+                | Code::F7
+                | Code::F8
+                | Code::F9
+                | Code::F10
+                | Code::F11
+                | Code::F12
+                | Code::F13
                 | Code::F14
                 | Code::F15
                 | Code::F16
@@ -40,9 +52,32 @@ pub(crate) fn parse(value: &str) -> Result<Shortcut, String> {
                 | Code::F22
                 | Code::F23
                 | Code::F24
+                | Code::Home
+                | Code::End
+                | Code::PageUp
+                | Code::PageDown
+                | Code::ArrowUp
+                | Code::ArrowDown
+                | Code::ArrowLeft
+                | Code::ArrowRight
+                | Code::Insert
+                | Code::Delete
+                | Code::Backspace
+                | Code::Pause
+                | Code::PrintScreen
+                | Code::ScrollLock
+                | Code::AudioVolumeDown
+                | Code::AudioVolumeUp
+                | Code::AudioVolumeMute
+                | Code::MediaPlay
+                | Code::MediaPause
+                | Code::MediaPlayPause
+                | Code::MediaStop
+                | Code::MediaTrackNext
+                | Code::MediaTrackPrevious
         )
     {
-        return Err("A hotkey must include Ctrl, Alt, Shift, or Win (F13 to F24 can be used alone)".to_string());
+        return Err("Use Ctrl, Alt, Shift, or Win with this key".to_string());
     }
     Ok(shortcut)
 }

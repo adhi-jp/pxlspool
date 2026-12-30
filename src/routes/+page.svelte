@@ -261,13 +261,13 @@
   // A number for ignoring a stale start result that arrives after a cancel.
   let hotkeyAttempt = 0;
   // KeyboardEvent.code key names that global-hotkey accepts (compared in uppercase).
-  const hotkeyKeyPattern = /^(KEY[A-Z]|DIGIT[0-9]|NUMPAD[0-9]|F([1-9]|1[0-9]|2[0-4]))$/;
-  const hotkeyKeyNames = new Set([
+  const functionKey = /^F([1-9]|1[0-9]|2[0-4])$/;
+  const typingKey = /^(KEY[A-Z]|DIGIT[0-9]|NUMPAD[0-9])$/;
+  const keysNeedingModifier = new Set([
     "BACKQUOTE",
     "BACKSLASH",
     "BRACKETLEFT",
     "BRACKETRIGHT",
-    "PAUSE",
     "COMMA",
     "EQUAL",
     "MINUS",
@@ -275,23 +275,10 @@
     "QUOTE",
     "SEMICOLON",
     "SLASH",
-    "BACKSPACE",
     "CAPSLOCK",
     "ENTER",
     "SPACE",
     "TAB",
-    "DELETE",
-    "END",
-    "HOME",
-    "INSERT",
-    "PAGEDOWN",
-    "PAGEUP",
-    "PRINTSCREEN",
-    "SCROLLLOCK",
-    "ARROWDOWN",
-    "ARROWLEFT",
-    "ARROWRIGHT",
-    "ARROWUP",
     "NUMLOCK",
     "NUMPADADD",
     "NUMPADDECIMAL",
@@ -301,6 +288,22 @@
     "NUMPADMULTIPLY",
     "NUMPADSUBTRACT",
     "ESCAPE",
+  ]);
+  const standaloneKeys = new Set([
+    "BACKSPACE",
+    "DELETE",
+    "END",
+    "HOME",
+    "INSERT",
+    "PAGEDOWN",
+    "PAGEUP",
+    "PAUSE",
+    "PRINTSCREEN",
+    "SCROLLLOCK",
+    "ARROWDOWN",
+    "ARROWLEFT",
+    "ARROWRIGHT",
+    "ARROWUP",
     "AUDIOVOLUMEDOWN",
     "AUDIOVOLUMEUP",
     "AUDIOVOLUMEMUTE",
@@ -1455,11 +1458,12 @@
       if (disposed || attempt !== hotkeyAttempt) return;
     }
     const keyName = code.toUpperCase();
-    if (!hotkeyKeyPattern.test(keyName) && !hotkeyKeyNames.has(keyName)) {
+    const standalone = functionKey.test(keyName) || standaloneKeys.has(keyName);
+    if (!standalone && !typingKey.test(keyName) && !keysNeedingModifier.has(keyName)) {
       hotkeyRuleError = "invalidHotkey";
       return;
     }
-    if (modifiers.length === 0 && !/^F(1[3-9]|2[0-4])$/.test(code)) {
+    if (modifiers.length === 0 && !standalone) {
       hotkeyRuleError = "hotkeyModifierRule";
       return;
     }

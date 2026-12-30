@@ -826,7 +826,10 @@ mod tests {
 
     #[test]
     fn validate_hotkey_boundaries() {
-        for hotkey in ["Ctrl+Alt+R", "F13", "F24", "Super+Shift+S"] {
+        for hotkey in [
+            "Ctrl+Alt+R", "Super+Shift+S", "F1", "F5", "F12", "F13", "F24", "PageUp", "PageDown",
+            "Home", "End", "Insert", "Delete", "ArrowRight", "Pause", "MediaPlayPause",
+        ] {
             let settings = Settings {
                 hotkey: hotkey.to_string(),
                 save_dir: env::temp_dir().to_string_lossy().into_owned(),
@@ -834,7 +837,10 @@ mod tests {
             };
             assert!(validate(&settings).is_ok(), "{hotkey}");
         }
-        for hotkey in ["F5", "F12", "F25", "R", "Ctrl+", "garbage"] {
+        for hotkey in [
+            "F25", "R", "KeyR", "Digit5", "Space", "Numpad1", "Equal", "Enter", "NumLock",
+            "CapsLock", "Tab", "Escape", "Ctrl+", "garbage",
+        ] {
             let settings = Settings {
                 hotkey: hotkey.to_string(),
                 save_dir: env::temp_dir().to_string_lossy().into_owned(),
@@ -858,8 +864,20 @@ mod tests {
     }
 
     #[test]
+    fn load_keeps_single_key_hotkeys() {
+        let path = temporary_settings_path("single-key");
+        for hotkey in ["F5", "PageDown", "Home"] {
+            let settings = Settings { hotkey: hotkey.to_string(), ..Settings::default() };
+            save(&path, &settings).unwrap();
+            let restored = load(&path);
+            fs::remove_file(&path).unwrap();
+            assert_eq!(restored.hotkey, hotkey);
+        }
+    }
+
+    #[test]
     fn load_sanitizes_invalid_hotkey_without_resetting_other_fields() {
-        for hotkey in ["garbage", "Win+Shift+R", "F5"] {
+        for hotkey in ["garbage", "Win+Shift+R", "F25"] {
             let path = temporary_settings_path("invalid-hotkey");
             let mut expected = Settings {
                 codec: Codec::Hevc,

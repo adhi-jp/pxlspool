@@ -229,7 +229,7 @@ export function checkDiagnostics(assert) {
     [fromRust(recording, "The CLI disconnected before recording could start"), "録画の開始前に CLI の接続が切れました。"],
     [`Could not start recording: ${oldWindows}`, `録画を開始できませんでした: ${oldWindowsJa}`],
     [failedSave, `設定を保存できませんでした: ${errorDetail}`],
-    [fromRust(hotkey, "A hotkey must include Ctrl, Alt, Shift, or Win (F13 to F24 can be used alone)"), "Ctrl、Alt、Shift、Win のいずれかが必要です（F13～F24 は単独で使用できます）"],
+    [fromRust(hotkey, "Use Ctrl, Alt, Shift, or Win with this key"), "このキーは Ctrl、Alt、Shift、Win のいずれかと一緒に押してください"],
     [hotkeyInUse, "ホットキーを登録できませんでした: このキーの組み合わせは別のアプリが使用しています。別の組み合わせを選んでください。"],
     [`${hotkeyInUse} / ${register} / No hotkey is currently registered`, "ホットキーを登録できませんでした: このキーの組み合わせは別のアプリが使用しています。別の組み合わせを選んでください。 / ホットキーを登録できませんでした: Ctrl+Shift+F9 / 現在ホットキーは登録されていません。"],
     [hotkeyRecovery, "ホットキーの登録を解除できませんでした: Ctrl+Alt+R / ホットキーを登録できませんでした: Ctrl+Shift+F9 / 現在ホットキーは登録されていません。"],

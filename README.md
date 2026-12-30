@@ -159,8 +159,12 @@ installer is provided.
      window back. "Exit" in the menu closes the app like the close button. Windows may
      put a new icon in the overflow area behind the arrow. The window is not stored
      while you select a recording region.
-   - **Start/stop recording hotkey**: Ctrl+Shift+F9 by default. Press the key button, then
-     press new keys to change it, and "Reset to default" changes it back
+   - **Start/stop recording hotkey**: click the key button and press the new key or
+     combination. Esc cancels. "Reset to default" restores Ctrl+Shift+F9.
+     You can use F1–F24, Home, End, Page Up, Page Down, the arrow keys, Insert,
+     Delete, Backspace, Pause, Print Screen, Scroll Lock, volume and media keys
+     on their own. Other supported keys need Ctrl, Alt, Shift or Win.
+     [Check for conflicts](#hotkey-conflicts) before choosing a key you use elsewhere.
    - **Update automatically** (on by default, see [Automatic updates](#automatic-updates))
 3. "Start recording" or the hotkey (**Ctrl+Shift+F9** by default; it can be changed in the settings)
    starts and stops recording. When the hotkey is enabled and registered, the hint
@@ -837,6 +841,10 @@ Neither platform repairs an unfinished recording after a crash or supports pause
 or microphone recording.
 
 ### Hotkey conflicts
+
+The hotkey works even when another app has focus. For example, if you assign
+Page Down, pressing it may start recording instead of scrolling. Some keys
+are reserved by the system, such as F12 on Windows.
 
 If another app uses the default Ctrl+Shift+F9 or the key you set, pxlspool launches
 without the hotkey. The record button still works and Settings shows the error.
