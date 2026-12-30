@@ -169,10 +169,16 @@ installer is provided.
 3. "Start recording" or the hotkey (**Ctrl+Shift+F9** by default; it can be changed in the settings)
    starts and stops recording. When the hotkey is enabled and registered, the hint
    beside the button shows the start key for a selected target and the stop key
-   while recording. Just after you change targets, the hotkey may still use
-   the previous target. Use the record button to start with the selection shown.
-   If you see "Hotkey target not updated", switch to a different target and
-   then reselect the one you want.
+   while recording. After changing targets, wait for the start hint to return
+   or use the record button immediately. The hotkey starts recording only if
+   the app window confirms the selection. If you see "Hotkey target not updated",
+   refresh the list to retry. You can refresh even if the previous update
+   hasn't finished. Refreshing the same target keeps a pending start.
+   If the app cannot confirm the target within two seconds, it reports that
+   recording did not start. The previous recording's result stays available.
+   Check the target and press the hotkey again. Changing or disabling the
+   hotkey cancels a pending start. You can still stop an active
+   recording with the hotkey even if the app window is unresponsive.
    During recording the summary shows the requested settings for that session,
    including CLI overrides. When idle it shows the saved settings.
    When the CLI started the recording, the target selected in the window is
@@ -548,6 +554,8 @@ pxlspool-cli --help
     - It does not wait for a window that is not open yet. Run `start` again after
       the window appears.
 - `stop`: stops recording, waits for the file to be finalized, and returns the saved path.
+  It also cancels a hotkey start waiting for confirmation. If no recording is
+  running, it returns the previous result or reports an error if none is available.
   ```
   {"ok":true,"saved_path":"C:\\Users\\me\\Videos\\pxlspool\\pxlspool_20261017_103000.mp4","stopped_by_time_limit":false}
   ```

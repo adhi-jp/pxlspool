@@ -1,7 +1,7 @@
 import { mount, unmount, tick } from "svelte";
 import Page from "../../src/routes/+page.svelte";
 import RegionPage from "../../src/routes/region/+page.svelte";
-import { completeMockRecording, failMockStart, hotkeyStatus, idle, mock, reset, savedFile, startMockRecording } from "./tauri.mjs";
+import { applyHotkeyTarget, completeMockRecording, failMockStart, hotkeyStatus, idle, mock, reset, savedFile, startMockRecording } from "./tauri.mjs";
 import { checkDiagnostics, checkSavedVideoPaths } from "./diagnostics.mjs";
 
 // Control the page's real interval callbacks without waiting for wall-clock polls.
@@ -640,6 +640,34 @@ for (const [previous, result] of [
   ["saved recording", { saved_path: savedFile }],
   ["failed recording with a saved video", { error: `Recording failed: Device removed / Video saved: ${savedFile}` }],
 ]) {
+  await test(`a confirmation timeout keeps the ${previous} available`, async () => {
+    startMockRecording();
+    completeMockRecording(result);
+    await poll();
+    const timeout = "Recording did not start because the app did not respond in time. Press the hotkey again";
+    const expected = result.error ? [result.error, timeout] : [timeout];
+    const acknowledgements = [...mock.acknowledgedFailureSerials];
+    for (const request of [1, 2]) {
+      const recovery = find('.error-row [role="alert"]');
+      mock.status = { ...mock.status, failed_confirmation: request, confirmation_error: timeout };
+      await poll();
+      assert(revealButton() && same(alerts(), expected), "Timeout replaced the previous result");
+      if (request === 1 && result.error) {
+        assert(recovery && recovery === find('.error-row [role="alert"]'), "Timeout reannounced the previous failure");
+      }
+      await click(gear());
+      await poll();
+      assert(find(".settings-page"), "A repeated timeout interrupted settings");
+    }
+    assert(same(mock.acknowledgedFailureSerials, acknowledgements), "A timeout acknowledged the old failure again");
+    await click(gear());
+    await click(revealButton());
+    assert(argsOf("reveal_in_folder")[0]?.path === savedFile, "Wrong folder after timeout");
+    startMockRecording();
+    await poll();
+    assert(!alerts().length && !revealButton(), "Previous result survived a new recording");
+  });
+
   await test(`an unchanged status restores the ${previous} after a rejected Start`, async () => {
     startMockRecording();
     completeMockRecording(result);
@@ -838,13 +866,16 @@ await test("a new recording saved to the same path cancels a countdown", async (
   assert(find(".saved")?.textContent.includes("time limit"), "New completion cause was not shown");
 }, withCountdown);
 
-for (const change of ["save", "failure"]) {
+for (const change of ["save", "failure", "confirmation timeout"]) {
   await test(`a ${change} between the countdown status and Start prevents capture`, async () => {
-    const revision = { session_serial: mock.status.session_serial, failure_serial: mock.status.failure_serial };
+    const { session_serial, failure_serial, failed_confirmation } = mock.status;
+    const revision = { session_serial, failure_serial, failed_confirmation };
     mock.handlers.set("start_recording", ({ expected }) => {
       if (change === "save") {
         startMockRecording();
         completeMockRecording({ saved_path: savedFile });
+      } else if (change === "confirmation timeout") {
+        mock.status = { ...mock.status, failed_confirmation: 8, confirmation_error: "Capture failed" };
       } else {
         mock.status = { ...mock.status, error: "Capture failed", failure_serial: revision.failure_serial + 1 };
       }
@@ -1687,10 +1718,14 @@ await test("switching display hides the selected region", async () => {
 function holdHotkeyTargetWrites() {
   const writes = [];
   let applied = hotkeyTarget();
-  mock.handlers.set("set_hotkey_target", ({ target, expectedMonitor }) => {
+  mock.handlers.set("set_hotkey_target", (args) => {
     const write = deferred();
-    writes.push({ target, expectedMonitor, ...write });
-    return write.promise.then(() => { applied = target; });
+    writes.push({ ...args, ...write });
+    return write.promise.then(() => {
+      const reply = applyHotkeyTarget(args);
+      if (reply.applied) applied = args.target;
+      return reply;
+    });
   });
   return { writes, applied: () => applied };
 }
@@ -1715,40 +1750,26 @@ for (const [latestMode, latestTarget] of [
     assert(same(applied(), latestTarget) && writes.length === 2, "The newest target was not applied or retried too soon");
     writes[0].resolve();
     await settle();
-    assert(same(applied(), windowTarget), "The fixture did not apply the older target last");
-    assert(writes.length === 3 && same(writes[2].target, latestTarget), "The overlap did not resend the current target once");
-    assert(same(writes[2].expectedMonitor, expectedMonitor), "The resend paired the target with an earlier expectation");
-
-    if (latestMode === "monitor") {
-      await click(modeRadio("region"));
-      assert(writes.length === 4 && writes[3].target === null, "A new selection waited for the resend");
-      writes[3].resolve();
-      await settle();
-      writes[2].resolve();
-      await settle();
-      assert(writes.length === 5 && writes[4].target === null, "The resend overlapped another selection without repairing it");
-    }
-    const count = writes.length;
-    writes.at(-1).resolve();
-    await settle();
-    assert(applied() === null && writes.length === count && !alerts().length, "The shortcut retained a stale target or kept resending");
+    assert(same(applied(), latestTarget) && writes.length === 2 && !alerts().length,
+      "A late write replaced the latest selection or forced an unnecessary resend");
   });
 }
 
-await test("a rejected hotkey target write still permits repair and only the latest failure is shown", async () => {
+await test("the latest selection retries a revision conflict and reports only its failure", async () => {
   const { writes } = holdHotkeyTargetWrites();
   await click(modeRadio("window"));
   await click(modeRadio("region"));
+  writes[0].resolve();
+  await settle();
   writes[1].resolve();
   await settle();
-  writes[0].reject("An older target failed");
-  await settle();
-  assert(writes.length === 3 && writes[2].target === null && !alerts().length, "The old failure escaped or prevented the resend");
+  assert(writes.length === 3 && writes[2].target === null && !alerts().length, "The latest clear did not retry");
+  assert(writes[2].revision === writes[0].revision + 1, "Retry did not use the current revision");
   assert(!find(".hotkey-hint"), "A pending clear showed a start hint without a target");
   writes[2].reject("The current target could not be set");
   await settle();
-  assert(writes.length === 3 && alerts().length === 1 && alerts()[0].includes("The current target could not be set"), "The resend failure was lost or retried");
-  assert(find(".hotkey-hint").textContent.includes("Hotkey target not updated"), "A failed resend left the start hint");
+  assert(writes.length === 3 && alerts().length === 1 && alerts()[0].includes("The current target could not be set"), "The retry failure was lost");
+  assert(find(".hotkey-hint").textContent.includes("Hotkey target not updated"), "A failed retry left the start hint");
 });
 
 await test("a single hotkey target change does not resend", async () => {
@@ -3026,6 +3047,238 @@ for (const [language, primary] of [["en", "1 (primary) (1920 × 1080)"], ["ja", 
 }
 
 const hotkeyHint = () => find(".hotkey-hint")?.textContent.trim();
+const startChannel = () => argsOf("set_hotkey_target").at(-1).onStart;
+const confirmedStarts = () => argsOf("confirm_hotkey_start").filter(({ accepted }) => accepted);
+
+await test("a transient registration status failure restores the hint without user input", async () => {
+  assert(hotkeyHint() === "Ctrl+Shift+F9 to start", "A lost startup reply left the hotkey hidden");
+  assert(argsOf("end_hotkey_capture").length === 2, "Registration recovery did not stop after one retry");
+}, { setup: () => {
+  mock.handlers.set("end_hotkey_capture", () => {
+    mock.handlers.delete("end_hotkey_capture");
+    return Promise.reject("Missing status");
+  });
+} });
+
+await test("a missing registration reply cannot block a native press and refresh recovers its hint", async () => {
+  assert(!hotkeyHint(), "Unknown registration was advertised");
+  assert(argsOf("end_hotkey_capture").length === 2, "Persistent failure kept retrying");
+  await startChannel().onmessage(11);
+  assert(confirmedStarts()[0]?.request === 11, "Lost status blocked the registered shortcut");
+  mock.handlers.delete("end_hotkey_capture");
+  await click(refreshMonitors());
+  assert(hotkeyHint() === "Ctrl+Shift+F9 to start", "Refresh did not recover the registration");
+  await click(gear());
+  assert(!settingsAlerts().length, "Stale registration failure after recovery");
+}, { setup: () => {
+  mock.hotkeyRegistered = true;
+  mock.handlers.set("end_hotkey_capture", () => Promise.reject("Missing status"));
+} });
+
+for (const outcome of ["success", "failure"]) {
+  const retry = deferred();
+  await test(`turning off the hotkey takes priority over a late registration ${outcome}`, async () => {
+    await click(gear());
+    const checkbox = settingsCheckbox("Enable hotkey");
+    const save = deferred();
+    mock.handlers.set("update_settings", () => save.promise);
+    await click(checkbox);
+    assert(!checkbox.checked && !argsOf("update_settings").length, "Save did not wait for the retry");
+    await startChannel().onmessage(15);
+    assert(!confirmedStarts().length, "Unknown registration overrode Off");
+    if (outcome === "success") retry.resolve(hotkeyStatus());
+    else retry.reject({ message: "Retry failed", status: hotkeyStatus() });
+    await settle();
+    assert(!checkbox.checked && argsOf("update_settings")[0]?.settings.hotkey_enabled === false,
+      "A stale reply reversed the switch");
+    await startChannel().onmessage(16);
+    assert(!confirmedStarts().length, "A stale reply allowed a start during save");
+    mock.settings.hotkey_enabled = false;
+    mock.hotkeyRegistered = false;
+    save.resolve(hotkeyStatus());
+    await settle();
+    assert(!checkbox.checked && !settingsAlerts().length, "The switch did not settle on Off");
+  }, { setup: () => {
+    mock.hotkeyRegistered = true;
+    mock.handlers.set("end_hotkey_capture", () => {
+      mock.handlers.set("end_hotkey_capture", () => retry.promise);
+      return Promise.reject("Missing status");
+    });
+  } });
+}
+
+await test("a registered hotkey works even when the initial settings read fails", async () => {
+  assert(alerts().includes("read failed"), "The settings error disappeared");
+  assert(hotkeyHint() === "F13 to start", "The registered shortcut is missing");
+  await startChannel().onmessage(12);
+  assert(confirmedStarts()[0]?.request === 12, "The settings error blocked a registered key");
+}, { setup: () => {
+  mock.settings.hotkey = "F13";
+  mock.handlers.set("get_settings", () => Promise.reject("read failed"));
+} });
+
+await test("minimizing during a hotkey start does not require another animation frame", async () => {
+  const focused = document.hasFocus;
+  const frame = window.requestAnimationFrame;
+  try {
+    document.hasFocus = () => true;
+    window.requestAnimationFrame = () => 0;
+    startChannel().onmessage(13);
+    assert(!argsOf("confirm_hotkey_start").length, "Skipped the foreground input check");
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await settle();
+    assert(confirmedStarts()[0]?.request === 13, "A hidden window got stuck waiting for a frame");
+    delete document.hidden;
+    const pending = startChannel().onmessage(14);
+    modeRadio("window").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await pending;
+    assert(confirmedStarts().length === 1, "Minimizing overtook a target click");
+    assert(argsOf("confirm_hotkey_start").at(-1)?.accepted === false, "The canceled press would time out");
+  } finally {
+    window.requestAnimationFrame = frame;
+    document.hasFocus = focused;
+    delete document.hidden;
+  }
+});
+
+await test("refresh can recover without waiting for a lost target reply", async () => {
+  const { writes } = holdHotkeyTargetWrites();
+  await click(modeRadio("window"));
+  await click(find(".refresh"));
+  assert(writes.length === 2, "Refresh waited for the lost reply");
+  writes[1].resolve();
+  await settle();
+  assert(hotkeyHint() === "Ctrl+Shift+F9 to start", "The retry did not restore the shortcut");
+  writes[0].reject("Late failure");
+  await settle();
+  assert(!alerts().length && writes.length === 2, "Late failure replaced a successful retry");
+});
+
+await test("a timed-out target write cannot overwrite the refreshed channel", async () => {
+  const { writes, applied } = holdHotkeyTargetWrites();
+  const original = window.setTimeout;
+  let expire;
+  try {
+    window.setTimeout = (fn, delay, ...args) => {
+      if (delay !== 2000) return original(fn, delay, ...args);
+      expire = fn;
+      return 0;
+    };
+    await click(modeRadio("window"));
+  } finally {
+    window.setTimeout = original;
+  }
+  expire();
+  await settle();
+  assert(alerts()[0]?.includes("timed out") && !find(".record-button").disabled, "Missing timeout or button");
+  await click(modeRadio("monitor"));
+  writes[1].resolve();
+  await settle();
+  writes[0].resolve();
+  await settle();
+  assert(!alerts().length && applied().kind === "monitor" && hotkeyHint()?.includes("to start"),
+    "The late write displaced the current monitor");
+});
+
+await test("an old confirmation error cannot disable the refreshed channel", async () => {
+  const reply = deferred();
+  mock.handlers.set("confirm_hotkey_start", () => reply.promise);
+  const pending = startChannel().onmessage(1);
+  await frame();
+  assert(argsOf("confirm_hotkey_start").length === 1, "The first confirmation never started");
+  mock.handlers.delete("confirm_hotkey_start");
+  await click(refreshMonitors());
+  reply.reject("Old error");
+  await pending;
+  await startChannel().onmessage(2);
+  assert(!alerts().length && confirmedStarts().at(-1)?.request === 2,
+    "The old confirmation disabled the replacement channel");
+});
+
+for (const mode of ["monitor", "window", "region"]) {
+  await test(`a same-target ${mode} refresh keeps the hotkey press in progress`, async () => {
+    if (mode !== "monitor") await click(modeRadio(mode));
+    if (mode === "region") {
+      mock.handlers.set("select_region", () => firstRegion);
+      await click(regionButton());
+    }
+    const focused = document.hasFocus;
+    const frame = window.requestAnimationFrame;
+    const frames = [];
+    try {
+      document.hasFocus = () => true;
+      window.requestAnimationFrame = (fn) => frames.push(fn);
+      const pending = startChannel().onmessage(14);
+      await click(find(".refresh"));
+      while (frames.length) frames.shift()(performance.now());
+      await pending;
+      assert(confirmedStarts()[0]?.request === 14, "Refresh lost a pending start");
+    } finally {
+      window.requestAnimationFrame = frame;
+      document.hasFocus = focused;
+    }
+  });
+}
+
+await test("a queued target click cancels a start, and a hidden window can still confirm", async () => {
+  const focused = document.hasFocus;
+  try {
+    document.hasFocus = () => true;
+    const pending = startChannel().onmessage(1);
+    await click(modeRadio("window"));
+    await pending;
+    assert(!confirmedStarts().length, "Start overtook the queued click");
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    startChannel().onmessage(2);
+    assert(confirmedStarts()[0]?.request === 2, "A hidden window waited for a frame");
+  } finally {
+    document.hasFocus = focused;
+    delete document.hidden;
+  }
+});
+
+await test("refresh replaces a broken start channel even with only one monitor", async () => {
+  const previous = startChannel();
+  mock.handlers.set("confirm_hotkey_start", () => Promise.reject("Connection failed"));
+  await previous.onmessage(1);
+  await settle();
+  assert(alerts()[0]?.includes("Connection failed"), "A failed confirmation was not reported");
+  mock.handlers.delete("confirm_hotkey_start");
+  await click(refreshMonitors());
+  assert(!alerts().length && startChannel() !== previous, "Refresh did not replace the broken channel");
+  await startChannel().onmessage(2);
+  assert(confirmedStarts().at(-1)?.request === 2, "The new channel cannot confirm");
+});
+
+await test("only the settled selection can confirm a hotkey start, even after switching back", async () => {
+  const monitor = startChannel();
+  const { writes } = holdHotkeyTargetWrites();
+  await click(modeRadio("window"));
+  const win = startChannel();
+  assert(!hotkeyHint(), "The previous monitor was still advertised");
+  monitor.onmessage(1);
+  win.onmessage(2);
+  await click(modeRadio("monitor"));
+  const newer = startChannel();
+  writes[0].resolve();
+  await settle();
+  newer.onmessage(3);
+  writes[1].resolve();
+  await settle();
+  const retry = startChannel();
+  retry.onmessage(4);
+  assert(!hotkeyHint() && !confirmedStarts().length, "An unsettled write authorized a start");
+  writes[2].resolve();
+  await settle();
+  monitor.onmessage(5);
+  win.onmessage(6);
+  await newer.onmessage(7);
+  await retry.onmessage(8);
+  assert(same(confirmedStarts().map((args) => args.request), [8]), "A stale channel authorized a start");
+});
 
 for (const late of [false, true]) {
   await test(`a hotkey target error ${late ? "after" : "before"} a recording failure preserves both messages`, async () => {
@@ -3083,13 +3336,14 @@ await test("an unselected region hides the start hint and keeps the Stop hint fo
 });
 
 for (const [language, starts, stops, warning, advice] of [
-  ["en", "to start", "to stop", "Hotkey target not updated", "Switch to a different target, then reselect the one you want."],
-  ["ja", "で開始", "で停止", "ホットキーの対象が未更新です", "別の対象に切り替えてから、録画したい対象を選び直してください。"],
+  ["en", "to start", "to stop", "Hotkey target not updated", "Refresh the list to retry, or use the record button."],
+  ["ja", "で開始", "で停止", "ホットキーの対象が未更新です", "一覧を更新して再試行するか、録画ボタンを使ってください。"],
 ]) {
   await test(`a failed target update replaces only the hotkey start hint in ${language}`, async () => {
+    const previous = startChannel();
     const { writes, applied } = holdHotkeyTargetWrites();
     await click(modeRadio("window"));
-    assert(writes.length === 1 && hotkeyHint() === `Ctrl+Shift+F9 ${starts}`, "A pending write changed the hint");
+    assert(writes.length === 1 && !hotkeyHint(), "A pending write advertised Start");
     const error = "Target update rejected";
     const diagnostic = `${advice} ${error}`;
     writes[0].reject(error);
@@ -3097,8 +3351,9 @@ for (const [language, starts, stops, warning, advice] of [
     assert(same(alerts(), [diagnostic]) && hotkeyHint() === warning, "The target failure was not reported");
     assert(applied()?.kind === "monitor", "The fixture did not keep the previous target");
 
-    await click(find(".refresh"));
-    assert(writes.length === 1 && same(alerts(), [diagnostic]) && hotkeyHint() === warning, "Refresh cleared the warning");
+    previous.onmessage(1);
+    startChannel().onmessage(2);
+    assert(!confirmedStarts().length, "A failed update authorized a start");
     const button = find(".record-button");
     await click(button);
     assert(argsOf("start_recording")[0].target.kind === "window" && !alerts().length && hotkeyHint() === `Ctrl+Shift+F9 ${stops}`,
@@ -3106,10 +3361,14 @@ for (const [language, starts, stops, warning, advice] of [
     await click(button);
     assert(same(alerts(), [diagnostic]) && hotkeyHint() === warning, "Stopping cleared the failed target warning");
 
-    await click(modeRadio("monitor"));
-    assert(writes.length === 2 && hotkeyHint() === warning, "A pending reselection cleared the warning");
+    await click(find(".refresh"));
+    assert(writes.length === 2 && writes[1].target.hwnd === 42 && hotkeyHint() === warning,
+      "Refresh did not retry the same window or cleared the warning too soon");
     writes[1].resolve();
     await settle();
+    previous.onmessage(3);
+    await startChannel().onmessage(4);
+    assert(same(confirmedStarts().map((args) => args.request), [4]), "Retry did not enable just the selected window");
     assert(!alerts().length && hotkeyHint() === `Ctrl+Shift+F9 ${starts}`, "The start hint did not return after a successful update");
   }, { setup: () => { mock.settings.language = language; } });
 }
@@ -3177,10 +3436,14 @@ for (const [language, starts, stops] of [["en", "to start", "to stop"], ["ja", "
 }
 
 await test("the action bar names no hotkey that is off", async () => {
+  await startChannel().onmessage(12);
+  assert(!confirmedStarts().length, "A disabled hotkey was authorized");
   assert(!hotkeyHint(), `Hotkey shown: ${hotkeyHint()}`);
 }, { setup: () => { mock.settings.hotkey_enabled = false; } });
 
 await test("the action bar names no hotkey that could not be registered", async () => {
+  await startChannel().onmessage(12);
+  assert(!confirmedStarts().length && argsOf("end_hotkey_capture").length === 1, "A real registration failure was retried or authorized");
   assert(!hotkeyHint(), `Hotkey shown: ${hotkeyHint()}`);
   await click(gear());
   await click([...document.querySelectorAll("button")].find((button) => button.textContent.trim() === "Reset to default"));

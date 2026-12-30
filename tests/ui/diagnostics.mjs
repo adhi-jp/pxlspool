@@ -183,6 +183,8 @@ export function checkDiagnostics(assert) {
     [fromRust(x11, "Only X11 windows can be recorded on XWayland"), "XWayland では X11 ウィンドウを録画できます。"],
     [fromRust(linux, "Resize the two-pixel window before recording lossless video"), "1×2 または 2×1 ピクセルのウィンドウは、サイズを変更してからロスレスで録画してください。"],
     [fromRust(recording, "Select a recording target before using the hotkey"), "ホットキーを使う前に録画対象を選択してください。"],
+    [fromRust(recording, "Could not confirm the hotkey target. Refresh the list and try again"), "ホットキーの録画対象を確認できませんでした。一覧を更新して再試行してください。"],
+    [fromRust(recording, "Recording did not start because the app did not respond in time. Press the hotkey again"), "アプリの応答が遅れたため、録画を開始できませんでした。もう一度ホットキーを押してください。"],
     [fromRust(x11, "The selected X11 window is unavailable. Refresh the window list and select again"), "選択した X11 ウィンドウを利用できません。一覧を更新して選び直してください。"],
     [fromRust(x11, "Could not connect to X11: {error}", errorDetail), `X11 に接続できませんでした: ${errorDetail}`],
     [x11Timeout, x11TimeoutJa],

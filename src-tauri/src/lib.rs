@@ -305,13 +305,11 @@ fn error_dialog(text: &str) -> gtk::MessageDialog {
 }
 
 fn hotkey_handler(app: &tauri::AppHandle, shortcut: &Shortcut, event: ShortcutEvent) {
-    if event.state != ShortcutState::Pressed
-        || !app.state::<hotkey::HotkeyState>().accepts(shortcut)
-    {
-        return;
+    if event.state == ShortcutState::Pressed {
+        if let Some(registration) = app.state::<hotkey::HotkeyState>().registration(shortcut) {
+            recording::toggle_from_hotkey(app, registration);
+        }
     }
-
-    recording::toggle_from_hotkey(app);
 }
 
 // Claims the CLI endpoint before Tauri and settings start. A second launch hands off to the owner.
@@ -484,6 +482,7 @@ pub fn run() {
             recording::recording_status,
             recording::acknowledge_recording_failure,
             recording::set_hotkey_target,
+            recording::confirm_hotkey_start,
             recording::reveal_in_folder,
             region::select_region,
             region::finish_region_select,

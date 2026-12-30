@@ -32,7 +32,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use tauri::UserAttentionType;
-use tauri::{AppHandle, Manager, State};
+use tauri::{ipc::Channel, AppHandle, Manager, State};
 #[cfg(windows)]
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 #[cfg(windows)]
@@ -131,7 +131,7 @@ pub struct WindowInfo {
     pub(crate) process: Option<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum StartTarget {
     Selected(CaptureTarget, Option<ExpectedMonitor>),
     PrimaryMonitor,
@@ -1354,6 +1354,8 @@ struct RecordingLifecycle {
     // Identical hotkey failures can recur between two GUI polls.
     failure_serial: u64,
     acknowledged_failure_serial: u64,
+    // A failed confirmation belongs to a press, not to the completed recording.
+    confirmation_error: Option<(u32, &'static str)>,
     from_cli: bool,
     // Shared with RecordingState so hotkey presses and closing can read it without waiting for the lock.
     completions: Arc<AtomicU64>,
@@ -1364,6 +1366,7 @@ impl RecordingLifecycle {
         RecordingRevision {
             session_serial: self.session_serial,
             failure_serial: self.failure_serial,
+            failed_confirmation: self.confirmation_error.map(|(request, _)| request),
         }
     }
 
@@ -1372,6 +1375,7 @@ impl RecordingLifecycle {
             status: self.status.clone(),
             elapsed_ms: self.session.as_ref().map_or(0, |s| s.recording_started_at().elapsed().as_millis() as u64),
             revision: self.revision(),
+            confirmation_error: self.confirmation_error.map(|(_, message)| message),
             from_cli: self.from_cli,
         }
     }
@@ -1410,6 +1414,7 @@ impl RecordingLifecycle {
         // processing, or finalized an ended session meanwhile, does not begin recording after the finalization.
         state.refuse_start_while_closing()?;
         self.status = RecordingStatus::default();
+        self.confirmation_error = None;
         self.session_settings = None;
         Ok(())
     }
@@ -1444,7 +1449,17 @@ impl RecordingLifecycle {
         targets
     }
 
+    fn record_confirmation_error(&mut self, request: u32, message: &'static str) {
+        if self.status.completed {
+            // Keep the CLI result and its acknowledgement intact until the next start.
+            self.confirmation_error = Some((request, message));
+        } else {
+            self.record_start_error(message.into());
+        }
+    }
+
     fn record_start_error(&mut self, error: String) {
+        self.confirmation_error = None;
         self.failure_serial += 1;
         // Keep the failure in the status so the main window shows it. The held settings stay: a hotkey
         // without a target can fail while an ended session still waits to be finalized.
@@ -1455,6 +1470,7 @@ impl RecordingLifecycle {
     }
 
     fn retain_completion(&mut self, result: &Result<String, String>, cause: StopCause) {
+        self.confirmation_error = None;
         self.completions.fetch_add(1, Ordering::SeqCst);
         if result.is_err() {
             self.failure_serial += 1;
@@ -1494,7 +1510,7 @@ struct Closing {
 pub struct RecordingState {
     lifecycle: Mutex<RecordingLifecycle>,
     gui_status: Mutex<RecordingStatusReply>,
-    hotkey_target: Mutex<Option<StartTarget>>,
+    hotkey_target: Mutex<HotkeyTarget>,
     hotkey_busy: AtomicBool,
     // Number of times a recording result has been retained, shared with RecordingLifecycle.
     completions: Arc<AtomicU64>,
@@ -1662,13 +1678,15 @@ impl RecordingState {
         Ok(lifecycle)
     }
 
-    // The global shortcut can fire before the GUI publishes its initial selection.
-    fn hotkey_start_target(&self) -> Result<StartTarget, String> {
-        match self.hotkey_target.lock() {
-            Ok(target) => target.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
-        .ok_or_else(|| "Select a recording target before using the hotkey".to_string())
+    fn lifecycle_for_cli_stop(&self) -> MutexGuard<'_, RecordingLifecycle> {
+        let lifecycle = self.lifecycle();
+        // Stop also cancels an earlier press still waiting for the GUI, even while idle.
+        self.hotkey_target().invalidate();
+        lifecycle
+    }
+
+    fn hotkey_target(&self) -> MutexGuard<'_, HotkeyTarget> {
+        self.hotkey_target.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     // Keep all changes to native guide windows under the same lock as
@@ -1680,7 +1698,7 @@ impl RecordingState {
         let target = if region.is_selecting() || self.is_closing() {
             None
         } else {
-            self.hotkey_start_target().ok()
+            self.hotkey_target().selection.clone()
         };
         crate::region::Guide::update_idle(&mut lifecycle.guide, target.as_ref().and_then(StartTarget::selection));
     }
@@ -1697,6 +1715,7 @@ impl RecordingState {
         }
         self.refuse_start_while_closing()?;
         let selection = region.begin()?;
+        self.hotkey_target().invalidate();
         // Give the compositor time to repaint before taking the snapshot.
         lifecycle.guide = None;
         Ok(selection)
@@ -1724,12 +1743,41 @@ impl RecordingState {
         }
     }
 
-    pub(crate) fn set_hotkey_target(&self, target: Option<CaptureTarget>, expected_monitor: Option<ExpectedMonitor>) {
-        let mut stored = match self.hotkey_target.lock() {
-            Ok(target) => target,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        *stored = target.map(|target| StartTarget::Selected(target, expected_monitor));
+    pub(crate) fn set_hotkey_target(
+        &self,
+        target: Option<CaptureTarget>,
+        expected_monitor: Option<ExpectedMonitor>,
+        on_start: Option<Channel<u32>>,
+    ) {
+        self.publish_hotkey_target(target, expected_monitor, on_start, None, false);
+    }
+
+    fn publish_hotkey_target(
+        &self,
+        target: Option<CaptureTarget>,
+        expected_monitor: Option<ExpectedMonitor>,
+        on_start: Option<Channel<u32>>,
+        expected_revision: Option<u32>,
+        refresh: bool,
+    ) -> HotkeyTargetReply {
+        let mut stored = self.hotkey_target();
+        // A timed-out write may still arrive after its replacement. Only the
+        // current page selection may retry against the revision we return.
+        if expected_revision.is_some_and(|revision| revision != stored.revision) {
+            return HotkeyTargetReply { revision: stored.revision, applied: false };
+        }
+        let selection = target.map(|target| StartTarget::Selected(target, expected_monitor));
+        if !refresh || stored.selection != selection {
+            stored.invalidate();
+        }
+        stored.selection = selection;
+        stored.revision = stored.revision.wrapping_add(1);
+        let revision = stored.revision;
+        // Dropping a channel calls back into the webview.
+        let previous = std::mem::replace(&mut stored.on_start, on_start);
+        drop(stored);
+        drop(previous);
+        HotkeyTargetReply { revision, applied: true }
     }
 }
 
@@ -1883,7 +1931,7 @@ fn start_recording_internal(
     app: &AppHandle,
 ) -> Result<RecordingTargets, String> {
     let state = app.state::<RecordingState>();
-    // A hotkey press during this start does nothing. A start by the hotkey already holds this.
+    // A hotkey press during this start does nothing.
     let _busy_guard = state
         .hotkey_busy
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2658,6 +2706,7 @@ fn stop_recording_internal(
 pub struct RecordingRevision {
     session_serial: u64,
     failure_serial: u64,
+    failed_confirmation: Option<u32>,
 }
 
 // GUI commands exchange the status and its revision under the same lock.
@@ -2669,6 +2718,7 @@ pub struct StatusSnapshot {
     elapsed_ms: u64,
     #[serde(flatten)]
     revision: RecordingRevision,
+    confirmation_error: Option<&'static str>,
     // The CLI can record another target than the one selected in the GUI.
     from_cli: bool,
 }
@@ -2723,7 +2773,7 @@ fn finalize_finished_recording(
 // the same lock as the stop, so it is not lost even if a GUI or hotkey start comes in between.
 pub(crate) fn stop_for_cli(app: &AppHandle) -> Result<(String, bool), String> {
     let state = app.state::<RecordingState>();
-    let mut lifecycle = state.lifecycle();
+    let mut lifecycle = state.lifecycle_for_cli_stop();
     let saved_path = stop_recording_internal(
         &mut lifecycle,
         app,
@@ -2997,20 +3047,33 @@ fn target_dimensions(target: Option<&CaptureTarget>) -> Option<(u32, u32)> {
     Some((monitor.width().ok()?, monitor.height().ok()?))
 }
 
+#[derive(Serialize)]
+pub struct HotkeyTargetReply {
+    revision: u32,
+    applied: bool,
+}
+
 // null means "there is no target to record" and makes the hotkey refuse to start a recording.
 #[tauri::command]
 pub fn set_hotkey_target(
     app: AppHandle,
     target: Option<CaptureTarget>,
     expected_monitor: Option<ExpectedMonitor>,
+    on_start: Channel<u32>,
+    revision: u32,
+    refresh: bool,
     state: State<'_, RecordingState>,
-) {
-    state.set_hotkey_target(target, expected_monitor);
+) -> HotkeyTargetReply {
+    let reply = state.publish_hotkey_target(target, expected_monitor, Some(on_start), Some(revision), refresh);
+    if !reply.applied {
+        return reply;
+    }
     // Re-read the current target on the worker so earlier requests can
     // never reinstall an old outline after a more recent change.
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<RecordingState>().refresh_region_guide(&app.state::<RegionState>());
     });
+    reply
 }
 
 #[tauri::command(async)]
@@ -3022,8 +3085,67 @@ pub fn reveal_in_folder(path: String) -> Result<(), String> {
         .map_err(|error| format!("Could not open the save folder: {error}"))
 }
 
-// What the user could see when pressing the hotkey. The recording can change before the press gets the lock.
+// The GUI can change selection before its next update reaches us. Ask the
+// channel for this exact publication before starting. Never queue a late start.
+#[derive(Default)]
+struct HotkeyTarget {
+    selection: Option<StartTarget>,
+    on_start: Option<Channel<u32>>,
+    // Every write advances revision. A refresh preserves the current press.
+    revision: u32,
+    serial: u32,
+    pending: Option<(HotkeyPress, mpsc::Sender<bool>)>,
+}
+
+impl HotkeyTarget {
+    fn invalidate(&mut self) {
+        self.serial = self.serial.wrapping_add(1);
+        self.pending = None;
+    }
+
+    fn start_target(&self) -> Result<StartTarget, String> {
+        self.selection.clone().ok_or_else(|| "Select a recording target before using the hotkey".to_string())
+    }
+
+    fn request_start(&mut self, press: HotkeyPress) -> Option<(Channel<u32>, mpsc::Receiver<bool>)> {
+        if press.request != self.serial {
+            return None;
+        }
+        let channel = self.on_start.clone()?;
+        let (send, receive) = mpsc::channel();
+        self.pending = Some((press, send));
+        Some((channel, receive))
+    }
+
+    fn answer_start(&self, request: u32, accepted: bool) {
+        if request == self.serial {
+            if let Some((_, reply)) = &self.pending {
+                let _ = reply.send(accepted);
+            }
+        }
+    }
+
+    fn take_start(
+        &mut self,
+        request: u32,
+        session_started_at: Option<Instant>,
+        completions: u64,
+    ) -> Option<StartTarget> {
+        if request != self.serial {
+            return None;
+        }
+        let (press, _) = self.pending.take()?;
+        // A reply to Start must never stop another recording or restart one that ended.
+        if press.action(session_started_at, completions) != HotkeyAction::Start {
+            return None;
+        }
+        press.target.ok()
+    }
+}
+
+// The recording can change before the press gets the lock.
 struct HotkeyPress {
+    request: u32,
     at: Instant,
     completions: u64,
     selecting_region: bool,
@@ -3039,11 +3161,14 @@ enum HotkeyAction {
 
 impl HotkeyPress {
     fn now(state: &RecordingState, selecting_region: bool) -> Self {
+        let mut target = state.hotkey_target();
+        target.invalidate();
         Self {
+            request: target.serial,
             at: Instant::now(),
             completions: state.completions.load(Ordering::SeqCst),
             selecting_region,
-            target: state.hotkey_start_target(),
+            target: target.start_target(),
         }
     }
 
@@ -3067,7 +3192,7 @@ impl HotkeyPress {
 }
 
 // Returns at once. The caller is on the event thread, and a start or stop can take long.
-pub fn toggle_from_hotkey(app: &AppHandle) {
+pub fn toggle_from_hotkey(app: &AppHandle, registration: crate::hotkey::Registration) {
     let state = app.state::<RecordingState>();
     if state
         .hotkey_busy
@@ -3082,8 +3207,8 @@ pub fn toggle_from_hotkey(app: &AppHandle) {
         .name("pxlspool-hotkey-toggle".to_string())
         .spawn(move || {
             let state = handle.state::<RecordingState>();
-            let _busy_guard = HotkeyBusyGuard(&state.hotkey_busy);
-            if let Err(error) = toggle_after_press(&handle, &state, press) {
+            let busy = HotkeyBusyGuard(&state.hotkey_busy);
+            if let Err(error) = toggle_after_press(&handle, &state, press, busy, registration) {
                 log_error!("Failed to run the hotkey action: {error}");
             }
         })
@@ -3097,8 +3222,9 @@ fn toggle_after_press(
     app: &AppHandle,
     state: &RecordingState,
     press: HotkeyPress,
+    busy: HotkeyBusyGuard<'_>,
+    registration: crate::hotkey::Registration,
 ) -> Result<(), String> {
-    let settings = app.state::<SettingsState>().get();
     let mut lifecycle = state.lifecycle();
     match press.action_for_session(lifecycle.session.as_ref(), state.completions.load(Ordering::SeqCst)) {
         HotkeyAction::Ignore => Ok(()),
@@ -3114,23 +3240,69 @@ fn toggle_after_press(
         HotkeyAction::Start => {
             // While closing, do not overwrite the recording result with a failure such as no target selected.
             state.refuse_start_while_closing()?;
-            match press.target {
-                Ok(target) => start_recording_internal(
-                    target,
-                    &settings,
-                    StartOrigin::Interactive,
-                    &mut lifecycle,
-                    app,
-                )
-                .map(|_| ()),
-                Err(error) => {
-                    lifecycle.record_start_error(error.clone());
+            if let Err(error) = press.target {
+                lifecycle.record_start_error(error.clone());
+                crate::restore_main_window(app);
+                return Err(error);
+            }
+            let request = press.request;
+            let at = press.at;
+            let revision = lifecycle.revision();
+            let confirmation = state.hotkey_target().request_start(press);
+            // Never hold up Stop, a CLI start, or target changes while the GUI responds.
+            drop(busy);
+            drop(lifecycle);
+            let Some((channel, reply)) = confirmation else { return Ok(()) };
+            // Keep the settings from before the UI wait, even if the user saves a change.
+            let settings = app.state::<SettingsState>().get();
+            let answer = channel.send(request)
+                .map(|()| reply.recv_timeout(HOTKEY_CONFIRM_TIMEOUT.saturating_sub(at.elapsed())));
+            drop(channel);
+            let mut lifecycle = state.lifecycle();
+            let started = lifecycle.session.as_ref().map(|session| session.started_at);
+            let completions = state.completions.load(Ordering::SeqCst);
+            let Some(target) = state.hotkey_target().take_start(request, started, completions) else {
+                return Ok(());
+            };
+            if registration.upgrade().is_none() || !settings.hotkey_enabled || state.is_closing()
+                || revision != lifecycle.revision() || app.state::<RegionState>().is_selecting()
+            {
+                return Ok(());
+            }
+            let answer = answer.map_err(|_| "Could not confirm the hotkey target. Refresh the list and try again")
+                .and_then(|reply| check_hotkey_reply(at, reply));
+            match answer {
+                Ok(true) => start_recording_internal(
+                    target, &settings, StartOrigin::Interactive, &mut lifecycle, app,
+                ).map(|_| ()),
+                Ok(false) => Ok(()),
+                Err(message) => {
+                    lifecycle.record_confirmation_error(request, message);
                     crate::restore_main_window(app);
-                    Err(error)
+                    Err(message.into())
                 }
             }
         }
     }
+}
+
+const HOTKEY_CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
+const HOTKEY_CONFIRM_EXPIRED: &str =
+    "Recording did not start because the app did not respond in time. Press the hotkey again";
+
+// Recheck the deadline after acquiring the recording lock, even for an on-time reply.
+fn check_hotkey_reply(at: Instant, reply: Result<bool, RecvTimeoutError>) -> Result<bool, &'static str> {
+    match reply {
+        // Changing the target or pressing again drops the previous sender.
+        Ok(false) | Err(RecvTimeoutError::Disconnected) => Ok(false),
+        Ok(true) if at.elapsed() < HOTKEY_CONFIRM_TIMEOUT => Ok(true),
+        Ok(true) | Err(RecvTimeoutError::Timeout) => Err(HOTKEY_CONFIRM_EXPIRED),
+    }
+}
+
+#[tauri::command]
+pub fn confirm_hotkey_start(state: State<'_, RecordingState>, request: u32, accepted: bool) {
+    state.hotkey_target().answer_start(request, accepted);
 }
 
 // Finalize the recording when the app exits. Only the first call stops the recording.
@@ -4061,7 +4233,7 @@ pub(crate) mod tests {
         let mut lifecycle = state.lifecycle();
         lifecycle.reset_for_start(&state).unwrap();
         let targets = lifecycle.mark_started(&AppSettings::default());
-        let error = state.hotkey_start_target().err().unwrap();
+        let error = state.hotkey_target().start_target().err().unwrap();
         lifecycle.record_start_error(error.clone());
         assert_eq!(lifecycle.status.error, Some(error));
         assert_status_settings(&lifecycle, None);
@@ -6132,6 +6304,7 @@ pub(crate) mod tests {
         assert_eq!(session.recording_started_at(), first);
 
         let press = HotkeyPress {
+            request: 0,
             at: installed - Duration::from_secs(1),
             completions: 0,
             selecting_region: false,
@@ -6550,15 +6723,15 @@ pub(crate) mod tests {
         let second = CaptureTarget::Region { monitor_index: 2, x: 0, y: 0, width: 20, height: 20 };
         let expected = ExpectedMonitor { name: "Display".into(), device_path: "monitor-a".into() };
         let other = ExpectedMonitor { device_path: "monitor-b".into(), ..expected.clone() };
-        state.set_hotkey_target(Some(first.clone()), Some(expected.clone()));
+        state.set_hotkey_target(Some(first.clone()), Some(expected.clone()), None);
         let press = HotkeyPress::now(&state, false);
-        state.set_hotkey_target(Some(second.clone()), Some(other.clone()));
+        state.set_hotkey_target(Some(second.clone()), Some(other.clone()), None);
         assert!(matches!(
             press.target, Ok(StartTarget::Selected(target, Some(identity)))
                 if target == first && identity == expected
         ));
         assert!(matches!(
-            state.hotkey_start_target(), Ok(StartTarget::Selected(target, Some(identity)))
+            state.hotkey_target().start_target(), Ok(StartTarget::Selected(target, Some(identity)))
                 if target == second && identity == other
         ));
     }
@@ -6566,24 +6739,24 @@ pub(crate) mod tests {
     #[test]
     fn hotkey_requires_a_gui_target_at_startup_and_after_clearing() {
         let state = RecordingState::default();
-        assert!(state.hotkey_start_target().is_err());
+        assert!(state.hotkey_target().start_target().is_err());
 
         let window = CaptureTarget::Window { hwnd: 42 };
-        state.set_hotkey_target(Some(window.clone()), None);
+        state.set_hotkey_target(Some(window.clone()), None, None);
         assert!(matches!(
-            state.hotkey_start_target(),
+            state.hotkey_target().start_target(),
             Ok(StartTarget::Selected(target, None)) if target == window
         ));
 
-        state.set_hotkey_target(None, None);
+        state.set_hotkey_target(None, None, None);
         assert_eq!(
-            state.hotkey_start_target().err().as_deref(),
+            state.hotkey_target().start_target().err().as_deref(),
             Some("Select a recording target before using the hotkey")
         );
 
-        state.set_hotkey_target(Some(window.clone()), None);
+        state.set_hotkey_target(Some(window.clone()), None, None);
         assert!(matches!(
-            state.hotkey_start_target(),
+            state.hotkey_target().start_target(),
             Ok(StartTarget::Selected(target, None)) if target == window
         ));
     }
@@ -6594,7 +6767,7 @@ pub(crate) mod tests {
         let at = before + Duration::from_secs(1);
         let after = at + Duration::from_secs(1);
         for selecting_region in [false, true] {
-            let press = HotkeyPress { at, completions: 3, selecting_region, target: Err(String::new()) };
+            let press = HotkeyPress { request: 0, at, completions: 3, selecting_region, target: Err(String::new()) };
             let idle = if selecting_region { HotkeyAction::Ignore } else { HotkeyAction::Start };
             assert_eq!(press.action(None, 3), idle);
             // The session is also there when the capture ended by itself.
@@ -6607,12 +6780,190 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_late_target_write_cannot_replace_a_retry_or_cancel_its_press() {
+        let state = RecordingState::default();
+        let publish = |hwnd, revision| state.publish_hotkey_target(
+            Some(CaptureTarget::Window { hwnd }), None, Some(Channel::new(|_| Ok(()))), Some(revision), false,
+        );
+        // The first write was accepted, but its reply never reached the UI.
+        assert!(publish(41, 0).applied);
+        let conflict = publish(42, 0);
+        assert!(!conflict.applied);
+        let retry = publish(42, conflict.revision);
+        assert!(retry.applied);
+        let press = HotkeyPress::now(&state, false);
+        let id = press.request;
+        assert!(state.hotkey_target().request_start(press).is_some());
+        let late = publish(41, conflict.revision);
+        assert!(!late.applied);
+        assert_eq!(late.revision, retry.revision);
+        assert!(matches!(
+            state.hotkey_target().take_start(id, None, 0),
+            Some(StartTarget::Selected(CaptureTarget::Window { hwnd: 42 }, None))
+        ));
+    }
+
+    #[test]
+    fn a_refresh_preserves_a_press_only_for_the_same_region_and_display() {
+        let state = RecordingState::default();
+        let publish = |x, path: &str, revision, refresh| state.publish_hotkey_target(
+            Some(CaptureTarget::Region { monitor_index: 1, x, y: 0, width: 40, height: 20 }),
+            Some(ExpectedMonitor { name: "Display".into(), device_path: path.into() }),
+            Some(Channel::new(|_| Ok(()))), Some(revision), refresh,
+        );
+        let mut reply = publish(0, "a", 0, false);
+        for (x, path, refresh, kept) in [
+            (0, "a", true, true),
+            (2, "a", true, false),
+            (2, "b", true, false),
+            (2, "b", false, false),
+        ] {
+            let press = HotkeyPress::now(&state, false);
+            let id = press.request;
+            assert!(state.hotkey_target().request_start(press).is_some());
+            reply = publish(x, path, reply.revision, refresh);
+            assert!(reply.applied);
+            assert_eq!(state.hotkey_target().take_start(id, None, 0).is_some(), kept);
+        }
+    }
+
+    #[test]
+    fn a_hotkey_confirmation_belongs_to_one_press_and_one_publication() {
+        let state = RecordingState::default();
+        let publish = |hwnd| {
+            state.set_hotkey_target(Some(CaptureTarget::Window { hwnd }), None, Some(Channel::new(|_| Ok(()))));
+        };
+        publish(42);
+        let before = HotkeyPress::now(&state, false);
+        publish(43);
+        assert!(state.hotkey_target().request_start(before).is_none());
+
+        let request = || {
+            let press = HotkeyPress::now(&state, false);
+            let id = press.request;
+            assert!(state.hotkey_target().request_start(press).is_some());
+            id
+        };
+        let old = request();
+        publish(42);
+        publish(43);
+        assert!(state.hotkey_target().take_start(old, None, 0).is_none());
+        let first = request();
+        let second = request();
+        let mut target = state.hotkey_target();
+        assert!(target.take_start(first, None, 0).is_none());
+        assert!(matches!(
+            target.take_start(second, None, 0),
+            Some(StartTarget::Selected(CaptureTarget::Window { hwnd: 43 }, None))
+        ));
+        assert!(target.take_start(second, None, 0).is_none());
+    }
+
+    #[test]
+    fn cli_stop_cancels_earlier_presses_even_without_an_active_recording() {
+        let state = RecordingState::default();
+        state.set_hotkey_target(Some(CaptureTarget::Window { hwnd: 42 }), None, Some(Channel::new(|_| Ok(()))));
+        let early = HotkeyPress::now(&state, false);
+        assert_eq!(state.lifecycle_for_cli_stop().completed_result(), Err("Not recording".into()));
+        assert!(state.hotkey_target().request_start(early).is_none());
+
+        let saved = Ok("saved.mp4".into());
+        state.lifecycle().retain_completion(&saved, StopCause::TimeLimit);
+        for answered in [false, true] {
+            let press = HotkeyPress::now(&state, false);
+            let request = press.request;
+            let (_, reply) = state.hotkey_target().request_start(press).unwrap();
+            if answered {
+                state.hotkey_target().answer_start(request, true);
+            }
+            let lifecycle = state.lifecycle_for_cli_stop();
+            assert_eq!(lifecycle.completed_result(), saved);
+            assert!(lifecycle.status.stopped_by_time_limit);
+            let mut target = state.hotkey_target();
+            target.answer_start(request, true);
+            assert_eq!(reply.try_recv().ok(), answered.then_some(true));
+            assert!(target.take_start(request, None, 1).is_none());
+        }
+    }
+
+    #[test]
+    fn confirmation_failure_keeps_the_completed_result_and_its_acknowledgement() {
+        let state = RecordingState::default();
+        let mut lifecycle = state.lifecycle();
+        lifecycle.record_confirmation_error(1, HOTKEY_CONFIRM_EXPIRED);
+        assert_eq!(lifecycle.completed_result(), Err(HOTKEY_CONFIRM_EXPIRED.into()));
+        for result in [Ok("saved.mp4".into()), Err("Recording failed / Video saved: saved.mp4".into())] {
+            lifecycle.retain_completion(&result, StopCause::TimeLimit);
+            lifecycle.acknowledged_failure_serial = lifecycle.failure_serial;
+            let previous = lifecycle.revision();
+            lifecycle.record_confirmation_error(2, HOTKEY_CONFIRM_EXPIRED);
+            let status = lifecycle.start_if_current(Some(previous), |_| panic!("stale countdown")).unwrap();
+            assert_eq!(status.confirmation_error, Some(HOTKEY_CONFIRM_EXPIRED));
+            assert_eq!(status.revision.failed_confirmation, Some(2));
+            assert_eq!(status.revision.failure_serial, lifecycle.acknowledged_failure_serial);
+            assert!(status.status.stopped_by_time_limit);
+            assert_eq!(lifecycle.completed_result(), result);
+            lifecycle.reset_for_start(&state).unwrap();
+            assert!(lifecycle.snapshot().confirmation_error.is_none());
+            assert!(lifecycle.revision().failed_confirmation.is_none());
+        }
+    }
+
+    #[test]
+    fn a_hotkey_timeout_is_distinct_from_a_cancel_and_late_replies_cannot_authorize_a_retry() {
+        let state = RecordingState::default();
+        state.set_hotkey_target(Some(CaptureTarget::Window { hwnd: 42 }), None, Some(Channel::new(|_| Ok(()))));
+        let request = || {
+            let press = HotkeyPress::now(&state, false);
+            let id = press.request;
+            let (_, reply) = state.hotkey_target().request_start(press).unwrap();
+            (id, reply)
+        };
+        let expired = Instant::now() - HOTKEY_CONFIRM_TIMEOUT;
+        let (old, reply) = request();
+        assert_eq!(check_hotkey_reply(expired, reply.recv_timeout(Duration::ZERO)), Err(HOTKEY_CONFIRM_EXPIRED));
+        let (cancel, reply) = request();
+        state.hotkey_target().answer_start(old, true);
+        state.hotkey_target().answer_start(cancel, false);
+        assert_eq!(check_hotkey_reply(Instant::now(), reply.recv_timeout(Duration::ZERO)), Ok(false));
+        let (_, abandoned) = request();
+        let (current, reply) = request();
+        assert_eq!(check_hotkey_reply(Instant::now(), abandoned.recv_timeout(Duration::ZERO)), Ok(false));
+        state.hotkey_target().answer_start(current, true);
+        assert_eq!(check_hotkey_reply(expired, reply.recv_timeout(Duration::ZERO)), Err(HOTKEY_CONFIRM_EXPIRED));
+        let (retry, reply) = request();
+        state.hotkey_target().answer_start(retry, true);
+        assert_eq!(check_hotkey_reply(Instant::now(), reply.recv_timeout(Duration::ZERO)), Ok(true));
+    }
+
+    #[test]
+    fn a_delayed_hotkey_confirmation_cannot_act_on_a_different_session() {
+        let state = RecordingState::default();
+        state.set_hotkey_target(Some(CaptureTarget::Window { hwnd: 42 }), None, Some(Channel::new(|_| Ok(()))));
+        let request = || {
+            let press = HotkeyPress::now(&state, false);
+            let id = press.request;
+            assert!(state.hotkey_target().request_start(press).is_some());
+            id
+        };
+        let ended = request();
+        assert!(state.hotkey_target().take_start(ended, None, 1).is_none());
+        let pending = request();
+        let started = Instant::now();
+        assert!(state.hotkey_target().take_start(pending, Some(started), 0).is_none());
+        let unresponsive = request();
+        let stop = HotkeyPress::now(&state, true);
+        assert_eq!(stop.action(Some(started), 0), HotkeyAction::Stop);
+        assert!(state.hotkey_target().take_start(unresponsive, None, 0).is_none());
+    }
+
+    #[test]
     fn a_selection_after_the_hotkey_press_does_not_count() {
         let state = RecordingState::default();
         let window = CaptureTarget::Window { hwnd: 42 };
-        state.set_hotkey_target(Some(window.clone()), None);
+        state.set_hotkey_target(Some(window.clone()), None, None);
         let press = HotkeyPress::now(&state, false);
-        state.set_hotkey_target(Some(CaptureTarget::Window { hwnd: 43 }), None);
+        state.set_hotkey_target(Some(CaptureTarget::Window { hwnd: 43 }), None, None);
         assert!(matches!(press.target, Ok(StartTarget::Selected(target, None)) if target == window));
     }
 

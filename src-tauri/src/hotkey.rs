@@ -1,4 +1,4 @@
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 
 use serde::Serialize;
 use tauri::{AppHandle, State};
@@ -286,6 +286,8 @@ fn registration_error(error: Error) -> String {
     format!("Could not register the hotkey: {error}")
 }
 
+pub(crate) type Registration = Weak<Shortcut>;
+
 #[derive(Default)]
 pub struct HotkeyState(Mutex<Lifecycle>);
 
@@ -294,20 +296,23 @@ impl HotkeyState {
         self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub(crate) fn accepts(&self, shortcut: &Shortcut) -> bool {
+    // The lifecycle owns the only strong reference. Even re-registering
+    // the same key must invalidate a start awaiting target confirmation.
+    pub(crate) fn registration(&self, shortcut: &Shortcut) -> Option<Registration> {
         // During a plugin callback, do not wait for the registration lock.
         let lifecycle = match self.0.try_lock() {
             Ok(lifecycle) => lifecycle,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::WouldBlock) => return None,
         };
-        !lifecycle.capturing && lifecycle.registered.as_ref() == Some(shortcut)
+        let registered = lifecycle.registered.as_ref()?;
+        (!lifecycle.capturing && registered.as_ref() == shortcut).then(|| Arc::downgrade(registered))
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Lifecycle {
-    registered: Option<Shortcut>,
+    registered: Option<Arc<Shortcut>>,
     capturing: bool,
 }
 
@@ -338,13 +343,13 @@ impl Lifecycle {
         if settings.hotkey_enabled && self.registered.is_none() {
             let shortcut = parse(&settings.hotkey)?;
             registrar.register(shortcut)?;
-            self.registered = Some(shortcut);
+            self.registered = Some(Arc::new(shortcut));
         }
         Ok(())
     }
 
     fn unregister_current(&mut self, registrar: &mut impl Registrar) -> Result<(), String> {
-        if let Some(shortcut) = self.registered {
+        if let Some(shortcut) = self.registered.as_deref().copied() {
             registrar.unregister(shortcut)?;
             self.registered = None;
         }
@@ -417,12 +422,12 @@ impl Lifecycle {
             }
             return Err(self.recover(stored, registrar, error));
         }
-        if let Some(previous) = self.registered {
+        if let Some(previous) = self.registered.as_deref().copied() {
             if let Err(mut error) = registrar.unregister(previous) {
                 // If the old key cannot be unregistered, roll back the saved settings too.
                 if let Err(rollback) = save(stored) {
                     *stored = updated;
-                    self.registered = Some(candidate);
+                    self.registered = Some(Arc::new(candidate));
                     return Err(format!("{error} / Could not roll back the settings: {rollback}"));
                 }
                 if let Err(cleanup) = registrar.unregister(candidate) {
@@ -432,7 +437,7 @@ impl Lifecycle {
             }
         }
         *stored = updated;
-        self.registered = Some(candidate);
+        self.registered = Some(Arc::new(candidate));
         Ok(())
     }
 
@@ -593,7 +598,7 @@ mod tests {
 
     fn assert_registered(lifecycle: &Lifecycle, registrar: &FakeRegistrar, hotkey: &str) {
         let shortcut = parse(hotkey).unwrap();
-        assert_eq!(lifecycle.registered, Some(shortcut));
+        assert_eq!(lifecycle.registered.as_deref(), Some(&shortcut));
         assert_eq!(registrar.registered, HashSet::from([shortcut]));
         assert!(!lifecycle.capturing);
     }
@@ -782,8 +787,8 @@ mod tests {
         assert!(error.status.hotkey_enabled && error.status.registered);
         drop(lifecycle);
         assert_eq!(registrar.registered, HashSet::from([old, new]));
-        assert!(!state.accepts(&old));
-        assert!(state.accepts(&new));
+        assert!(state.registration(&old).is_none());
+        assert!(state.registration(&new).is_some());
     }
 
     #[test]
@@ -1102,7 +1107,7 @@ mod tests {
         assert!(!settings.hotkey_enabled);
         assert_eq!(registrar.registered, HashSet::from([old]));
         drop(lifecycle);
-        assert!(!state.accepts(&old));
+        assert!(state.registration(&old).is_none());
 
         let mut lifecycle = state.lock();
         lifecycle.apply(&mut settings, "F13".to_string(), &mut registrar, |_| Ok(())).unwrap();
@@ -1114,8 +1119,8 @@ mod tests {
         let new = parse(&settings.hotkey).unwrap();
         drop(lifecycle);
         assert_eq!(registrar.registered, HashSet::from([old, new]));
-        assert!(!state.accepts(&old));
-        assert!(state.accepts(&new));
+        assert!(state.registration(&old).is_none());
+        assert!(state.registration(&new).is_some());
     }
 
     #[test]
@@ -1124,17 +1129,19 @@ mod tests {
         let settings = Settings::default();
         let mut registrar = FakeRegistrar::default();
         let shortcut = parse("ctrl+shift+f9").unwrap();
-        assert!(!state.accepts(&shortcut));
+        assert!(state.registration(&shortcut).is_none());
         state.lock().register_stored(&settings, &mut registrar).unwrap();
-        assert!(state.accepts(&shortcut));
-        assert!(!state.accepts(&parse("Ctrl+Alt+R").unwrap()));
+        assert!(state.registration(&shortcut).is_some());
+        assert!(state.registration(&parse("Ctrl+Alt+R").unwrap()).is_none());
         {
             let _locked = state.lock();
-            assert!(!state.accepts(&shortcut));
+            assert!(state.registration(&shortcut).is_none());
         }
+        let first = state.registration(&shortcut).unwrap();
         state.lock().begin_capture(&mut registrar).unwrap();
-        assert!(!state.accepts(&shortcut));
+        assert!(state.registration(&shortcut).is_none());
         state.lock().restore(&settings, &mut registrar).unwrap();
-        assert!(state.accepts(&shortcut));
+        assert!(first.upgrade().is_none());
+        assert!(state.registration(&shortcut).unwrap().upgrade().is_some());
     }
 }

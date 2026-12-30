@@ -8,15 +8,17 @@ export const defaults = {
 export const idle = {
   recording: false, elapsed_ms: 0, settings: null, saved_path: null, error: null, saved_by_hotkey: false,
   stopped_by_time_limit: false, warning: null, session_serial: 0, failure_serial: 0, from_cli: false,
+  failed_confirmation: null, confirmation_error: null,
 };
 export const savedFile = "C:\\Videos\\out.mp4";
 // calls keeps command names; invocations also keeps each call's arguments.
 export const mock = {
   calls: [], invocations: [], handlers: new Map(), settings: { ...defaults }, status: { ...idle },
   acknowledgedFailureSerials: [],
-  platform: "Win32", update: null, hotkeyRegistered: false, hotkeyKeyLabel: null,
+  platform: "Win32", update: null, hotkeyRegistered: false, hotkeyKeyLabel: null, hotkeyRevision: 0,
 };
 export function reset() {
+  mock.hotkeyRevision = 0;
   mock.calls.length = 0;
   mock.invocations.length = 0;
   mock.acknowledgedFailureSerials.length = 0;
@@ -43,7 +45,8 @@ const keyNames = {
 export function startMockRecording(expected) {
   const { session_serial, failure_serial } = mock.status;
   if (expected &&
-      (expected.session_serial !== session_serial || expected.failure_serial !== failure_serial)) {
+      (expected.session_serial !== session_serial || expected.failure_serial !== failure_serial ||
+       expected.failed_confirmation !== mock.status.failed_confirmation)) {
     return { ...mock.status };
   }
   if (mock.status.recording) throw new Error("Already recording");
@@ -67,6 +70,18 @@ export function completeMockRecording(result) {
     ...result,
   };
   return { ...mock.status };
+}
+
+export function applyHotkeyTarget({ revision }) {
+  const applied = revision === mock.hotkeyRevision;
+  if (applied) mock.hotkeyRevision++;
+  return { applied, revision: mock.hotkeyRevision };
+}
+
+export class Channel {
+  constructor(onmessage) {
+    this.onmessage = onmessage;
+  }
 }
 
 export async function invoke(command, args) {
@@ -116,8 +131,9 @@ export async function invoke(command, args) {
     case "restart_for_update":
     case "open_release_page":
     case "finish_region_select":
-    case "region_loupe_hidden":
-    case "set_hotkey_target": return;
+    case "region_loupe_hidden": return;
+    case "set_hotkey_target": return applyHotkeyTarget(args);
+    case "confirm_hotkey_start": return;
     default: throw new Error(`Unexpected Tauri command: ${command}`);
   }
 }

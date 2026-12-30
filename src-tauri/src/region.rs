@@ -452,6 +452,7 @@ pub async fn select_region(
                 height: rect.height,
             }),
             expected_monitor,
+            None,
         );
     }
     state.end();

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { invoke } from "@tauri-apps/api/core";
+  import { Channel, invoke } from "@tauri-apps/api/core";
   import { onMount, tick, untrack } from "svelte";
   import Icon from "$lib/Icon.svelte";
   import TitleBar from "$lib/TitleBar.svelte";
@@ -83,6 +83,8 @@
     elapsed_ms: number;
     session_serial: number;
     failure_serial: number;
+    failed_confirmation: number | null;
+    confirmation_error: string | null;
     from_cli: boolean;
     settings: RecordingTargets | null;
     recording: boolean;
@@ -94,7 +96,7 @@
     warning: string | null;
   };
 
-  type RecordingRevision = Pick<RecordingStatus, "session_serial" | "failure_serial">;
+  type RecordingRevision = Pick<RecordingStatus, "session_serial" | "failure_serial" | "failed_confirmation">;
 
   type UpdateStatus = { state: "ready" | "available"; version: string };
 
@@ -206,7 +208,10 @@
   // Separate from settingsError so that saving another setting does not hide it.
   let hotkeyError = $state("");
   let hotkeyTargetError = $state<string | null>(null);
-  let registeredHotkey = $state<string | null>(null);
+  // null means unregistered. A missing IPC status leaves registration unknown.
+  let registeredHotkey = $state<string | null | undefined>(null);
+  // A queued registration retry can still report the old setting during a save.
+  let pendingHotkeyEnabled = $state<boolean>();
   let displayedError = $derived(
     typeof errorMessage === "string"
       ? localizeDiagnostic(errorMessage, locale)
@@ -316,12 +321,11 @@
   ]);
   let hotkeyKeyLabel = $state<string | null>();
   let hotkeyDisplay = $derived(formatHotkey(settings.hotkey, hotkeyKeyLabel));
-  let hotkeyWorks = $derived(
-    settingsLoaded && initialized && settings.hotkey_enabled && registeredHotkey === settings.hotkey,
-  );
+  let hotkeyEnabled = $derived(initialized && pendingHotkeyEnabled === undefined && settings.hotkey_enabled);
+  let hotkeyWorks = $derived(hotkeyEnabled && registeredHotkey === settings.hotkey);
   let displayedHotkeyTargetError = $derived(
     hotkeyWorks && !countdown && !recording && hotkeyTargetError !== null
-      ? [messages.reselectHotkeyTarget, localizeDiagnostic(hotkeyTargetError, locale)].filter(Boolean).join(" ")
+      ? [messages.retryHotkeyTarget, localizeDiagnostic(hotkeyTargetError, locale)].filter(Boolean).join(" ")
       : "",
   );
   let savedPrefix = $derived(
@@ -391,12 +395,18 @@
   // A number for ignoring a window list that a newer request has replaced.
   let windowRequest = 0;
   let postRecordingReload: "pending" | "loading" | undefined;
-  let pendingHotkeyTargets = 0;
-  let hotkeyTargetsOverlapped = false;
+  let hotkeySelection = $derived(selectedTarget() ??
+    (linux ? { target: null } : { target: null, expectedMonitor: null }));
+  let readyHotkey = $state.raw<typeof hotkeySelection>();
+  let hotkeyRevision = 0;
+  let hotkeyWrite = 0;
+  let hotkeyWriteTimer: ReturnType<typeof setTimeout> | undefined;
+  const inputWaits = new Set<() => void>();
   // The backend retains recording failures across polls. The visible alert can
   // already belong to a newer action, such as a failed region selection.
   let lastStatusError: string | null = null;
-  let lastFailureSerial = 0;
+  let lastFailureSerial = $state(0);
+  let lastFailedConfirmation: number | null = null;
   let acknowledgedFailureSerial: number | undefined;
   let enterDown = false;
 
@@ -415,7 +425,7 @@
 
   $effect(() => {
     if (!initialized) return;
-    const selection = selectedTarget();
+    const selection = hotkeySelection;
     untrack(() => void publishHotkeyTarget(selection));
   });
 
@@ -424,10 +434,11 @@
   let shownResults: string[] = [];
   $effect(() => {
     // The same failure can happen again.
-    const failure = (text: string) => text && `${failureAnnouncement} ${text}`;
+    const failure = (text: string, serial: number) => text && `${serial} ${text}`;
     // The order of the rows in resultArea.
     const results = [
-      failure(displayedCompletionError) || savedPath, displayedWarning, failure(displayedError), displayedHotkeyTargetError,
+      failure(displayedCompletionError, lastFailureSerial) || savedPath, displayedWarning,
+      failure(displayedError, failureAnnouncement), displayedHotkeyTargetError,
       displayedTargetListError, displayedMainSettingsError, displayedRevealError, displayedRecordingStatusError,
     ];
     const changed = results.findIndex((result, index) => result && result !== shownResults[index]);
@@ -493,15 +504,13 @@
     setUpdatesEnabled(settingsLoaded && settings.auto_update);
 
     // Clear any capture state left over from before the reload.
-    try {
-      await invokeHotkey("end_hotkey_capture");
-    } catch (error) {
-      hotkeyError = formatError(error);
-    }
+    await restoreHotkey();
 
     await loadTargetLists(true);
     await initialStatus;
     if (disposed) return;
+    // Retry a lost status once without delaying the window or retrying a real conflict.
+    if (registeredHotkey === undefined) void restoreHotkey();
     otherBusy = false;
     initialized = true;
   }
@@ -550,6 +559,7 @@
     await startRecording({
       session_serial: status.session_serial,
       failure_serial: status.failure_serial,
+      failed_confirmation: status.failed_confirmation,
     });
   }
 
@@ -660,13 +670,20 @@
 
   async function refreshTargets() {
     const returnFocus = document.activeElement;
+    const previous = hotkeySelection;
     const fromButton = returnFocus === refreshButton;
     otherBusy = true;
     errorMessage = "";
     clearCurrentListErrors();
 
     try {
+      if (registeredHotkey === undefined && hotkeyCapture === "idle") void restoreHotkey();
       await loadTargetLists(false);
+      // Renew the channel and redraw the region guide even if a previous
+      // reply was lost. A changed selection already triggers the effect.
+      if (!disposed && hotkeySelection === previous) {
+        void publishHotkeyTarget(hotkeySelection);
+      }
     } finally {
       otherBusy = false;
     }
@@ -715,8 +732,6 @@
     } else if (selectedMonitor) {
       const refreshed = kept.find((monitor) => monitor.index === selectedMonitorIndex);
       if (!refreshed) selectedMonitor = null;
-      // The guide's desktop position can change while the monitor-relative region stays the same.
-      else if (captureMode === "region" && currentRegion) selectedMonitor = refreshed;
     }
     const region = selectedRegion;
     if (region && !kept.some((monitor) =>
@@ -817,24 +832,100 @@
     return selectedTarget() !== undefined;
   }
 
-  async function publishHotkeyTarget(selection: TargetSelection | undefined) {
-    pendingHotkeyTargets++;
-    if (pendingHotkeyTargets > 1) hotkeyTargetsOverlapped = true;
-    try {
-      await invoke("set_hotkey_target", selection ??
-        (linux ? { target: null } : { target: null, expectedMonitor: null }));
-      if (!disposed && !hotkeyTargetsOverlapped) hotkeyTargetError = null;
-    } catch (error) {
-      // If these writes overlapped, report a failure only if the resend fails.
-      if (!disposed && !hotkeyTargetsOverlapped) hotkeyTargetError = formatError(error);
-    } finally {
-      pendingHotkeyTargets--;
-      // Tauri can apply the earlier write last. Reapply the current selection
-      // after the whole group settles, without delaying new selections.
-      if (pendingHotkeyTargets === 0 && hotkeyTargetsOverlapped) {
-        hotkeyTargetsOverlapped = false;
-        if (!disposed) void publishHotkeyTarget(selectedTarget());
+  const targetControls = ".target .segment, .target select, .region-button";
+
+  function interactingWithTarget() {
+    return document.querySelector(`:is(${targetControls}):active`) ||
+      openPickers().some((picker) => picker.closest(".target"));
+  }
+
+  // A native message can overtake a queued click. Wait for that input to
+  // render, but switch to the next task if minimizing suspends rendering.
+  function waitForTargetInput() {
+    return new Promise<boolean>((resolve) => {
+      let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(finish); });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      // Minimizing can clear :active before the click that changes the target.
+      let changingTarget = false;
+      function pointerDown(event: PointerEvent) {
+        if (event.target instanceof Element && event.target.closest(targetControls)) changingTarget = true;
       }
+      function background() {
+        if (timer === undefined && (document.hidden || !document.hasFocus())) timer = setTimeout(finish, 0);
+      }
+      function finish() {
+        cancelAnimationFrame(frame);
+        clearTimeout(timer);
+        document.removeEventListener("visibilitychange", background);
+        window.removeEventListener("blur", background);
+        document.removeEventListener("pointerdown", pointerDown, true);
+        inputWaits.delete(finish);
+        resolve(!changingTarget);
+      }
+      inputWaits.add(finish);
+      document.addEventListener("pointerdown", pointerDown, true);
+      document.addEventListener("visibilitychange", background);
+      window.addEventListener("blur", background);
+    });
+  }
+
+  async function confirmHotkeyStart(selection: typeof hotkeySelection, request: number, write: number, published: boolean) {
+    // Rust verifies the actual registration at press and start. A lost status
+    // reply must not prevent us from confirming the displayed target.
+    const current = () => published && !disposed && !selectingRegion && hotkeyCapture === "idle" &&
+      hotkeyEnabled && (registeredHotkey === undefined || registeredHotkey === settings.hotkey) &&
+      readyHotkey === selection && selection === hotkeySelection;
+    let accepted = current() && !interactingWithTarget();
+    if (accepted && !document.hidden && document.hasFocus()) {
+      accepted = await waitForTargetInput() && current() && !interactingWithTarget();
+    }
+    try {
+      // Explicitly decline a canceled press so it doesn't look like a stalled UI.
+      await invoke("confirm_hotkey_start", { request, accepted });
+    } catch (error) {
+      if (accepted && current() && write === hotkeyWrite) {
+        readyHotkey = undefined;
+        hotkeyTargetError = formatError(error);
+      }
+    }
+  }
+
+  async function publishHotkeyTarget(selection: typeof hotkeySelection) {
+    // Each real selection change creates a new object, even A -> B -> A.
+    const refresh = readyHotkey === selection;
+    if (!refresh) readyHotkey = undefined;
+    const write = ++hotkeyWrite;
+    const current = () => !disposed && write === hotkeyWrite && selection === hotkeySelection;
+    clearTimeout(hotkeyWriteTimer);
+    hotkeyWriteTimer = setTimeout(() => {
+      if (!current()) return;
+      hotkeyWrite++;
+      readyHotkey = undefined;
+      hotkeyTargetError = "Hotkey target update timed out";
+    }, 2000);
+    try {
+      // A lost reply can leave Rust one revision ahead. Only the latest
+      // selection may retry, and each channel is passed to Rust just once.
+      while (current()) {
+        let accepted = refresh;
+        const onStart = new Channel<number>((request) => confirmHotkeyStart(selection, request, write, accepted));
+        const reply = await invoke<{ revision: number; applied: boolean }>("set_hotkey_target",
+          { ...selection, onStart, revision: hotkeyRevision, refresh });
+        if (!current()) return;
+        hotkeyRevision = reply.revision;
+        if (!reply.applied) continue;
+        accepted = true;
+        hotkeyTargetError = null;
+        if (selection.target) readyHotkey = selection;
+        return;
+      }
+    } catch (error) {
+      if (current()) {
+        readyHotkey = undefined;
+        hotkeyTargetError = formatError(error);
+      }
+    } finally {
+      if (write === hotkeyWrite) clearTimeout(hotkeyWriteTimer);
     }
   }
 
@@ -904,6 +995,7 @@
     const resetBitrate = !changingLanguage && changed !== "save_dir" && !validBitrate;
     const previous = settings;
     const switchingHotkey = next.hotkey_enabled !== previous.hotkey_enabled;
+    if (switchingHotkey) pendingHotkeyEnabled = next.hotkey_enabled;
     replaceSettings(next);
     const returnFocus = document.activeElement instanceof HTMLElement
       ? document.activeElement
@@ -928,7 +1020,7 @@
       replaceSettings(previous, resetBitrate);
       const status = hotkeyStatusFromError(error);
       if (status) applyHotkeyStatus(status);
-      else if (switchingHotkey) registeredHotkey = null;
+      else if (switchingHotkey) registeredHotkey = undefined;
       if (switchingHotkey && status?.hotkey_enabled) hotkeyError = status.registered ? "" : saveError;
       try {
         const savedSettings = await invoke<AppSettings>("get_settings");
@@ -943,6 +1035,7 @@
         settingsError = { saveError, reloadError: formatError(reloadError) };
       }
     } finally {
+      if (switchingHotkey) pendingHotkeyEnabled = undefined;
       otherBusy = false;
     }
     await tick();
@@ -1053,6 +1146,8 @@
   }
 
   function stopTimers() {
+    for (const finish of inputWaits) finish();
+    clearTimeout(hotkeyWriteTimer);
     cancelCountdown();
     stopElapsedTimer();
     if (statusTimer !== undefined) {
@@ -1148,8 +1243,10 @@
     const changedSession = status.session_serial !== sessionSerial;
     sessionSerial = status.session_serial;
     sessionSettings = status.recording ? status.settings : null;
-    const newFailure = status.error !== null &&
-      (status.error !== lastStatusError || status.failure_serial !== lastFailureSerial);
+    const newFailure = (status.error !== null &&
+      (status.error !== lastStatusError || status.failure_serial !== lastFailureSerial)) ||
+      (status.failed_confirmation !== null && status.failed_confirmation !== lastFailedConfirmation);
+    lastFailedConfirmation = status.failed_confirmation;
     lastStatusError = status.error;
     lastFailureSerial = status.failure_serial;
     const ended = recording && !status.recording;
@@ -1158,7 +1255,7 @@
     if (changedSession || newFailure || newSave || ended) recordingOperation++;
     const nextSavedPath = status.recording ? "" : status.saved_path ?? "";
     const nextCompletionError = !status.recording && status.error !== null &&
-      (status.settings !== null || hasRecordingRecovery(status.error)) ? status.error : "";
+      (status.settings !== null || status.confirmation_error !== null || hasRecordingRecovery(status.error)) ? status.error : "";
     if (changedSession || newFailure || newSave || nextSavedPath !== savedPath || nextCompletionError !== completionError) {
       revealError = "";
     }
@@ -1187,7 +1284,7 @@
     }
     if (newFailure) {
       failureAnnouncement++;
-      errorMessage = nextCompletionError ? "" : status.error ?? "";
+      errorMessage = status.confirmation_error ?? (nextCompletionError ? "" : status.error ?? "");
       void tick().then(acknowledgeVisibleFailure);
     }
     warningMessage = status.warning ?? "";
@@ -1342,10 +1439,20 @@
       } catch (error) {
         const status = hotkeyStatusFromError(error);
         if (status) applyHotkeyStatus(status);
-        else if (!disposed) registeredHotkey = null;
+        else if (!disposed) registeredHotkey = undefined;
         throw error;
       }
     });
+  }
+
+  async function restoreHotkey() {
+    const attempt = hotkeyAttempt;
+    try {
+      await invokeHotkey("end_hotkey_capture");
+      if (!disposed && attempt === hotkeyAttempt) hotkeyError = "";
+    } catch (error) {
+      if (!disposed && attempt === hotkeyAttempt) hotkeyError = formatError(error);
+    }
   }
 
   function isCurrentAttempt(attempt: number) {
@@ -1378,14 +1485,10 @@
   async function cancelHotkeyCapture() {
     pendingHotkey = null;
     if (hotkeyCapture !== "starting" && hotkeyCapture !== "capturing") return;
-    const attempt = ++hotkeyAttempt;
+    hotkeyAttempt++;
     hotkeyCapture = "idle";
     hotkeyRuleError = "";
-    try {
-      await invokeHotkey("end_hotkey_capture");
-    } catch (error) {
-      if (!disposed && attempt === hotkeyAttempt) hotkeyError = formatError(error);
-    }
+    await restoreHotkey();
   }
 
   async function applyHotkey(hotkey: string, returnFocus: HTMLElement | undefined) {
@@ -1730,7 +1833,7 @@
           <div class="status" bind:this={resultArea}>
             {#if displayedCompletionError}
               <div class="error error-row">
-                {#key failureAnnouncement}
+                {#key lastFailureSerial}
                   <p role="alert">{displayedCompletionError}</p>
                 {/key}
                 {#if errorVideoPath !== null}
@@ -1983,7 +2086,7 @@
             <label class="checkbox">
               <input
                 type="checkbox"
-                checked={settings.hotkey_enabled}
+                checked={pendingHotkeyEnabled ?? settings.hotkey_enabled}
                 onchange={(event) =>
                   void changeSetting("hotkey_enabled", event.currentTarget.checked)}
               />
@@ -2076,7 +2179,7 @@
               <span class="elapsed">{formatElapsed(elapsedSeconds)}</span>
             </p>
           {/if}
-          {#if hotkeyWorks && !countdown && !recordingFinalizing && (recording || hotkeyTargetError !== null || targetIsSelected())}
+          {#if hotkeyWorks && !countdown && !recordingFinalizing && (recording || hotkeyTargetError !== null || readyHotkey)}
             <p class="hotkey-hint">
               {recording ? messages.hotkeyStops(hotkeyDisplay)
                 : hotkeyTargetError !== null ? messages.hotkeyTargetUpdateFailed
