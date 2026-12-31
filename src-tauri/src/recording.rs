@@ -1321,6 +1321,14 @@ impl Drop for SystemAwake {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RecordingOutcome {
+    #[default]
+    None,
+    StartFailed,
+    Completed,
+}
+
 #[derive(Clone, Default, Serialize)]
 pub struct RecordingStatus {
     pub(crate) recording: bool,
@@ -1331,7 +1339,7 @@ pub struct RecordingStatus {
     stopped_by_time_limit: bool,
     warning: Option<String>,
     #[serde(skip)]
-    completed: bool,
+    outcome: RecordingOutcome,
 }
 
 // What ended the recording. Held with the latest result and used to show the status.
@@ -1354,7 +1362,7 @@ struct RecordingLifecycle {
     // Identical hotkey failures can recur between two GUI polls.
     failure_serial: u64,
     acknowledged_failure_serial: u64,
-    // A failed confirmation belongs to a press, not to the completed recording.
+    // A failed confirmation belongs to a press, even when a previous start left a partial file.
     confirmation_error: Option<(u32, &'static str)>,
     from_cli: bool,
     // Shared with RecordingState so hotkey presses and closing can read it without waiting for the lock.
@@ -1450,21 +1458,26 @@ impl RecordingLifecycle {
     }
 
     fn record_confirmation_error(&mut self, request: u32, message: &'static str) {
-        if self.status.completed {
+        if self.status.outcome != RecordingOutcome::None {
             // Keep the CLI result and its acknowledgement intact until the next start.
             self.confirmation_error = Some((request, message));
         } else {
-            self.record_start_error(message.into());
+            self.record_error(message.into(), RecordingOutcome::None);
         }
     }
 
     fn record_start_error(&mut self, error: String) {
+        self.record_error(error, RecordingOutcome::StartFailed);
+    }
+
+    fn record_error(&mut self, error: String, outcome: RecordingOutcome) {
         self.confirmation_error = None;
         self.failure_serial += 1;
         // Keep the failure in the status so the main window shows it. The held settings stay: a hotkey
         // without a target can fail while an ended session still waits to be finalized.
         self.status = RecordingStatus {
             error: Some(error),
+            outcome,
             ..RecordingStatus::default()
         };
     }
@@ -1483,7 +1496,7 @@ impl RecordingLifecycle {
             saved_by_hotkey: cause == StopCause::Hotkey,
             stopped_by_time_limit: cause == StopCause::TimeLimit,
             warning: None,
-            completed: true,
+            outcome: RecordingOutcome::Completed,
         };
     }
 
@@ -3103,8 +3116,24 @@ impl HotkeyTarget {
         self.pending = None;
     }
 
-    fn start_target(&self) -> Result<StartTarget, String> {
-        self.selection.clone().ok_or_else(|| "Select a recording target before using the hotkey".to_string())
+    fn start_target(&self) -> Result<StartTarget, &'static str> {
+        self.selection.clone().ok_or("Select a recording target before using the hotkey")
+    }
+
+    fn check_target(
+        &self,
+        press: &HotkeyPress,
+        registration: &crate::hotkey::Registration,
+        lifecycle: &mut RecordingLifecycle,
+    ) -> Result<bool, String> {
+        if press.request != self.serial || registration.upgrade().is_none() {
+            return Ok(false);
+        }
+        if let Err(error) = press.target {
+            lifecycle.record_confirmation_error(press.request, error);
+            return Err(error.into());
+        }
+        Ok(true)
     }
 
     fn request_start(&mut self, press: HotkeyPress) -> Option<(Channel<u32>, mpsc::Receiver<bool>)> {
@@ -3149,7 +3178,7 @@ struct HotkeyPress {
     at: Instant,
     completions: u64,
     selecting_region: bool,
-    target: Result<StartTarget, String>,
+    target: Result<StartTarget, &'static str>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3240,10 +3269,9 @@ fn toggle_after_press(
         HotkeyAction::Start => {
             // While closing, do not overwrite the recording result with a failure such as no target selected.
             state.refuse_start_while_closing()?;
-            if let Err(error) = press.target {
-                lifecycle.record_start_error(error.clone());
-                crate::restore_main_window(app);
-                return Err(error);
+            let checked = state.hotkey_target().check_target(&press, &registration, &mut lifecycle);
+            if !checked.inspect_err(|_| crate::restore_main_window(app))? {
+                return Ok(());
             }
             let request = press.request;
             let at = press.at;
@@ -3327,7 +3355,7 @@ pub fn finalize_on_exit(state: &RecordingState) -> Result<(), String> {
     } else {
         lifecycle.completions.load(Ordering::SeqCst) != closing.completions
     };
-    if !lifecycle.status.completed || !report_failure {
+    if lifecycle.status.outcome != RecordingOutcome::Completed || !report_failure {
         return Ok(());
     }
     match &lifecycle.status.error {
@@ -4234,8 +4262,8 @@ pub(crate) mod tests {
         lifecycle.reset_for_start(&state).unwrap();
         let targets = lifecycle.mark_started(&AppSettings::default());
         let error = state.hotkey_target().start_target().err().unwrap();
-        lifecycle.record_start_error(error.clone());
-        assert_eq!(lifecycle.status.error, Some(error));
+        lifecycle.record_start_error(error.into());
+        assert_eq!(lifecycle.status.error.as_deref(), Some(error));
         assert_status_settings(&lifecycle, None);
         assert_eq!(lifecycle.session_settings, Some(targets));
 
@@ -6308,7 +6336,7 @@ pub(crate) mod tests {
             at: installed - Duration::from_secs(1),
             completions: 0,
             selecting_region: false,
-            target: Err(String::new()),
+            target: Err(""),
         };
         assert_eq!(press.action_for_session(Some(&session), 0), HotkeyAction::Ignore);
 
@@ -6750,7 +6778,7 @@ pub(crate) mod tests {
 
         state.set_hotkey_target(None, None, None);
         assert_eq!(
-            state.hotkey_target().start_target().err().as_deref(),
+            state.hotkey_target().start_target().err(),
             Some("Select a recording target before using the hotkey")
         );
 
@@ -6767,7 +6795,7 @@ pub(crate) mod tests {
         let at = before + Duration::from_secs(1);
         let after = at + Duration::from_secs(1);
         for selecting_region in [false, true] {
-            let press = HotkeyPress { request: 0, at, completions: 3, selecting_region, target: Err(String::new()) };
+            let press = HotkeyPress { request: 0, at, completions: 3, selecting_region, target: Err("") };
             let idle = if selecting_region { HotkeyAction::Ignore } else { HotkeyAction::Start };
             assert_eq!(press.action(None, 3), idle);
             // The session is also there when the capture ended by itself.
@@ -6884,6 +6912,48 @@ pub(crate) mod tests {
             assert_eq!(reply.try_recv().ok(), answered.then_some(true));
             assert!(target.take_start(request, None, 1).is_none());
         }
+    }
+
+    #[test]
+    fn a_missing_target_keeps_the_last_result_and_ignores_canceled_presses() {
+        let state = RecordingState::default();
+        let mut lifecycle = state.lifecycle();
+        let key = Arc::new(crate::hotkey::parse("F5").unwrap());
+        let registered = Arc::downgrade(&key);
+        let removed = crate::hotkey::Registration::new();
+        for result in [Ok("saved.mp4".into()), Err("Recording failed: Video saved: saved.mp4".into())] {
+            lifecycle.retain_completion(&result, StopCause::Manual);
+            let revision = lifecycle.revision();
+            let stale = HotkeyPress::now(&state, false);
+            let current = HotkeyPress::now(&state, false);
+            let target = state.hotkey_target();
+            assert!(!target.check_target(&stale, &registered, &mut lifecycle).unwrap());
+            assert!(!target.check_target(&current, &removed, &mut lifecycle).unwrap());
+            assert!(lifecycle.revision() == revision);
+            let error = target.check_target(&current, &registered, &mut lifecycle).unwrap_err();
+            assert_eq!(lifecycle.snapshot().confirmation_error, Some(error.as_str()));
+            assert_eq!(lifecycle.completed_result(), result);
+            assert_eq!(lifecycle.failure_serial, revision.failure_serial);
+        }
+    }
+
+    #[test]
+    fn confirmation_failure_keeps_startup_recovery_until_the_next_attempt() {
+        let state = RecordingState::default();
+        let mut lifecycle = state.lifecycle();
+        let error = "Recording failed: encoder stopped / Output reserved. Check the file and retry with another name: /tmp/partial.mp4";
+        lifecycle.record_start_error(error.into());
+        let serial = lifecycle.failure_serial;
+        lifecycle.record_confirmation_error(1, HOTKEY_CONFIRM_EXPIRED);
+        let snapshot = lifecycle.snapshot();
+        assert_eq!(snapshot.status.error.as_deref(), Some(error));
+        assert_eq!(snapshot.confirmation_error, Some(HOTKEY_CONFIRM_EXPIRED));
+        assert_eq!(snapshot.revision.failure_serial, serial);
+        assert_eq!(lifecycle.completed_result(), Err(error.into()));
+        lifecycle.reset_for_start(&state).unwrap();
+        lifecycle.record_start_error("Target unavailable".into());
+        assert_eq!(lifecycle.completed_result(), Err("Target unavailable".into()));
+        assert!(lifecycle.snapshot().confirmation_error.is_none());
     }
 
     #[test]

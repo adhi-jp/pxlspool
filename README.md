@@ -173,9 +173,10 @@ installer is provided.
    or use the record button immediately. The hotkey starts recording only if
    the app window confirms the selection. If you see "Hotkey target not updated",
    refresh the list to retry. You can refresh even if the previous update
-   hasn't finished. Refreshing the same target keeps a pending start.
+   hasn't finished. A successful refresh of the same target keeps a pending start.
    If the app cannot confirm the target within two seconds, it reports that
-   recording did not start. The previous recording's result stays available.
+   recording did not start. A timeout or a press without a selected target
+   keeps the previous result, including recovery paths from a failed start.
    Check the target and press the hotkey again. Changing or disabling the
    hotkey cancels a pending start. You can still stop an active
    recording with the hotkey even if the app window is unresponsive.
@@ -853,6 +854,9 @@ or microphone recording.
 The hotkey works even when another app has focus. For example, if you assign
 Page Down, pressing it may start recording instead of scrolling. Some keys
 are reserved by the system, such as F12 on Windows.
+On Linux, the combined Play/Pause key (`MediaPlayPause`) cannot be
+registered. Use a separate Play or Pause key if available, or choose
+another shortcut.
 
 If another app uses the default Ctrl+Shift+F9 or the key you set, pxlspool launches
 without the hotkey. The record button still works and Settings shows the error.
