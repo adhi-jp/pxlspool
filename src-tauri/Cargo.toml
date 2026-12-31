@@ -1,6 +1,6 @@
 [package]
 name = "pxlspool"
-version = "0.5.1"
+version = "0.5.2"
 license = "MIT"
 description = "Screen and app recorder"
 edition = "2021"
